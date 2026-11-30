@@ -15,10 +15,10 @@
 // Exit codes: 0 ok, or not configured yet (a scheduled run only; a green run with a visible warning) · 1 waiting ·
 // 3 the alarm could not read a verdict: a named failure.
 //
-// No token yet. A scheduled run with no MODERATION_FLAG_TOKEN ends GREEN with a warning in the log and in the run summary,
-// so the alarm cannot turn red before the owner has had the chance to set the secret, and cannot be forgotten silently
-// either (the warning shows on every run). Setting the repository variable MODERATION_ALARM_REQUIRED=true makes a missing
-// token a named failure for scheduled runs too (set it together with the secret, or when the alarm is meant to be live).
+// No token (not set yet, or lost). A scheduled run with no MODERATION_FLAG_TOKEN is GREEN and sends NO EMAIL: it checked
+// nothing, and only a warning in the log and in the run summary says so. That keeps the alarm from turning red before the
+// owner could set the secret; it does not remind anybody. The repository variable MODERATION_ALARM_REQUIRED=true makes a
+// missing token a named failure (red, emailed) for scheduled runs too: set it together with the secret.
 // A manual run (workflow_dispatch) with no token always fails by name: whoever starts it wants a verdict.
 //
 // Retries are bounded (3 attempts) and only for what can pass by itself: a network error, a timeout, 429 and 5xx. A 401,
@@ -159,7 +159,7 @@ export async function main({
       const scheduled = env.GITHUB_EVENT_NAME === 'schedule';
       const required = env.MODERATION_ALARM_REQUIRED === 'true';
       if (scheduled && !required) {
-        // Green on purpose, loud on purpose (see the header).
+        // Green on purpose, and no email (see the header).
         const note = `${FAILURES.notConfigured}. This run checked nothing. Set the secret (docs/runbooks/community.md of the platform repository), then the alarm is live.`;
         log('not configured');
         log(`::warning title=moderation alarm not configured::${note}`);

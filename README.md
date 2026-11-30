@@ -466,11 +466,13 @@ minutes (one that was cancelled or skipped does not count). One health run runs 
   name of a failure: `401` (token refused), `403` (refused at the edge: check Browser Integrity Check and the WAF rules),
   `404` (the route is off: the api Worker has no valid token), `503` (the api's store), `network`, `timeout`,
   `unreadable answer`, `token malformed`. Never the token, a header or the body. A network error, a timeout, 429 and 5xx
-  are tried again (3 attempts, 5 s and 20 s apart); everything else fails at once. **Before the secret exists** a scheduled
-  run ends green with a `not configured` warning in the log and the run summary (it checks nothing, and says so on every
-  run); the repository variable `MODERATION_ALARM_REQUIRED=true` makes it red instead, and a manual run without the secret
-  is always red. Set the secret as in `docs/runbooks/community.md` of the platform repository. Anyone can turn this alarm
-  red by posting a complaint: that is its purpose. Offline check:
+  are tried again (3 attempts, 5 s and 20 s apart); everything else fails at once. **While the secret is unset** (before
+  the owner sets it, or when it is lost) a scheduled run is **green and sends no email**: it checks nothing and says
+  `not configured` in the log and the run summary only. The repository variable
+  `MODERATION_ALARM_REQUIRED` set to `true` makes it red, so GitHub emails
+  (`gh variable set MODERATION_ALARM_REQUIRED --body true -R TheShelterApp/earthquakes-feed`, together with the secret); a
+  manual run without the secret is always red. Set the secret as in `docs/runbooks/community.md` of the platform
+  repository. Anyone can turn this alarm red by posting a complaint: that is its purpose. Offline check:
   `node scripts/moderation-alarm.mjs --file tests/fixtures/moderation-alarm/ok.json`.
 - **`reconcile`** ([`scripts/reconcile.mjs`](scripts/reconcile.mjs)): the only job that writes issues. It applies each
   rule's holds, resolves, inhibitions, escalation and the silences, writes the boards and sets the run's conclusion. It

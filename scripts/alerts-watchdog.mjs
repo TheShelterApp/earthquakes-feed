@@ -3,8 +3,10 @@
 // section 3a; run by .github/workflows/health.yml every 15 min).
 //
 // It lives here, in GitHub Actions, on purpose: it must keep working when Cloudflare (where the gateway runs) does not.
-// The gateway's detector publishes the public, no-store document https://data.theshelter.app/alerts/status.json once a
-// minute from its tick; this script judges it as findings (scripts/lib/findings.mjs; every line comes from RULES): one
+// The gateway's detector publishes the public document https://data.theshelter.app/alerts/status.json once a minute from
+// its tick (cache-control no-store until the gateway change of 2026-11-30, then public, max-age=15, which the edge caches
+// once the zone's cache rule allows it; its age is judged from the document's own generatedAtMs); this script judges it
+// as findings (scripts/lib/findings.mjs; every line comes from RULES): one
 // finding per board row of "[health] alert pipeline", with the rule that judged it and the severity before the holds
 // of scripts/reconcile.mjs. A condition below its line is a P4 sample (it keeps an open row open and counts toward
 // "4 of the last 8 runs"); a condition that is fully clear emits nothing.

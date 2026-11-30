@@ -6,9 +6,9 @@ name: moderation-alarm
 # nothing else, because this repository is public. No board issue; health.yml, reconcile.mjs and their state are not
 # involved, so anyone who files a complaint can turn this red and nothing else.
 #
-# Until the secret MODERATION_FLAG_TOKEN exists a scheduled run ends green with a "not configured" warning (log and run
-# summary), so the alarm is not red before the owner has set it and is not forgotten silently either. The repository
-# variable MODERATION_ALARM_REQUIRED=true makes a missing secret red for scheduled runs too. A manual run without the
+# While the secret MODERATION_FLAG_TOKEN is unset a scheduled run is green and sends no email: it only prints a "not
+# configured" warning (log and run summary). The repository variable MODERATION_ALARM_REQUIRED=true makes a missing secret
+# red for scheduled runs too; the owner sets it together with the secret. A manual run without the
 # secret is red by name. GitHub delivers crons late or not at all (README "Health watchdogs"); an hour is idempotent.
 # Runs only in TheShelterApp/earthquakes-feed (a fork has no secret and nothing to read). Manual run:
 # gh workflow run moderation-alarm.yml

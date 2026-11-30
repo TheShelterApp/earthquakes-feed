@@ -1,0 +1,48 @@
+name: moderation-alarm
+
+# Moderation alarm (server move 2, section 2.6; scripts/moderation-alarm.mjs). Fails, and GitHub emails the owner, while a
+# complaint waits for the moderator: it reads GET /v1/ops/moderation-flag of the production api once an hour. The log and
+# the run summary say `ok` or `waiting`, or name a failure (401, 403, 404, 503, network, timeout, unreadable answer);
+# nothing else, because this repository is public. No board issue; health.yml, reconcile.mjs and their state are not
+# involved, so anyone who files a complaint can turn this red and nothing else.
+#
+# Until the secret MODERATION_FLAG_TOKEN exists a scheduled run ends green with a "not configured" warning (log and run
+# summary), so the alarm is not red before the owner has set it and is not forgotten silently either. The repository
+# variable MODERATION_ALARM_REQUIRED=true makes a missing secret red for scheduled runs too. A manual run without the
+# secret is red by name. GitHub delivers crons late or not at all (README "Health watchdogs"); an hour is idempotent.
+# Runs only in TheShelterApp/earthquakes-feed (a fork has no secret and nothing to read). Manual run:
+# gh workflow run moderation-alarm.yml
+on:
+  schedule:
+    - cron: '43 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: moderation-alarm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  moderation:
+    if: github.repository == 'TheShelterApp/earthquakes-feed'
+    # Pinned, not ubuntu-latest (as health.yml).
+    runs-on: ubuntu-24.04
+    # One request, three attempts at most (about 15 s each, 25 s of waiting).
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Ask the api whether a complaint waits
+        env:
+          MODERATION_FLAG_TOKEN: ${{ secrets.MODERATION_FLAG_TOKEN }}
+          MODERATION_ALARM_REQUIRED: ${{ vars.MODERATION_ALARM_REQUIRED }}
+        run: node scripts/moderation-alarm.mjs

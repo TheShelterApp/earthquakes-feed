@@ -3796,6 +3796,20 @@
       "partial": false,
       "fetched_at": "2026-12-05T13:47:53.448Z",
       "reason": "late_usgs"
+    },
+    {
+      "provider": "usgs",
+      "day": "2026-11-24",
+      "tag": "remediation-2026",
+      "asset": "raw-usgs-2026-11-24.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-11-24.ndjson.gz",
+      "sha256": "9e08d417cb696400505c940e365e022903fd57f6923ac0a020277f83df5787cb",
+      "bytes": 41871,
+      "rows": 390,
+      "requests": 4,
+      "partial": false,
+      "fetched_at": "2026-12-06T13:58:13.553Z",
+      "reason": "late_usgs"
     }
   ],
   "editions": [
@@ -19929,6 +19943,73 @@
         }
       },
       "built_at": "2026-12-05T13:47:53.448Z"
+    },
+    {
+      "day": "2026-11-24",
+      "edition": 1,
+      "tag": "remediation-2026",
+      "asset": "events-2026-11-24.e1.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-11-24.e1.ndjson.gz",
+      "sha256": "28208089d78720e6983aaea7dd6d5df18ea214e4aac093cd85c68e18d49a151c",
+      "bytes": 364870,
+      "built_on": {
+        "tag": "data",
+        "asset": "events/2026/11/24.ndjson",
+        "sha256": "df240e74092584ee40886bafa18e704f0ba561180f36e18ba56ed855d05f4d9b",
+        "blob": "3d66521f08eba17bcb9bed78443100dd92f25c84"
+      },
+      "built_from": [
+        "raw-usgs-2026-11-24.ndjson.gz"
+      ],
+      "reason": "late_usgs",
+      "context": {
+        "2026-11-23": {
+          "tag": "data",
+          "asset": "events/2026/11/23.ndjson",
+          "sha256": "6e626b829325442a2d6a0535171e91fb748e49c4006592ff9bc4aceab6a9c73f",
+          "blob": "93404bd2a6b81b79ac59d292cc885597531365cc"
+        },
+        "2026-11-24": {
+          "tag": "data",
+          "asset": "events/2026/11/24.ndjson",
+          "sha256": "df240e74092584ee40886bafa18e704f0ba561180f36e18ba56ed855d05f4d9b",
+          "blob": "3d66521f08eba17bcb9bed78443100dd92f25c84"
+        },
+        "2026-11-25": {
+          "tag": "data",
+          "asset": "events/2026/11/25.ndjson",
+          "sha256": "bcd3e9727c842ef2cdee2ee22c1b48d268b80014ea6d0c1f8d75d4a47b731fb6",
+          "blob": "f4c63ac35f905d45dd5a848126af6908247a50f9"
+        }
+      },
+      "stats": {
+        "archived_events": 1204,
+        "events": 1211,
+        "live_before": 1180,
+        "live_after": 1184,
+        "rows": 390,
+        "changed": 45,
+        "unchanged": 345,
+        "screened": 0,
+        "new_events": 7,
+        "retired": 3,
+        "off_day": 0,
+        "neighbour_joins": 0,
+        "afad_retimed": 0,
+        "afad_moved_out": 0,
+        "merged": 3,
+        "provider_rows": {
+          "usgs": {
+            "before": 387,
+            "after": 407
+          }
+        },
+        "remerge": {
+          "epoch": 2,
+          "from_edition": 0
+        }
+      },
+      "built_at": "2026-12-06T13:58:13.553Z"
     }
   ],
   "refill_queue": []

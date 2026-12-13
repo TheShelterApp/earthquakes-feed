@@ -1,14 +1,14 @@
 {
-  "generated": "2026-12-13T07:37:25.928Z",
-  "head_seq": 385991,
-  "events_indexed": 11437,
-  "observations_returned": 9225,
-  "stale_dropped": 4236,
+  "generated": "2026-12-13T07:42:25.541Z",
+  "head_seq": 385994,
+  "events_indexed": 11438,
+  "observations_returned": 9134,
+  "stale_dropped": 4192,
   "bad_coords_dropped": 0,
   "coordinateless_dropped": 5,
   "coordinateless_withdrawn": 0,
   "coordinateless_retracted": 0,
-  "new_observations": 13,
+  "new_observations": 3,
   "revisions": 0,
   "late_minted": 0,
   "late_withheld": 0,
@@ -48,14 +48,16 @@
       "ids": []
     }
   },
-  "merged": 1,
+  "merged": 0,
   "copies_rehomed": 0,
   "rows_rehomed": 0,
-  "rows_revised": 2,
+  "rows_revised": 0,
   "heal_merged": 0,
-  "duration_ms": 22503,
+  "duration_ms": 34164,
   "degraded": [
-    "cenc"
+    "geofon",
+    "cenc",
+    "bgs"
   ],
   "silent": {},
   "frozen": {},
@@ -65,14 +67,14 @@
       "days_left": 119.8,
       "issuer": "GlobalSign GCC R46 AlphaSSL CA 2025",
       "subject": "*.tmd.go.th",
-      "seen_at": "2026-12-13T07:37:25.928Z"
+      "seen_at": "2026-12-13T07:42:25.541Z"
     },
     "phivolcs": {
       "not_after": "2027-04-16T23:59:59.000Z",
       "days_left": 124.7,
       "issuer": "Amazon RSA 2048 M04",
       "subject": "phivolcs.dost.gov.ph",
-      "seen_at": "2026-12-13T07:37:25.928Z",
+      "seen_at": "2026-12-13T07:42:25.541Z",
       "leaves": 2
     }
   },
@@ -81,117 +83,114 @@
     "usgs": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 682,
-      "events_returned": 467,
-      "newest_origin": "2026-12-13T07:32:06.782Z"
+      "latency_ms": 802,
+      "events_returned": 465,
+      "newest_origin": "2026-12-13T07:37:17.334Z"
     },
     "emsc": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 1338,
-      "events_returned": 644,
+      "latency_ms": 1193,
+      "events_returned": 643,
       "newest_origin": "2026-12-13T07:27:17.000Z"
     },
     "geofon": {
-      "ok": true,
-      "http_status": 200,
-      "latency_ms": 2098,
-      "events_returned": 36,
-      "newest_origin": "2026-12-13T01:51:57.830Z"
+      "ok": false,
+      "error": "This operation was aborted"
     },
     "ingv": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 973,
+      "latency_ms": 591,
       "events_returned": 86,
       "newest_origin": "2026-12-13T07:18:58.250Z"
     },
     "geonet": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 684,
+      "latency_ms": 874,
       "events_returned": 92,
       "newest_origin": "2026-12-13T07:07:41.000Z"
     },
     "resif": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 1533,
-      "events_returned": 31,
+      "latency_ms": 1457,
+      "events_returned": 30,
       "newest_origin": "2026-12-13T07:09:35.939Z"
     },
     "noa": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 1900,
+      "latency_ms": 1514,
       "events_returned": 525,
       "newest_origin": "2026-12-13T06:48:21.203Z"
     },
     "ethz": {
       "ok": true,
       "http_status": 204,
-      "latency_ms": 1110,
+      "latency_ms": 1064,
       "events_returned": 0
     },
     "nrcan": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 539,
+      "latency_ms": 555,
       "events_returned": 38,
       "newest_origin": "2026-12-12T14:29:45.000Z"
     },
     "ncedc": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 640,
-      "events_returned": 156,
+      "latency_ms": 658,
+      "events_returned": 154,
       "newest_origin": "2026-12-13T07:17:31.930Z"
     },
     "scedc": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 403,
+      "latency_ms": 375,
       "events_returned": 83,
       "newest_origin": "2026-12-13T07:26:52.240Z"
     },
     "aec": {
       "ok": true,
-      "latency_ms": 92,
-      "events_returned": 2434,
-      "newest_origin": "2026-12-13T07:32:06.783Z"
+      "latency_ms": 115,
+      "events_returned": 2435,
+      "newest_origin": "2026-12-13T07:37:17.335Z"
     },
     "knmi": {
       "ok": true,
       "http_status": 204,
-      "latency_ms": 432,
+      "latency_ms": 597,
       "events_returned": 0
     },
     "auspass": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 895,
+      "latency_ms": 780,
       "events_returned": 4
     },
     "afad": {
       "ok": true,
-      "latency_ms": 2236,
-      "events_returned": 201,
+      "latency_ms": 2376,
+      "events_returned": 200,
       "newest_origin": "2026-12-13T07:27:17.000Z"
     },
     "cenc": {
       "ok": false,
-      "latency_ms": 21575,
+      "latency_ms": 21567,
       "error": "fetch failed"
     },
     "ncs": {
       "ok": true,
-      "latency_ms": 2501,
+      "latency_ms": 2474,
       "events_returned": 150,
       "newest_origin": "2026-12-13T06:50:22.000Z"
     },
     "tmd": {
       "ok": true,
-      "latency_ms": 1082,
+      "latency_ms": 1765,
       "events_returned": 20,
       "newest_origin": "2026-12-13T05:21:57.000Z",
       "tls_leaf": {
@@ -199,18 +198,18 @@
         "days_left": 119.8,
         "issuer": "GlobalSign GCC R46 AlphaSSL CA 2025",
         "subject": "*.tmd.go.th",
-        "seen_at": "2026-12-13T07:37:25.928Z"
+        "seen_at": "2026-12-13T07:42:25.541Z"
       }
     },
     "kagsr": {
       "ok": true,
-      "latency_ms": 2632,
+      "latency_ms": 2537,
       "events_returned": 13,
       "newest_origin": "2026-12-12T23:28:29.000Z"
     },
     "bmkg": {
       "ok": true,
-      "latency_ms": 164,
+      "latency_ms": 187,
       "events_returned": 28,
       "newest_origin": "2026-12-12T11:20:37.000Z"
     },
@@ -223,28 +222,28 @@
     "renass": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 1020,
-      "events_returned": 31,
+      "latency_ms": 1040,
+      "events_returned": 30,
       "newest_origin": "2026-12-13T07:09:35.939Z"
     },
     "ipgp": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 954,
+      "latency_ms": 941,
       "events_returned": 2,
       "newest_origin": "2026-12-13T07:09:35.939Z"
     },
     "usp": {
       "ok": true,
       "http_status": 200,
-      "latency_ms": 1402,
+      "latency_ms": 1839,
       "events_returned": 1,
       "newest_origin": "2026-12-11T14:39:56.682Z"
     },
     "lmu": {
       "ok": true,
       "http_status": 204,
-      "latency_ms": 1558,
+      "latency_ms": 1693,
       "events_returned": 0
     },
     "isc": {
@@ -253,97 +252,96 @@
     },
     "mexico": {
       "ok": true,
-      "latency_ms": 361,
+      "latency_ms": 8489,
       "events_returned": 15,
       "newest_origin": "2026-12-13T05:07:36.000Z"
     },
     "ipma": {
       "ok": true,
-      "latency_ms": 1035,
+      "latency_ms": 1019,
       "events_returned": 344,
       "newest_origin": "2026-12-13T07:22:14.000Z"
     },
     "igp": {
       "ok": true,
-      "latency_ms": 244,
+      "latency_ms": 396,
       "events_returned": 861,
       "newest_origin": "2026-12-13T01:53:55.000Z"
     },
     "egypt": {
       "ok": true,
-      "latency_ms": 2121,
+      "latency_ms": 1706,
       "events_returned": 30,
       "newest_origin": "2026-12-13T04:35:21.750Z"
     },
     "bgs": {
-      "ok": true,
-      "latency_ms": 1124,
-      "events_returned": 48,
-      "newest_origin": "2026-12-10T00:18:42.000Z"
+      "ok": false,
+      "latency_ms": 33249,
+      "error": "fetch failed"
     },
     "ign": {
       "ok": true,
-      "latency_ms": 271,
+      "latency_ms": 272,
       "events_returned": 896,
       "newest_origin": "2026-12-13T07:22:14.000Z"
     },
     "imo": {
       "ok": true,
-      "latency_ms": 1995,
+      "latency_ms": 1412,
       "events_returned": 140,
       "newest_origin": "2026-12-13T07:04:31.484Z"
     },
     "inpres": {
       "ok": true,
-      "latency_ms": 1702,
+      "latency_ms": 2313,
       "events_returned": 30,
       "newest_origin": "2026-12-13T01:38:11.000Z"
     },
     "ga": {
       "ok": true,
-      "latency_ms": 242,
+      "latency_ms": 52,
       "events_returned": 35,
       "newest_origin": "2026-12-13T06:27:02.820Z"
     },
     "ovsicori": {
       "ok": true,
-      "latency_ms": 1162,
+      "latency_ms": 1183,
       "events_returned": 176,
       "newest_origin": "2026-12-13T07:05:58.000Z"
     },
     "igepn": {
       "ok": true,
-      "latency_ms": 966,
+      "latency_ms": 942,
       "events_returned": 50,
       "newest_origin": "2026-12-11T09:24:58.000Z"
     },
     "csn": {
       "ok": true,
-      "latency_ms": 127,
+      "latency_ms": 611,
       "events_returned": 56,
       "newest_origin": "2026-12-13T06:07:21.000Z"
     },
     "cwa": {
       "ok": true,
-      "latency_ms": 880,
+      "latency_ms": 862,
       "events_returned": 32,
       "newest_origin": "2026-12-10T22:59:48.000Z"
     },
     "geosphere": {
       "ok": true,
-      "latency_ms": 1336,
+      "latency_ms": 1367,
       "events_returned": 77,
       "newest_origin": "2026-12-13T04:23:47.246Z"
     },
     "koeri": {
       "ok": true,
-      "latency_ms": 906,
+      "latency_ms": 1301,
       "events_returned": 500,
       "newest_origin": "2026-12-13T06:28:26.000Z"
     },
     "phivolcs": {
       "ok": true,
-      "latency_ms": 1505,
+      "latency_ms": 1298,
       "events_returned": 632,
       "newest_origin": "2026-12-13T06:27:58.000Z",
       "tls_leaf": {
@@ -351,7 +349,7 @@
         "days_left": 124.7,
         "issuer": "Amazon RSA 2048 M04",
         "subject": "phivolcs.dost.gov.ph",
-        "seen_at": "2026-12-13T07:37:25.928Z",
+        "seen_at": "2026-12-13T07:42:25.541Z",
         "leaves": 2
       }
     }
@@ -362,20 +360,20 @@
       "usgs": {
         "ok": true,
         "http_status": 200,
-        "latency_ms": 417,
-        "events_returned": 9,
-        "since": "2026-12-13T07:22:25.428Z",
-        "through": "2026-12-13T07:37:26.091Z",
+        "latency_ms": 161,
+        "events_returned": 8,
+        "since": "2026-12-13T07:27:26.091Z",
+        "through": "2026-12-13T07:42:25.698Z",
         "epoch": 1,
         "pages": 1
       },
       "emsc": {
         "ok": true,
         "http_status": 200,
-        "latency_ms": 999,
+        "latency_ms": 802,
         "events_returned": 6,
-        "since": "2026-12-13T07:22:25.453Z",
-        "through": "2026-12-13T07:37:26.109Z",
+        "since": "2026-12-13T07:27:26.109Z",
+        "through": "2026-12-13T07:42:25.720Z",
         "epoch": 1,
         "pages": 1
       }
@@ -384,10 +382,10 @@
       "usgs": {
         "ok": true,
         "http_status": 200,
-        "latency_ms": 424,
+        "latency_ms": 402,
         "events_returned": 0,
-        "since": "2026-12-13T07:22:25.454Z",
-        "through": "2026-12-13T07:37:26.110Z",
+        "since": "2026-12-13T07:27:26.110Z",
+        "through": "2026-12-13T07:42:25.721Z",
         "epoch": 1,
         "pages": 1
       }

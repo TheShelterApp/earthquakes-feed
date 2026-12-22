@@ -195,6 +195,7 @@ async function main(): Promise<void> {
 
   // 2) Fetch all windows in parallel.
   const results = await Promise.all(jobs.map((j) => fetchProviderWindow(j.p, j.startMs, j.endMs, j.cfg.minmag)));
+  const rowsRejected = results.reduce((n, r) => n + (r.status.rows_rejected ?? 0), 0);
 
   // 3) Build a transient index from existing partitions across the union day range.
   const transient = new Map<string, EventNode>();
@@ -408,6 +409,7 @@ async function main(): Promise<void> {
       `rematerialized=${rematerialized} overflow=${overflowCount} saturated=${saturatedCount} failed=${failedCount} providers_remaining=${remaining}` +
       (screened.bad_coords ? ` bad_coords_dropped=${screened.bad_coords}` : '') +
       (screened.coordinateless ? ` coordinateless_dropped=${screened.coordinateless}` : '') +
+      (rowsRejected ? ` rows_rejected=${rowsRejected}` : '') +
       (withdrawnCount ? ` coordinateless_withdrawn=${withdrawnCount}` : ''),
   );
   // The rest of the run is honest work and stays written (cursor included), but the run must go

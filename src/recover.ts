@@ -1,3 +1,4 @@
+import { guardTimes } from './admit.js';
 import { TEMPORAL_MS } from './config.js';
 import { getText, parseTmd, pinnedCa, tmdEventPageRow } from './custom.js';
 import type { EventNode, ProviderConfig, RawObs } from './types.js';
@@ -193,7 +194,9 @@ export async function recoverReports(
       continue;
     }
     const row = reader.row(body, id);
-    const report = row ? reader.parse({ events: [row] }, cfg.id)[0] : undefined;
+    const read = row ? reader.parse({ events: [row] }, cfg.id)[0] : undefined;
+    // A page whose report has no usable time holds no event.
+    const report = read ? guardTimes(read, now()) : null;
     if (!report) {
       out.empty.push(id);
       continue;

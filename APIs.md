@@ -607,7 +607,8 @@ not have it yet: the day keeps its Pages copy, and its `url` stays on it, for on
 
 Last run's per-provider health, counts, timings, `degraded[]` (a provider's `via` names the host that answered when it was the
 source's fallback host, see *Greece (NOA)*). Counts include `merged`
-(`op:merge` lines), `bad_coords_dropped`, `coordinateless_dropped` (coordinate-less reports
+(`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable origin time,
+see *Timestamps*), `coordinateless_dropped` (coordinate-less reports
 refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id, see
 below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*), `held_retracted` when a run
 withdrew held solutions (since round 26, see *Regional agencies outside their own region*), `rederived` when a run
@@ -724,6 +725,14 @@ every day). Feed data is under `properties.feed`:
 | `chosen_provider` | which provenance row won the top-level fields |
 | `aliases[]` | every `provider:native_id` for this event (for realtime dedup) |
 | `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (nothing dropped). Present in day files + partitions; omitted from the compact rolling summaries |
+
+**Timestamps.** A source's times must lie between 1800-01-01 and 2100-01-01 UTC. A report whose origin time cannot be
+read, or lies outside that window, does not enter the feed. Most are left out while the answer is read; one that a parser
+hands on with such a time, or with one that is not a whole number of milliseconds, is dropped before identity
+resolution and counted (`rows_rejected` in `status.json`, and on that source's `providers.<id>` entry or sweep outcome).
+A source's update stamp (`updated`, `provider_updated`) is optional: one that cannot be read, lies outside the window or
+is more than an hour ahead of the current time is read as absent, and the report is kept. A row already stored keeps the
+stamp it was stored with while its solution does not change.
 
 **What "stable" means for `feed_id`.** Once minted, an event's id never changes; a fold retires
 the loser (`superseded_by`) and its provider ids resolve to the survivor. Which id an event gets is

@@ -177,6 +177,8 @@ export interface ProviderStatus {
   latency_ms?: number;
   events_returned?: number;
   error?: string;
+  /** Rows of the answer dropped for an origin time the feed cannot use (admit.ts guardTimes); absent when none was. */
+  rows_rejected?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */
   via?: string;
   /** ISO time of the newest origin the answer listed (aggregate, FEED-3 frozen check); absent with no rows. */

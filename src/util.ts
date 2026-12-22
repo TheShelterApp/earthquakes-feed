@@ -4,10 +4,19 @@ import { CATALOGUE_MIRRORS, CATALOGUE_MIRROR_ID_PREFIX, COMCAT_ID_PREFIX, COMCAT
 
 export const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
-/** Parse a seismic timestamp to epoch-ms, assuming UTC when no zone is present. */
-export function parseUtcMs(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+/** The window a report's timestamps must lie in, both ends included. History reads old events, so it is wide. */
+export const TIME_MIN_MS = Date.UTC(1800, 0, 1);
+export const TIME_MAX_MS = Date.UTC(2100, 0, 1);
+/** False for NaN and the infinities too. */
+export const inTimeWindow = (ms: number): boolean => ms >= TIME_MIN_MS && ms <= TIME_MAX_MS;
+
+const windowed = (ms: number): number | null => (inTimeWindow(ms) ? ms : null);
+
+/** Parse a seismic timestamp to whole epoch-ms, assuming UTC when no zone is present. Null for a value that is neither
+ *  a string nor a number, does not parse, or lies outside the time window. A numeric value is epoch-ms, rounded. */
+export function parseUtcMs(v: unknown): number | null {
+  if (typeof v === 'number') return windowed(Math.round(v));
+  if (typeof v !== 'string') return null;
   let t = v.trim();
   if (!t) return null;
   // Slash dates (SCEDC: 2026/07/04 23:14:10.1100) → ISO dashes.
@@ -17,11 +26,13 @@ export function parseUtcMs(v: string | number | null | undefined): number | null
     t = t.replace(/(\.\d{3})\d+/, '$1'); // trim >3 fractional digits
     if (!/([zZ]|[+-]\d{2}:?\d{2})$/.test(t)) t += 'Z';
   }
-  const ms = Date.parse(t);
-  return Number.isNaN(ms) ? null : ms;
+  return windowed(Date.parse(t));
 }
 
 export const isoFromMs = (ms: number): string => new Date(ms).toISOString();
+
+/** isoFromMs for an optional stamp: null when there is none or it lies outside the time window. */
+export const isoOrNull = (ms: number | null | undefined): string | null => (ms != null && inTimeWindow(ms) ? isoFromMs(ms) : null);
 
 /**
  * The `epoch` of a one-time-step marker (knowledge/index/heal.json, correction.json); 0 when the file does not exist.

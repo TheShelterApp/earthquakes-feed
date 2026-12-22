@@ -1471,12 +1471,12 @@ test('feed:writer-queue: a queue read in part can open the row; when it shows no
   assert.match(quiet.notes.join(), /more open runs than were read/);
   // 250 open backfill runs of this repository through collect: P2 on the runs that were read.
   const listed = Array.from({ length: 250 }, (_, i) => ({ id: 1249 - i, path: '.github/workflows/backfill.yml', status: 'queued', event: 'workflow_dispatch', created_at: ISO(NOW - MIN), repository: { id: REPO_ID }, head_repository: { id: REPO_ID } }));
-  const queued = (runs: typeof listed) => world([
+  const queued = (runs: typeof listed, overcount = 0) => world([
     [/\/actions\/runs\?status=queued&/, (url) => {
       const u = new URL(url);
       const all = runs.filter((r) => !u.searchParams.has('event') || r.event === u.searchParams.get('event'));
       const from = (Number(u.searchParams.get('page') ?? 1) - 1) * 100;
-      return json({ total_count: all.length, workflow_runs: all.slice(from, from + 100) });
+      return json({ total_count: all.length + overcount, workflow_runs: all.slice(from, from + 100) });
     }],
     [/\/actions\/runs\/\d+\/jobs\?/, () => json({ jobs: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'backfill', status: 'pending', conclusion: null }] })],
   ]);
@@ -1491,6 +1491,9 @@ test('feed:writer-queue: a queue read in part can open the row; when it shows no
   const forks = await judged(queued(listed.map((r) => ({ ...r, event: 'pull_request', head_repository: { id: 7 } }))));
   assert.deepEqual([forks.findings, forks.unjudged], [[], []]);
   assert.match(forks.notes.join('\n'), /writer queue: 100 open run\(s\) not counted, neither scheduled nor dispatched in this repository: /);
+  // One run waits and the count says two: judged, no row.
+  const counted = await judged(queued(listed.slice(0, 1), 1));
+  assert.deepEqual([counted.findings, counted.unjudged], [[], []]);
   // More dispatched runs of other workflows than are read: unjudged, and the watcher says so.
   const other = await judged(queued(Array.from({ length: 301 }, (_, i) => ({ ...listed[0]!, id: 5000 - i, path: '.github/workflows/history.yml' }))));
   assert.deepEqual([other.findings.map((f) => [f.key, f.members]), other.unjudged], [[['watcher:feed-github', ['writer-queue']]], ['feed:writer-queue']]);

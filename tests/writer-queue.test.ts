@@ -127,8 +127,9 @@ test('decideGate: 10 backfill dispatches in a loop: 2 join, 8 are refused, wheth
   assert.deepEqual(ids.filter((id) => decideGate({ queue: all, selfId: id, workflow: 'backfill.yml' }).admit), [100, 101]);
 });
 
-/** A fake GitHub API: unfinished runs by status and event (newest first, in pages), jobs by run id; every call is recorded. */
-function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf = null as number | null, status = 200, aggregateState = 'active' as string | null, runsBody = null as unknown } = {}) {
+/** A fake GitHub API: unfinished runs by status and event (newest first, in pages), jobs by run id; every call is recorded.
+ *  `count`: the total_count of a runs listing, from the number of its runs. */
+function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf = null as number | null, status = 200, aggregateState = 'active' as string | null, runsBody = null as unknown, count = (n: number): number | undefined => n } = {}) {
   const calls: string[] = [];
   const fetchImpl = async (url: string, init?: { headers?: Record<string, string> }): Promise<Response> => {
     calls.push(url);
@@ -150,7 +151,7 @@ function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf 
     const per = Number(q.get('per_page'));
     const from = (Number(q.get('page') ?? 1) - 1) * per;
     const all = runs.filter((r) => r.status === q.get('status') && (!q.has('event') || r.event === q.get('event'))).sort((a, b) => b.id - a.id);
-    return Response.json({ total_count: all.length, workflow_runs: all.slice(from, from + per) });
+    return Response.json({ total_count: count(all.length), workflow_runs: all.slice(from, from + per) });
   };
   return { fetchImpl, calls };
 }
@@ -259,6 +260,42 @@ test('readQueue: past its limits the answer is truncated: the gate and the re-tr
   const retrack = await cli('retrack-check', paged);
   assert.equal(retrack.code, 1);
   assert.ok(retrack.lines.some((l) => /^::error::retrack refused .*more open runs than were read/.test(l)), retrack.lines.join('\n'));
+});
+
+test('readQueue: a count above the runs listed is not taken as more runs while the pages read cover it', async () => {
+  const over = (runs: RunJson[], by = 1) => fakeApi(runs, { 1: [job('aggregate', 'in_progress')] }, { count: (n) => (n === 0 ? 0 : n + by), aggregateState: 'disabled_manually' });
+  const listings = (api: ReturnType<typeof fakeApi>) => api.calls.filter((c) => c.includes('/actions/runs?')).length;
+  // On the first page: one run listed, two counted. Nothing more is read, and a scheduled gate joins.
+  const first = over([runJson(1, 'aggregate.yml', 'in_progress')]);
+  const read = await readFrom(first);
+  assert.deepEqual([read.queue.map((e) => [e.id, e.state]), read.truncated], [[[1, 'holding']], false]);
+  assert.equal(listings(first), OPEN_RUN_STATUSES.length);
+  const gate = await cli('gate', first, { RETRIED: 'true' });
+  assert.deepEqual([gate.code, gate.out], [0, 'admit=true\n']);
+  assert.equal((await cli('retrack-check', over([]))).code, 0);
+  // On an event's pages: 100 listed and 101 counted, so a second page is read, and it is empty.
+  const others = (n: number, event: string) => Array.from({ length: n }, (_, i) => runJson(1000 + i, 'history.yml', 'queued', 1, { event }));
+  const event = over([runJson(1, 'aggregate.yml', 'in_progress'), ...others(100, 'schedule')]);
+  assert.deepEqual([(await readFrom(event)).truncated, listings(event)], [false, OPEN_RUN_STATUSES.length + 3]);
+  assert.deepEqual((await cli('gate', event)).out, 'admit=true\n');
+  // A short second page with the count one above it.
+  assert.equal((await readFrom(over(others(150, 'workflow_dispatch')))).truncated, false);
+  // A short first page whose count names a second one is still read again by event.
+  const short = over([runJson(1, 'aggregate.yml', 'queued'), ...others(98, 'schedule')], 70);
+  assert.deepEqual([(await readFrom(short)).queue.map((e) => e.id), listings(short) > OPEN_RUN_STATUSES.length], [[1], true]);
+  // An empty page before the last one that the count names: not known to be all.
+  assert.equal((await readFrom(over(others(100, 'schedule'), 150))).truncated, true);
+});
+
+test('readQueue: a listing without a count has more while its pages are full', async () => {
+  const at = (n: number) => fakeApi(Array.from({ length: n }, (_, i) => runJson(1000 + i, 'history.yml', 'queued')), {}, { count: () => undefined });
+  const listed = async (n: number) => {
+    const api = at(n);
+    return [(await readFrom(api)).truncated, api.calls.length - OPEN_RUN_STATUSES.length];
+  };
+  assert.deepEqual(await listed(99), [false, 0]);
+  assert.deepEqual(await listed(150), [false, 3], 'one scheduled page, two dispatched');
+  assert.deepEqual(await listed(MAX_EVENT_PAGES * 100), [true, 1 + MAX_EVENT_PAGES]);
 });
 
 test('readQueue: an answer without a runs list is a failed read, not an empty queue', async () => {

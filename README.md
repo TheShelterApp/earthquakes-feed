@@ -308,7 +308,8 @@ apart) queued ahead of every aggregate run and the live manifest went 1 h 47 min
   (`scripts/lib/trusted-runs.mjs`). An open run of another event, a pull request's say, is named in the gate's log and
   not counted. A status with more than 100 open runs is read again by event, up to 300 runs each, and the jobs of the 100
   oldest writer runs are read. When there are more than that, the gate and the re-track check refuse (as when the queue
-  cannot be read; `force` overrides the gate), and health judges the runs it has.
+  cannot be read; `force` overrides the gate), and health judges the runs it has. GitHub's count of a listing can be
+  slightly above the runs it lists; within the pages read, that is not taken as more runs.
 - **The locked part is short.** `backfill` holds the lock on a sparse, blobless checkout of `data` (the index files and
   the months of its windows): the full checkout was 94–101 s of the 2 min 15 s each backfill held it, the backfill
   itself 0–2 s. `archive` (4 runs a day) and `derive` (by hand) keep the full checkout: each reads most of the tree.

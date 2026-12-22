@@ -38,7 +38,8 @@
 // What is read: one page of 100 runs per open status. When a status has more, it is read again by event (schedule,
 // workflow_dispatch), up to 3 pages of each, and the jobs of at most the 100 oldest writer runs are read. When these
 // limits leave something out, the answer says `truncated`: the gate and the re-track check refuse then, and health
-// judges the runs it has.
+// judges the runs it has. GitHub's count of a listing (total_count) can be a run or so above what it lists, so it only
+// says how many pages there are: runs are missing when the count goes past the pages read, not past the runs on them.
 //
 // Why the bound is "about 2", not exactly 2. Two gates can decide at the same moment. Each counts only the runs created
 // before its own, so a burst of dispatches is ordered: the k-th gate sees the k-1 before it (deciding, admitted or
@@ -233,7 +234,8 @@ async function getJson(path, { token, fetchImpl, sleep }) {
 }
 
 /** The unfinished runs of one status: its first page; when that is not all of them, the pages of each trusted event too
- *  (MAX_EVENT_PAGES), which runs of other events cannot fill. `truncated`: there are more than were read. */
+ *  (MAX_EVENT_PAGES), which runs of other events cannot fill. `truncated`: there are more pages than were read, or a
+ *  page came back empty before the last one that the count names. */
 async function openRuns(repo, status, opts) {
   const page = async (query) => {
     const path = `/repos/${repo}/actions/runs?status=${status}${query}`;
@@ -241,18 +243,17 @@ async function openRuns(repo, status, opts) {
     if (!Array.isArray(body?.workflow_runs)) throw new Error(`GET ${path}: no runs list in the answer`);
     return { list: body.workflow_runs, total: typeof body.total_count === 'number' ? body.total_count : null };
   };
-  const more = ({ list, total }, read) => (total === null ? list.length >= PER_PAGE : total > read);
+  // By pages, not by runs read: the count can be above the runs that GitHub lists.
+  const more = ({ list, total }, pagesRead) => (total === null ? list.length >= PER_PAGE : total > pagesRead * PER_PAGE);
   const first = await page(`&per_page=${PER_PAGE}`);
   const runs = [...first.list];
   let truncated = false;
-  if (more(first, runs.length)) {
+  if (more(first, 1)) {
     for (const event of TRUSTED_EVENTS) {
-      let read = 0;
       for (let n = 1; ; n++) {
         const next = await page(`&event=${event}&per_page=${PER_PAGE}&page=${n}`);
         runs.push(...next.list);
-        read += next.list.length;
-        if (!more(next, read)) break;
+        if (!more(next, n)) break;
         if (n >= MAX_EVENT_PAGES || next.list.length === 0) {
           truncated = true;
           break;

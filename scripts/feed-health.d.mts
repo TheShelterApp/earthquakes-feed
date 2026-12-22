@@ -54,16 +54,16 @@ export function evaluateRepoSize(kb: unknown): Judged;
 /** Each non-empty line of a blocked marker, filed under the leftmost whole-word registry id, else 'run'. */
 export function parseMarker(text: string, ids: Iterable<string>): Array<{ source: string; line: string }>;
 
-/** What is read of a walk's marker. */
-export const MARKER_MAX_CHARS: number;
-/** A marker's text up to MARKER_MAX_CHARS, cut at the end of a line; `cut`: something was left out. */
-export function capMarker(text: string): { text: string; cut: boolean };
+/** What is read of one line of a walk's marker. */
+export const MARKER_LINE_MAX_CHARS: number;
+/** A marker's text with each line cut to MARKER_LINE_MAX_CHARS; every line stays. */
+export function capMarkerLines(text: string): string;
 
-/** One walk's marker read: a failed or unsettled read (listing, run or zip) leaves `walks:<workflow>:*` unjudged. */
+/** One walk's marker read: a failed or unsettled read (listing, run or zip, a marker over the zip limits) leaves `walks:<workflow>:*` unjudged. */
 export type WalkRead =
   | { workflow: string; ok: false; message: string }
   | { workflow: string; ok: true; marker: null }
-  | { workflow: string; ok: true; marker: { createdAtMs: number; runId: number | null; artifactId?: number; text: string; cut?: boolean } };
+  | { workflow: string; ok: true; marker: { createdAtMs: number; runId: number | null; artifactId?: number; text: string } };
 
 /** The writer queue as read: every unfinished writer run with its state (SHLTR-149). */
 export type WriterQueueRead = { ok: true; queue: QueueEntry[] } | { ok: false; message: string };

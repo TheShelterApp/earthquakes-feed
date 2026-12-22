@@ -71,8 +71,8 @@ export const STATS_CONFIG_PATH = fileURLToPath(new URL('../providers/stats.json'
 export const ZIP_MAX_ENTRIES = 10;
 export const ZIP_MAX_ENTRY_BYTES = 1_000_000;
 const ZIP_MAX_DOWNLOAD_BYTES = 12_000_000;
-/** What is read of a walk's marker (capMarker). */
-export const MARKER_MAX_CHARS = 2_000;
+/** What is read of one line of a walk's marker (capMarkerLines); a walk's own lines are a few hundred characters. */
+export const MARKER_LINE_MAX_CHARS = 2_000;
 
 const SEC = 1_000;
 const MIN = 60 * SEC;
@@ -539,22 +539,20 @@ export function parseMarker(text, ids) {
 }
 
 /**
- * A walk marker's text up to MARKER_MAX_CHARS, cut at the end of a line where there is one. `cut`: something was left
- * out, so what the marker does not name is not known to be clear.
+ * A walk marker's text with each line cut to MARKER_LINE_MAX_CHARS. Every line stays: a walk writes one per standing
+ * block, however many there are. The marker as a whole is bounded by its zip entry (ZIP_MAX_ENTRY_BYTES, thousands of
+ * lines); one over that is a failed read, not a shorter marker.
  */
-export function capMarker(text) {
-  if (text.length <= MARKER_MAX_CHARS) return { text, cut: false };
-  const head = text.slice(0, MARKER_MAX_CHARS);
-  const end = head.lastIndexOf('\n');
-  return { text: end > 0 ? head.slice(0, end) : head, cut: true };
+export function capMarkerLines(text) {
+  return text.split('\n').map((line) => line.slice(0, MARKER_LINE_MAX_CHARS)).join('\n');
 }
 
 /**
  * walks:<workflow>:<source> (P3, class maintenance: never red) for each line of the newest marker younger than 26 h;
  * the lines of one key merge into one finding. Only the newest marker counts: a newer marker without a blocked line
  * (a walk's run with nothing blocked) supersedes an older blocked one at once. A read that failed or was cut short by
- * its bounds (listing, run or zip): `walks:<workflow>:*` unjudged. A marker over MARKER_MAX_CHARS is judged as far as it
- * was read, the rest of `walks:<workflow>:*` unjudged.
+ * its bounds (listing, run or zip; a marker over the zip entry's limit is one): `walks:<workflow>:*` unjudged, and
+ * evaluateFeed names the walk in watcher:feed-github.
  */
 export function evaluateWalks(reads, nowMs, ids) {
   const { markerHoldMs } = RULES.walks.limits;
@@ -574,10 +572,6 @@ export function evaluateWalks(reads, nowMs, ids) {
       continue;
     }
     const lines = parseMarker(m.text, ids);
-    if (m.cut) {
-      unjudged.push(`walks:${r.workflow}:*`);
-      notes.push(`walks: ${r.workflow}: the marker of ${utcText(m.createdAtMs)} is over ${MARKER_MAX_CHARS} characters: the rest was not read`);
-    }
     if (lines.length === 0) {
       notes.push(`walks: ${r.workflow}: the marker of ${utcText(m.createdAtMs)} names nothing blocked`);
       continue;
@@ -1160,7 +1154,7 @@ async function readWalk(workflow, { gh, token, repo, fetchImpl, sleep, nowMs }) 
   if (!zip.ok) return { workflow, ok: false, message: `artifact ${art.id} of ${name}: ${zip.message}` };
   try {
     const text = readZipEntries(zip.bytes).filter((e) => !e.name.endsWith('/')).map((e) => e.data.toString('utf8')).join('\n');
-    return { workflow, ok: true, marker: { createdAtMs: art.createdAtMs, runId: art.runId, artifactId: art.id, ...capMarker(text) } };
+    return { workflow, ok: true, marker: { createdAtMs: art.createdAtMs, runId: art.runId, artifactId: art.id, text: capMarkerLines(text) } };
   } catch (e) {
     return { workflow, ok: false, message: `artifact ${art.id} of ${name}: not a readable zip (${errMsg(e)})` };
   }

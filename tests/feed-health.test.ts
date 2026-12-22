@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 import {
-  capMarker,
+  capMarkerLines,
   classifyFailure,
   collect,
   decodeManifestV2,
@@ -30,7 +30,7 @@ import {
   main,
   MANIFEST_V1_URL,
   MANIFEST_V2_URL,
-  MARKER_MAX_CHARS,
+  MARKER_LINE_MAX_CHARS,
   parseArgs,
   parseMarker,
   readManifestV1,
@@ -51,6 +51,8 @@ import {
 } from '../scripts/feed-health.mjs';
 import { mayTurnRed, parseFindingsDocument, RULES, type Finding } from '../scripts/lib/findings.mjs';
 import { trustedRun } from '../scripts/lib/trusted-runs.mjs';
+import type { ProviderCursor } from '../src/backfill-cursor.js';
+import { saturatedReport, stallReport } from '../src/backfill-plan.js';
 import { breakerPlan } from '../src/breaker.js';
 import { loadRegistry } from '../src/providers.js';
 import { enrichStatusV2 } from '../src/status-v2.js';
@@ -748,17 +750,13 @@ test('evaluateWalks: a one-off block clears with the walk\'s next run (its "#" m
   assert.equal(open, 49);
 });
 
-test('capMarker: a marker is read up to 2,000 characters, cut at the end of a line; what a longer one does not name stays unjudged', () => {
-  assert.equal(MARKER_MAX_CHARS, 2_000);
-  assert.deepEqual(capMarker('history: tmd stalled\n'), { text: 'history: tmd stalled\n', cut: false });
-  assert.deepEqual(capMarker('x'.repeat(2_000)), { text: 'x'.repeat(2_000), cut: false });
-  assert.deepEqual(capMarker('x'.repeat(2_001)), { text: 'x'.repeat(2_000), cut: true }, 'one line without an end');
-  const line = `history: tmd ${'z'.repeat(1_500)}\n`;
-  const capped = capMarker(`${line}history: usgs ${'z'.repeat(1_500)}\nhistory: emsc stalled\n`);
-  assert.deepEqual(capped, { text: line.trimEnd(), cut: true });
-  const r = evaluateWalks([{ workflow: 'history', ok: true, marker: { createdAtMs: MARKER_AT, runId: 1, ...capped } }], NOW, IDS);
-  assert.deepEqual([keys(r.findings), r.unjudged], [['walks:history:tmd'], ['walks:history:*']]);
-  assert.match(r.notes.join(), /walks: history: the marker of .* is over 2000 characters: the rest was not read/);
+test('capMarkerLines: each line is cut to 2,000 characters; no line is dropped, however many there are', () => {
+  assert.equal(MARKER_LINE_MAX_CHARS, 2_000);
+  assert.equal(capMarkerLines('history: tmd stalled\n'), 'history: tmd stalled\n');
+  assert.equal(capMarkerLines('x'.repeat(2_000)), 'x'.repeat(2_000));
+  assert.equal(capMarkerLines(`a\n${'x'.repeat(2_001)}\nb\n`), `a\n${'x'.repeat(2_000)}\nb\n`);
+  const many = 'history: tmd stalled\n'.repeat(5_000);
+  assert.equal(capMarkerLines(many), many);
 });
 
 test('readZipEntries: fflate zips, deflated and stored, both read; refuses no zip, too many entries, too large an entry, a lying size', () => {
@@ -1117,6 +1115,58 @@ test('collect: a walk marker search that fails or stays unsettled leaves the wal
   const unsettled = await judge(crowded);
   assert.deepEqual([keys(unsettled.findings), unsettled.unjudged], [['watcher:feed-github'], ['walks:history:*']]);
   assert.match(unsettled.notes.join('\n'), /too many artifacts of other runs/);
+});
+
+test('collect: every line of a long walk marker is read: each source it names opens its row', async () => {
+  // Backfill's own lines (src/backfill-plan.ts): nine saturated days of one source, then three stalled walks.
+  const job = (id: string, over: Partial<ProviderCursor>) => ({
+    p: loadRegistry().find((p) => p.id === id)!,
+    cur: { filledBackTo: '2024-06-01', windowDays: 1, done: false, failures: 0, lastCount: 0, lastRun: '', ...over },
+  });
+  const saturated = job('usgs', { saturatedDays: Array.from({ length: 9 }, (_, i) => `2024-05-0${i + 1}`) });
+  const stalled = ['emsc', 'geofon', 'ingv'].map((id) => job(id, { failures: 80, failingSince: '2026-10-18T10:00:00.000Z', lastError: 'HTTP 503' }));
+  const lines = [...saturatedReport([saturated], { raw: [], editions: [] }, NOW).blockers, ...stallReport(stalled).blockers];
+  assert.equal(lines.length, 12);
+  const text = lines.join('\n') + '\n';
+  assert.ok(text.length > MARKER_LINE_MAX_CHARS, `${text.length} characters in all`);
+  const name = 'walk-blocked-backfill';
+  const gh = new FakeGitHub();
+  gh.artifact(name, gh.run(100_001, 'backfill.yml', NOW - HOUR));
+  const c = clock();
+  const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: walkWorld(gh, { 1: text }).fetchImpl, now: c.now, sleep: c.sleep }));
+  assert.deepEqual([keys(r.findings), r.unjudged], [['walks:backfill:emsc', 'walks:backfill:geofon', 'walks:backfill:ingv', 'walks:backfill:usgs'], []]);
+  assert.match(byKey(r.findings)['walks:backfill:usgs']!.text, /\(\+8 more\)/);
+});
+
+test('collect: a walk marker line over 2,000 characters is cut and files under its source; the lines after it are read', async () => {
+  const name = 'walk-blocked-history';
+  const gh = new FakeGitHub();
+  gh.artifact(name, gh.run(100_001, 'history.yml', NOW - HOUR));
+  const c = clock();
+  const text = `history: tmd ${'z'.repeat(3_000)}\nhistory: ${'z'.repeat(3_000)} usgs\nhistory: emsc stalled\n`;
+  const inputs = await collect({ readFile: switchesOff, env: ENV, fetchImpl: walkWorld(gh, { 1: text }).fetchImpl, now: c.now, sleep: c.sleep });
+  const read = inputs.walks!.find((w) => w.workflow === 'history')!;
+  assert.deepEqual(read.ok && read.marker?.text.split('\n').map((l) => l.length), [2_000, 2_000, 'history: emsc stalled'.length, 0]);
+  const r = evaluateFeed(inputs);
+  assert.deepEqual([keys(r.findings), r.unjudged], [['walks:history:emsc', 'walks:history:run', 'walks:history:tmd'], []], 'a source named past the cut is not read: the line is about the walk');
+});
+
+test('collect: a walk marker over the 1 MB limit is a failed read: the walk stays unjudged and the board says so', async () => {
+  const name = 'walk-blocked-history';
+  const gh = new FakeGitHub();
+  gh.artifact(name, gh.run(100_001, 'history.yml', NOW - HOUR));
+  const line = 'history: tmd stalled\n';
+  const c = clock();
+  const over = line.repeat(Math.ceil((ZIP_MAX_ENTRY_BYTES + 1) / line.length));
+  const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: walkWorld(gh, { 1: over }).fetchImpl, now: c.now, sleep: c.sleep }));
+  assert.deepEqual([keys(r.findings), r.unjudged], [['watcher:feed-github'], ['walks:history:*']]);
+  assert.deepEqual(byKey(r.findings)['watcher:feed-github']!.members, ['walks:history']);
+  assert.match(byKey(r.findings)['watcher:feed-github']!.text, /^walks:history:\* not judged this run: .*the history walk's marker: artifact 1 of walk-blocked-history: not a readable zip \(blocked\.txt: \d+ bytes, over 1000000\)/);
+  // Just under it, thousands of lines are read.
+  const c2 = clock();
+  const under = line.repeat(Math.floor(ZIP_MAX_ENTRY_BYTES / line.length));
+  const ok = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: walkWorld(gh, { 1: under }).fetchImpl, now: c2.now, sleep: c2.sleep }));
+  assert.deepEqual([keys(ok.findings), ok.unjudged], [['walks:history:tmd'], []]);
 });
 
 test('main --findings: a healthy run writes a valid document and exits 0; only GitHub calls carry the token, and it is never logged', async () => {

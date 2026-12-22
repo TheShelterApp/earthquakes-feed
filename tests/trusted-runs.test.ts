@@ -116,6 +116,17 @@ test('findTrustedArtifacts: in the search by runs a skipped run costs no read; p
   assert.equal(perRun(many), MAX_RUNS);
 });
 
+test('findTrustedArtifacts: in the search by runs each listed run is checked again, whatever the listing\'s filters let through', async () => {
+  const gh = new FakeGitHub();
+  const own = gh.artifact(NAME, gh.run(1, FILE, NOW - 25 * HOUR));
+  gh.crowd(NAME, FILE, MAX_LISTING_PAGES * PER_PAGE + 1, NOW - 24 * HOUR);
+  // The runs listing answers every run of the crowd too, newest first, as if it had no event and branch filter.
+  const newest = [...gh.runs.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  const get = async (path: string): Promise<unknown> => (path.includes('/workflows/') ? { total_count: 11, workflow_runs: [...newest.slice(0, 10), gh.runs.get(1)] } : gh.get(path));
+  const r = await search(gh, { get });
+  assert.deepEqual([r.ok, r.complete, r.artifacts.map((a) => a.id)], [true, true, [own.id]]);
+});
+
 test('findTrustedArtifacts: a failed read, whichever it is, is no answer; so is a body without its list', async () => {
   const gh = new FakeGitHub();
   gh.artifact(NAME, gh.run(1, FILE, NOW - 25 * HOUR));

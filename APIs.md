@@ -1360,7 +1360,7 @@ request like any other error; the other sources go on.
 | FDSN live and sweeps, custom adapters' JSON and XML, discovery probes | 16 MiB |
 | Deep history windows, statistics counts | 64 MiB |
 | RSS feeds and HTML or script pages | 4 MiB (PHIVOLCS 8 MiB) |
-| Earliest solutions | 32 MiB for a whole day, 8 MiB for one event |
+| Earliest solutions | 32 MiB for a whole day or for one event (a ComCat event with every superseded product reaches 15 MB) |
 | Any request that starts over plain http (`mexico`, `koeri`) | 1 MiB |
 | CWA's zip bundles | 4 MiB as downloaded; 64 entries, 1 MiB each, 8 MiB unpacked and 2 MiB packed in all |
 

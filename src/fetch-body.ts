@@ -18,9 +18,12 @@ export const BODY_CAPS = {
   live: 16 * MiB,
   /** Deep history windows and statistics counts: a page of 20,000 GeoJSON features is about 24 MB. */
   history: 64 * MiB,
-  /** The earliest-solutions collector: a whole UTC day with every origin, and one event with every version. */
+  /** The earliest-solutions collector: a whole UTC day with every origin, and one event with every version. One ComCat
+   *  event with every superseded product is far larger than an ordinary answer: measured 2026-12-22, ci38457511
+   *  (Ridgecrest M7.1) 14,577,793 bytes, the next largest found 5.5 to 6.9 MB; GEOFON's all-origins day 2023-02-06,
+   *  0.78 MB. */
   firstSolutionsDay: 32 * MiB,
-  firstSolutionsEvent: 8 * MiB,
+  firstSolutionsEvent: 32 * MiB,
   /** Any request that starts over plain http, whatever cap it asked for. */
   cleartext: MiB,
   /** RSS feeds and HTML or script pages. */

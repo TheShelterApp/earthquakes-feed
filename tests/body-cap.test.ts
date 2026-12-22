@@ -81,8 +81,10 @@ const WRAPPERS: { name: string; cap: number; get: (url: string) => Promise<unkno
 ];
 
 test('body caps: the table by kind of source, far above the largest real answer (PHIVOLCS 1.9 MB, 2026-11-16)', () => {
-  assert.deepEqual(BODY_CAPS, { live: 16 * MiB, history: 64 * MiB, firstSolutionsDay: 32 * MiB, firstSolutionsEvent: 8 * MiB, cleartext: MiB, page: 4 * MiB, phivolcs: 8 * MiB, zip: 4 * MiB });
+  assert.deepEqual(BODY_CAPS, { live: 16 * MiB, history: 64 * MiB, firstSolutionsDay: 32 * MiB, firstSolutionsEvent: 32 * MiB, cleartext: MiB, page: 4 * MiB, phivolcs: 8 * MiB, zip: 4 * MiB });
   assert.ok(BODY_CAPS.page > 2 * 1_877_164);
+  // One ComCat event with every superseded product (ci38457511, 2026-12-22).
+  assert.ok(BODY_CAPS.firstSolutionsEvent >= 2 * 14_577_793);
 });
 
 test('body caps: every wrapper reads an answer of exactly its cap and refuses one a byte longer', async (t) => {

@@ -1,3 +1,4 @@
+import { AnswerTooLargeError, MAX_ANSWER_ROWS } from './fetch-body.js';
 import type { Extra, RawObs } from './types.js';
 import { flattenScalars, knownAliasIdsOf, num, parseUtcMs } from './util.js';
 
@@ -95,8 +96,11 @@ export function repairEmptyArrayElements(body: string): { text: string; removed:
   return { text: text + body.slice(last), removed: drop.size };
 }
 
-/** Tolerant parser for USGS-GeoJSON and EMSC seismicportal `format=json` (a GeoJSON superset). */
-export function parseGeoJSON(body: string, provider: string, stats?: ParseStats): RawObs[] {
+const tooManyRecords = (maxRows: number): AnswerTooLargeError => new AnswerTooLargeError(`answer over ${maxRows} records`);
+
+/** Tolerant parser for USGS-GeoJSON and EMSC seismicportal `format=json` (a GeoJSON superset). An answer of more than
+ *  `maxRows` features is refused whole (AnswerTooLargeError). */
+export function parseGeoJSON(body: string, provider: string, stats?: ParseStats, maxRows: number = MAX_ANSWER_ROWS): RawObs[] {
   let json: { features?: unknown[] };
   try {
     json = JSON.parse(body) as { features?: unknown[] };
@@ -108,6 +112,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats)
     if (stats) stats.emptySlots = fixed.removed;
   }
   const features = Array.isArray(json.features) ? json.features : [];
+  if (features.length > maxRows) throw tooManyRecords(maxRows);
   if (stats) stats.rows = features.length;
   const out: RawObs[] = [];
   for (const f of features) {
@@ -226,25 +231,38 @@ export function iscUntrustedMagnitude(provider: string, fields: Extra): boolean 
   return ISC_UNTRUSTED_MW_AUTHORS.has(author) && /^mw/i.test(type);
 }
 
+/** The most columns of a text row that are read (a real bulletin has 8 to 14). */
+const MAX_COLUMNS = 64;
+
 /**
  * FDSN "text" bulletin: one `|`-separated row per event under a `#` header line that names the columns
  * (FDSN_TEXT_COLUMNS). Every column is also kept verbatim in `fields` under its header name. An ISC row whose
  * magnitude is one the feed does not take (iscUntrustedMagnitude) is read without a magnitude and magnitude type.
+ * An answer of more than `maxRows` rows is refused whole (AnswerTooLargeError).
  */
-export function parseFdsnText(body: string, provider: string, stats?: ParseStats): RawObs[] {
-  const lines = body.split('\n');
-  if (stats) stats.rows = lines.filter((l) => l.trim() && !l.trim().startsWith('#')).length;
+export function parseFdsnText(body: string, provider: string, stats?: ParseStats, maxRows: number = MAX_ANSWER_ROWS): RawObs[] {
+  let header: string | undefined;
+  const rows: string[] = [];
+  // Line by line, not split('\n'): the rows are counted before anything is built from them.
+  for (let from = 0; from <= body.length; ) {
+    let to = body.indexOf('\n', from);
+    if (to < 0) to = body.length;
+    const line = body.slice(from, to);
+    from = to + 1;
+    if (header === undefined && line.startsWith('#')) header = line;
+    const row = line.trim();
+    if (!row || row.startsWith('#')) continue;
+    if (rows.push(row) > maxRows) throw tooManyRecords(maxRows);
+  }
+  if (stats) stats.rows = rows.length;
   // Header names the columns (they vary: SCEDC adds ET/GT + a "Longtitude" typo; RESIF
   // uses MagnitudeType/MagnitudeAuthor; NRCan sends 8) — capture every column verbatim by its real name.
-  const header = lines.find((l) => l.startsWith('#'));
-  const cols = header ? header.replace(/^#/, '').split('|').map((s) => s.trim()) : [];
+  const cols = header ? header.replace(/^#/, '').split('|', MAX_COLUMNS).map((s) => s.trim()) : [];
   const at = fdsnTextColumns(cols);
   const bilingual = BILINGUAL_PLACE_PROVIDERS.has(provider);
   const out: RawObs[] = [];
-  for (const line of lines) {
-    const row = line.trim();
-    if (!row || row.startsWith('#')) continue;
-    const c = row.split('|');
+  for (const row of rows) {
+    const c = row.split('|', MAX_COLUMNS);
     if (c.length < 5) continue;
     // The cell as sent (num / parseUtcMs read it as before; strings are trimmed).
     const cell = (k: FdsnTextColumn): string | undefined => {

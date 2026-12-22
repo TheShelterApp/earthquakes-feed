@@ -403,7 +403,8 @@ export async function remediateDay(day: string, tasks: readonly DayTask[], idx: 
   // Every task skipped and the current edition already built from every raw: nothing new to build.
   if (!fetched.length && tasks.length && res.notFetched.length === tasks.length && currentEdition(idx, day) && unbuiltRaws(idx, day).length === 0) return res;
   const rows: RawObs[] = fetched.flatMap((f) => f.rows);
-  for (const r of others) rows.push(...parseRawText(readIndexed(deps.store, r, deps.work)).rows);
+  // Row by row here and below: a raw asset can hold more rows than one call takes as arguments (util.ts minOf).
+  for (const r of others) for (const row of parseRawText(readIndexed(deps.store, r, deps.work)).rows) rows.push(row);
 
   // 4) The edition (fresh nodes: buildDayEdition ingests into them), its check, then the uploads: raws first.
   const fresh = new Map([...context].map(([d, nodes]) => [d, nodes.map((n) => structuredClone(n))]));

@@ -1,5 +1,6 @@
 import { guardRows } from './admit.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
+import { AnswerTooLargeError, BODY_CAPS, HISTORY_MAX_ANSWER_ROWS, fetchTextBounded } from './fetch-body.js';
 import type { ProviderConfig, RawObs } from './types.js';
 
 /**
@@ -7,9 +8,9 @@ import type { ProviderConfig, RawObs } from './types.js';
  * at a time with at least `spacingMs` between the end of one and the start of the next; HTTP 429 / 5xx answers wait
  * (Retry-After when the source sends one, else 5 s doubling, capped at 2 min) and are retried a few times (a
  * Retry-After over 2 min ends the attempt at once and is handed back, so the walk asks no sooner); a window
- * whose answer fills the page or times out is split in two. A range that cannot be fetched whole fails as a whole:
- * the caller uploads nothing for it and the next run asks again. A source with a count service (ComCat's
- * `fdsnws/event/1/count`) is asked for the count first: a window over the page is split before it is fetched, and
+ * whose answer fills the page, is over the byte or record cap (src/fetch-body.ts) or times out is split in two. A range
+ * that cannot be fetched whole fails as a whole: the caller uploads nothing for it and the next run asks again. A source
+ * with a count service (ComCat's `fdsnws/event/1/count`) is asked for the count first: a window over the page is split before it is fetched, and
  * the rows of every window must equal the count the source gave for it. Two sources have one: ComCat
  * (`fdsnws/event/1/count`, USGS's extension of FDSN) and EMSC (`fdsnws/event/1/count`, the `counts` resource of its
  * WADL; it answers `{"count":N}` for `format=json`, HTTP 500 for `format=geojson`). Measured 2026-10-06: none of the
@@ -35,16 +36,12 @@ export type HistoryFetcher = (url: string, timeoutMs: number) => Promise<HttpAns
 export const HISTORY_USER_AGENT = 'earthquakes-feed-history/1.0 (+https://github.com/TheShelterApp/earthquakes-feed; deep-history backfill, one request at a time)';
 
 export async function fetchHttp(url: string, timeoutMs: number): Promise<HttpAnswer> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  const started = performance.now();
-  try {
-    const res = await fetch(url, { signal: ctrl.signal, headers: { 'user-agent': HISTORY_USER_AGENT, accept: 'application/json, text/plain, */*' } });
-    const body = await res.text();
-    return { status: res.status, body, latencyMs: Math.round(performance.now() - started), retryAfterMs: parseRetryAfter(res.headers.get('retry-after'), Date.now()) };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { status, headers, body, latencyMs } = await fetchTextBounded(url, {
+    timeoutMs,
+    maxBytes: BODY_CAPS.history,
+    headers: { 'user-agent': HISTORY_USER_AGENT, accept: 'application/json, text/plain, */*' },
+  });
+  return { status, body, latencyMs, retryAfterMs: parseRetryAfter(headers.get('retry-after'), Date.now()) };
 }
 
 /** Retry-After as delta-seconds or an HTTP date, in ms from `nowMs`; null when absent or unreadable. */
@@ -161,7 +158,7 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
   /** A Retry-After over BACKOFF_CAP_MS: returned to the caller, which waits it out across runs. */
   let longRetryAfterMs: number | null = null;
   /** One GET at the polite pace, with the 429 / 5xx / network retries. */
-  const get = async (url: string): Promise<HttpAnswer | { status: null; error: string; timeout: boolean }> => {
+  const get = async (url: string): Promise<HttpAnswer | { status: null; error: string; timeout: boolean; tooLarge?: boolean }> => {
     for (let attempt = 0; ; attempt++) {
       const wait = pace.lastEndMs + o.spacingMs - now();
       if (wait > 0) await sleep(wait);
@@ -177,6 +174,11 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
         ans = await fetcher(url, o.timeoutMs);
       } catch (e) {
         err = e instanceof Error ? e.message : String(e);
+        // Asking the same again would be answered the same: not retried, the window is split.
+        if (e instanceof AnswerTooLargeError) {
+          pace.lastEndMs = now();
+          return { status: null, error: err, timeout: false, tooLarge: true };
+        }
         timeout = /abort/i.test(err) || (e instanceof Error && e.name === 'AbortError');
       }
       pace.lastEndMs = now();
@@ -232,14 +234,15 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
       if (count === 0) return { kind: 'answer', log: { start: new Date(ws).toISOString(), end: new Date(we).toISOString(), rows: 0, count: 0, http: c.status, ms: c.latencyMs }, obs: [], empty: 0 };
     }
     const a = await get(historyQueryUrl(p, ws, we, { limit: o.limit, minMagnitude: o.minMagnitude }));
-    if (a.status == null) return a.timeout ? { kind: 'split', why: 'timeout' } : { kind: 'fail', error: `${span}: ${a.error}` };
+    if (a.status == null) return a.timeout || a.tooLarge ? { kind: 'split', why: a.timeout ? 'timeout' : a.error } : { kind: 'fail', error: `${span}: ${a.error}` };
     let obs: RawObs[] = [];
     const stats: ParseStats = { rows: 0 };
     if (a.status === 200) {
       try {
         // The counts below are the parser's (stats.rows), so the time check does not change them.
-        obs = guardRows(p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats) : parseFdsnText(a.body, p.id, stats), Date.now()).rows;
+        obs = guardRows(p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS) : parseFdsnText(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS), Date.now()).rows;
       } catch (e) {
+        if (e instanceof AnswerTooLargeError) return { kind: 'split', why: e.message };
         return { kind: 'fail', error: `${span}: unreadable answer (${e instanceof Error ? e.message : String(e)})` };
       }
     } else if (!isNoData(p, a.status)) {

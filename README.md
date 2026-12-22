@@ -210,7 +210,8 @@ HTML bulletin is read by a custom adapter (hypocentre parameters only).
   a third of the runs its timeout instead of all of them. Tuned for freshness over run time on the week 2026-11-07 →
   11-13 (2,010 runs): 4 skipped source-runs that would have answered, against 98 with the first tuning (3 runs, back-off
   up to 12); the core sources `usgs`, `emsc` and `geofon` are always asked (`src/breaker.ts`; APIs.md *Failing and
-  silent sources*).
+  silent sources*). Each answer is read under a byte cap, one deadline and checked redirects (APIs.md *What a source may
+  answer*).
 - **One writer at a time:** `aggregate`, `backfill`, `archive` (and `derive` dispatched by hand) share the concurrency
   group `earthquakes-feed-writer` with `queue: max`, so a run waits its turn instead of being cancelled by the next
   one; every commit to `data` goes through `scripts/push-data.sh` (fetch, rebase, retry, fail loudly on a conflict). The

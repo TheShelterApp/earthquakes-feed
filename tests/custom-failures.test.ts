@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
-import { CUSTOM_ADAPTERS } from '../src/custom.js';
+import { CUSTOM_ADAPTERS, GET_DEADLINE_MS } from '../src/custom.js';
+import { BODY_CAPS, ZIP_LIMITS } from '../src/fetch-body.js';
 import { fetchProvider, loadRegistry } from '../src/providers.js';
 import type { ProviderConfig } from '../src/types.js';
 
@@ -122,4 +123,101 @@ test('ign: a file without a readable dias30 is an error, not an empty list', asy
   await serve({ '/a.js': 'var dias30 = {"features": []};' }, async (base) => {
     assert.deepEqual(await CUSTOM_ADAPTERS.ign!(cfgOf('ign', `${base}a.js`), NOW), [], 'an empty list stays a valid answer');
   });
+});
+
+// --- CWA's zip bundles are unpacked under limits (src/fetch-body.ts ZIP_LIMITS) ------------------------------------
+
+const MiB = 1024 * 1024;
+
+/** `zip` with the declared unpacked size of its first central directory entry rewritten. */
+function declaring(zip: Uint8Array, size: number): Uint8Array {
+  const out = Buffer.from(zip);
+  out.writeUInt32LE(size, out.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 24);
+  return out;
+}
+
+/** `zip` with a zip64 end record that says the directory holds `entries` entries. */
+function claiming(zip: Uint8Array, entries: number): Uint8Array {
+  const src = Buffer.from(zip);
+  const end = src.length - 22;
+  const record = Buffer.alloc(56);
+  record.writeUInt32LE(0x06064b50, 0);
+  record.writeUInt32LE(entries, 32);
+  record.writeUInt32LE(src.readUInt32LE(end + 16), 48);
+  const locator = Buffer.alloc(20);
+  locator.writeUInt32LE(0x07064b50, 0);
+  locator.writeUInt32LE(end, 8);
+  return Buffer.concat([src.subarray(0, end), record, locator, src.subarray(end)]);
+}
+
+const files = (n: number, body: (i: number) => Uint8Array, ext = 'xml'): Record<string, Uint8Array> =>
+  Object.fromEntries(Array.from({ length: n }, (_, i) => [`f${i}.${ext}`, body(i)]));
+const noise = (n: number): Uint8Array => {
+  const out = new Uint8Array(n);
+  for (let i = 0, x = 1; i < n; i++) out[i] = x = (x * 48_271) % 2_147_483_647;
+  return out;
+};
+
+const REFUSED: [string, () => Uint8Array, RegExp][] = [
+  ['65 entries', () => zipSync(files(65, () => strToU8(cwaXml))), /zip: over 64 entries/],
+  ['65 entries, none of them XML', () => zipSync(files(65, () => strToU8('x'), 'txt')), /zip: over 64 entries/],
+  ['a 2 MiB entry', () => zipSync({ 'a.xml': new Uint8Array(2 * MiB) }), /zip: an entry over 1048576 bytes/],
+  ['an entry declaring 4 GB', () => declaring(zipSync({ 'a.xml': strToU8(cwaXml) }), 0xfffffff0), /zip: an entry over/],
+  ['a stored entry over 1 MiB that declares 10 bytes', () => declaring(zipSync({ 'a.xml': new Uint8Array(1.5 * MiB) }, { level: 0 }), 10), /zip: an entry over/],
+  ['9 MiB in all', () => zipSync(files(9, () => new Uint8Array(MiB))), /zip: over 8388608 bytes unpacked/],
+  ['2.4 MiB packed', () => zipSync(files(3, () => noise(0.8 * MiB)), { level: 0 }), /zip: over 2097152 bytes packed/],
+  ['a zip64 record claiming millions of entries', () => claiming(zipSync({ 'a.xml': strToU8(cwaXml) }), 5_000_000), /zip: over 64 entries/],
+  ['a bundle over its download cap', () => new Uint8Array(BODY_CAPS.zip + 1), /body over \d+ bytes/],
+];
+
+test('cwa: a bundle past a zip limit is refused whole and the other bundle\'s rows are kept', async () => {
+  assert.deepEqual(ZIP_LIMITS, { entries: 64, entryBytes: MiB, totalBytes: 8 * MiB, packedBytes: 2 * MiB });
+  const good = zipSync({ 'a.xml': strToU8(cwaXml) });
+  for (const [name, bad, error] of REFUSED) {
+    const zip = bad();
+    // Both bundles refused: the adapter fails and names the limit. (Over plain http a bundle is capped at 1 MiB, so
+    // the bundles larger than that come from a stub in the next test.)
+    if (zip.length <= MiB) {
+      await serve({ '/E-A0015-001.zip': zip, '/E-A0016-001.zip': zip }, async (base) => {
+        await assert.rejects(CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW), error, name);
+      });
+      await serve({ '/E-A0015-001.zip': zip, '/E-A0016-001.zip': good }, async (base) => {
+        assert.deepEqual((await CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW)).map((o) => o.providerEventId), ['1150000000000001'], name);
+      });
+    }
+  }
+  // At the limit: 64 entries are read.
+  await serve({ '/E-A0016-001.zip': zipSync(files(ZIP_LIMITS.entries, () => strToU8(cwaXml))) }, async (base) => {
+    assert.equal((await CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW)).length, 1);
+  });
+});
+
+test('cwa: the limits hold for the bundles as the https bucket serves them', async (t) => {
+  let zip: Uint8Array = new Uint8Array();
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(zip)));
+  for (const [name, bad, error] of REFUSED) {
+    zip = bad();
+    await assert.rejects(CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', 'https://bucket.example/'), NOW), error, name);
+  }
+});
+
+test('cwa: an entry longer than it declares is cut at the declared size', async () => {
+  const short = declaring(zipSync({ 'a.xml': strToU8(cwaXml + ' '.repeat(512 * 1024)) }), 10);
+  await serve({ '/E-A0015-001.zip': short, '/E-A0016-001.zip': zipSync({ 'a.xml': strToU8(cwaXml) }) }, async (base) => {
+    assert.equal((await CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW)).length, 1);
+  });
+});
+
+test('cwa: one bundle\'s attempts share one deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const asked: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    asked.push(url);
+    // Each attempt takes 30 s of the clock and fails.
+    t.mock.timers.setTime(Date.now() + 30_000);
+    throw new Error('fetch failed');
+  });
+  assert.equal(GET_DEADLINE_MS, 45_000);
+  await assert.rejects(CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', 'https://bucket.example/'), NOW), /every request failed \(2; last: deadline: 45000 ms spent after 2 attempt\(s\); last: fetch failed\)/);
+  assert.equal(asked.length, 4, 'two attempts a bundle, not three');
 });

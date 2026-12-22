@@ -7,6 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { extractTarball } from './archive-io.js';
 import { eventDayKey, loadEventMap } from './bitemporal.js';
 import { EVENT_MAP_HORIZON_DAYS, REPO, dataPaths, envNumber } from './config.js';
+import { AnswerTooLargeError, BODY_CAPS, fetchTextBounded } from './fetch-body.js';
 import {
   type FirstSolutionsCursor,
   type SourceCursor,
@@ -52,6 +53,8 @@ import type { EventNode } from './types.js';
  * Politeness: one lane per source, every source on its own host, requests in a lane strictly one after another and
  * at least FIRST_SOLUTIONS_MIN_INTERVAL_MS (1 s) apart, the feed's User-Agent, Retry-After honoured, transient errors
  * retried three times with growing pauses (2 s, 8 s, 30 s), then the lane stops for the run and resumes where it stood.
+ * An answer over its cap (src/fetch-body.ts) is not asked again in the run: the lane stops there, and after
+ * TOO_LARGE_RETRIES such runs the day, or the one report, is recorded as missing.
  * A run stops taking work after FIRST_SOLUTIONS_BUDGET_MS (30 min), so the job ends far inside its 45-minute timeout.
  *
  * Environment: DATA_DIR (a checkout of `data`, read only), FIRST_SOLUTIONS_OUT (output directory, default
@@ -78,6 +81,9 @@ export const GONE_STREAK_LIMIT = 50;
  *  is empty now too: a node that is down answers 204 to everything, as NOA did on 2026-10-01): asked again in later
  *  runs, recorded as missing on the third such answer. */
 export const EMPTY_DAY_RETRIES = 3;
+/** An answer over its cap (BODY_CAPS.firstSolutionsDay or firstSolutionsEvent) is asked for in this many runs; the last
+ *  records the day, or the one report of a one-event source, as missing and the walk goes on. */
+export const TOO_LARGE_RETRIES = 3;
 /** A lane takes no day of a further event month once its records of the run cover this many months. Each month is one
  *  chunk upload at the end of the run (with its Release checks, a few seconds each); a day source answers a whole day
  *  per request and would otherwise reach dozens of months in one run (GEOFON's 1,170 days with reports at 1–3 s each)
@@ -89,7 +95,7 @@ export interface HttpAnswer {
   body: string;
   retryAfterMs: number | null;
 }
-export type HttpGet = (url: string, opts: { timeoutMs: number; accept: string }) => Promise<HttpAnswer>;
+export type HttpGet = (url: string, opts: { timeoutMs: number; accept: string; maxBytes: number }) => Promise<HttpAnswer>;
 
 function retryAfterMs(v: string | null): number | null {
   if (!v) return null;
@@ -99,16 +105,9 @@ function retryAfterMs(v: string | null): number | null {
   return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
 }
 
-export const httpGet: HttpGet = async (url, { timeoutMs, accept }) => {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: ctrl.signal, headers: { 'user-agent': USER_AGENT, accept } });
-    const body = await res.text();
-    return { status: res.status, body, retryAfterMs: retryAfterMs(res.headers.get('retry-after')) };
-  } finally {
-    clearTimeout(timer);
-  }
+export const httpGet: HttpGet = async (url, { timeoutMs, accept, maxBytes }) => {
+  const { status, headers, body } = await fetchTextBounded(url, { timeoutMs, maxBytes, headers: { 'user-agent': USER_AGENT, accept } });
+  return { status, body, retryAfterMs: retryAfterMs(headers.get('retry-after')) };
 };
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -135,18 +134,21 @@ export class Pacer {
 export type Fetched =
   | { kind: 'ok'; status: number; body: string; attempts: number }
   | { kind: 'gone'; status: number; attempts: number }
+  | { kind: 'too_large'; error: string; attempts: number }
   | { kind: 'fail'; error: string; attempts: number };
 
 /** One request with pacing and retries: 2xx with content is `ok`; 204, 404, 409, 410 and other 4xx (but 429) are
- *  `gone`; 429, 5xx, timeouts and network errors are retried, then `fail`. */
-export async function fetchPolitely(url: string, src: Pick<HistorySource, 'timeoutMs' | 'accept'>, pacer: Pacer, get: HttpGet, wait: (ms: number) => Promise<void> = sleep): Promise<Fetched> {
+ *  `gone`; 429, 5xx, timeouts and network errors are retried, then `fail`; an answer over the source's cap is
+ *  `too_large` at once. */
+export async function fetchPolitely(url: string, src: Pick<HistorySource, 'timeoutMs' | 'accept' | 'unit'>, pacer: Pacer, get: HttpGet, wait: (ms: number) => Promise<void> = sleep): Promise<Fetched> {
   let lastError = '';
   for (let attempt = 0; attempt <= RETRY_PAUSES_MS.length; attempt++) {
     await pacer.before(url);
     let ans: HttpAnswer | null = null;
     try {
-      ans = await get(url, { timeoutMs: src.timeoutMs, accept: src.accept });
+      ans = await get(url, { timeoutMs: src.timeoutMs, accept: src.accept, maxBytes: src.unit === 'day' ? BODY_CAPS.firstSolutionsDay : BODY_CAPS.firstSolutionsEvent });
     } catch (err) {
+      if (err instanceof AnswerTooLargeError) return { kind: 'too_large', error: err.message, attempts: attempt + 1 };
       lastError = err instanceof Error ? (err.name === 'AbortError' ? `timeout after ${src.timeoutMs} ms` : err.message) : String(err);
     }
     if (ans) {
@@ -459,7 +461,15 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         break;
       }
       let recs: FirstSolutionRecord[];
-      if (res.kind === 'gone') {
+      if (res.kind === 'too_large') {
+        const tries = (cur.pending?.day === day ? (cur.pending.tooLarge ?? 0) : 0) + 1;
+        if (tries < TOO_LARGE_RETRIES) {
+          setPending({ day, offset: 0, tooLarge: tries });
+          out.error = `${day}: ${res.error}; asked again next run (${tries}/${TOO_LARGE_RETRIES})`;
+          break;
+        }
+        recs = ids.map((id) => missingRecord(src, { provider: src.provider, providerEventId: id, day, collected }, 'answer too large'));
+      } else if (res.kind === 'gone') {
         // Any other client error to a day query means the request itself is refused (a parameter the node stopped
         // supporting): never record a whole day as missing for that.
         if (res.status !== 204 && res.status !== 404) {
@@ -478,7 +488,8 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
             out.error = `${day}: no content (HTTP ${res.status}), and the check of ${cur.contentDay} failed: ${probe.error}`;
             break;
           }
-          alive = probe.kind === 'ok';
+          // An answer over the cap has content, and so shows the node is up.
+          alive = probe.kind === 'ok' || probe.kind === 'too_large';
         }
         if (!alive) {
           const tries = (cur.pending?.day === day ? (cur.pending.empty ?? 0) : 0) + 1;
@@ -500,13 +511,16 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         const have = new Set(recs.map((r) => r.provider_event_id));
         for (const id of ids) if (!have.has(id)) recs.push(missingRecord(src, { provider: src.provider, providerEventId: id, day, collected }, 'not in the day answer'));
       }
-      out.records.push(...recs);
+      // One at a time: a day can list more events than one call takes as arguments (util.ts minOf).
+      for (const rec of recs) out.records.push(rec);
       finishDay(day);
       continue;
     }
 
     // One request per report, resumable inside the day.
     let i = cur.pending?.day === day && moveCursor ? cur.pending.offset : 0;
+    /** The report that answered over the cap in an earlier run, and in how many. */
+    let held = cur.pending?.day === day && moveCursor && cur.pending.tooLargeId != null ? { tooLargeId: cur.pending.tooLargeId, tooLarge: cur.pending.tooLarge ?? 0 } : null;
     let streakStart = -1;
     let streakRecords = 0;
     for (; i < ids.length; i++) {
@@ -519,6 +533,18 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         break;
       }
       const at = ctx.collectedAt();
+      if (res.kind === 'too_large') {
+        const tries = (held?.tooLargeId === id ? held.tooLarge : 0) + 1;
+        if (tries < TOO_LARGE_RETRIES) {
+          held = { tooLargeId: id, tooLarge: tries };
+          out.error = `${src.provider}:${id}: ${res.error}; asked again next run (${tries}/${TOO_LARGE_RETRIES})`;
+          break;
+        }
+        out.records.push(missingRecord(src, { provider: src.provider, providerEventId: id, day, collected: at }, 'answer too large'));
+        streakStart = -1;
+        streakRecords = 0;
+        continue;
+      }
       if (res.kind === 'gone') {
         if (streakStart < 0) streakStart = i;
         streakRecords++;
@@ -544,7 +570,8 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
       finishDay(day);
       continue;
     }
-    setPending({ day, offset: i });
+    // The count stays while its report is still ahead, also when the run stopped before reaching it.
+    setPending({ day, offset: i, ...(held && ids.indexOf(held.tooLargeId) >= i ? held : {}) });
     break;
   }
   return out;

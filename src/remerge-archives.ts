@@ -259,7 +259,7 @@ function contextDays(ctx: RemergeArchivesCtx, cache: AssetCache, days: string[],
       label = text ? 'data:events' : '';
     }
     if (!text) continue;
-    nodes.push(...textNodes(text));
+    for (const node of textNodes(text)) nodes.push(node);
     found.push(day);
     if (label && !labels.includes(label)) labels.push(label);
     if (sha && !shas.includes(sha)) shas.push(sha);

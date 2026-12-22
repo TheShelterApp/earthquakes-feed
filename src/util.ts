@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { relative } from 'node:path';
 import { CATALOGUE_MIRRORS, CATALOGUE_MIRROR_ID_PREFIX, COMCAT_ID_PREFIX, COMCAT_PROVIDER } from './config.js';
+import { BODY_CAPS, fetchTextBounded } from './fetch-body.js';
 
 export const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
@@ -55,6 +56,21 @@ export function readMarkerEpoch(root: string, f: string): number {
   return epoch;
 }
 
+/** The smallest of any number of values, null for none. Math.min(...list) passes every value as an argument, which has
+ *  a limit of about 100,000; this has none. */
+export function minOf(values: Iterable<number>): number | null {
+  let min: number | null = null;
+  for (const v of values) if (min == null || v < min) min = v;
+  return min;
+}
+
+/** The largest of any number of values, null for none (minOf). */
+export function maxOf(values: Iterable<number>): number | null {
+  let max: number | null = null;
+  for (const v of values) if (max == null || v > max) max = v;
+  return max;
+}
+
 export function num(v: unknown): number | null {
   if (v == null || v === '') return null;
   const n = typeof v === 'number' ? v : Number(v);
@@ -105,23 +121,17 @@ export interface FetchResult {
   latencyMs: number;
 }
 
-export async function fetchText(url: string, timeoutMs: number): Promise<FetchResult> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  const started = performance.now();
-  try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: {
-        'user-agent': 'earthquakes-feed/0.1 (+https://earthquakes-feed.theshelter.app)',
-        accept: 'application/json, text/plain, */*',
-      },
-    });
-    const body = await res.text();
-    return { status: res.status, body, latencyMs: Math.round(performance.now() - started) };
-  } finally {
-    clearTimeout(timer);
-  }
+/** One GET of a source (src/fetch-body.ts): the answer's status and text, at most `maxBytes` of it. */
+export async function fetchText(url: string, timeoutMs: number, maxBytes: number = BODY_CAPS.live): Promise<FetchResult> {
+  const { status, body, latencyMs } = await fetchTextBounded(url, {
+    timeoutMs,
+    maxBytes,
+    headers: {
+      'user-agent': 'earthquakes-feed/0.1 (+https://earthquakes-feed.theshelter.app)',
+      accept: 'application/json, text/plain, */*',
+    },
+  });
+  return { status, body, latencyMs };
 }
 
 /** The ComCat event id a COMCAT_ID_PROVIDERS native id names (AEC `aka2026…` → itself, NCEDC `75438707` →

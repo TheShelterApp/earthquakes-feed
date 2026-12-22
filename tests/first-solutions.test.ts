@@ -14,6 +14,7 @@ import {
   MAX_MONTHS_PER_LANE,
   type LaneContext,
   Pacer,
+  TOO_LARGE_RETRIES,
   PartitionReader,
   type RunOutput,
   adoptable,
@@ -53,6 +54,7 @@ import {
   parseGeonetHistory,
   parseQuakemlAllOrigins,
 } from '../src/first-solutions.js';
+import { AnswerTooLargeError } from '../src/fetch-body.js';
 import { loadRegistry } from '../src/providers.js';
 import type { Observation } from '../src/types.js';
 import { parseXml, textAt } from '../src/xml.js';
@@ -281,7 +283,7 @@ test('fetch: paced per host, transient errors retried with pauses, 404 is gone, 
     c.advance(200);
     return answers.shift()!;
   };
-  const src = { timeoutMs: 1, accept: '*/*' };
+  const src = { timeoutMs: 1, accept: '*/*', unit: 'event' as const };
   assert.deepEqual(await fetchPolitely('https://h.example/a', src, pacer, get, c.wait), { kind: 'ok', status: 200, body: '{}', attempts: 2 });
   assert.deepEqual(await fetchPolitely('https://h.example/b', src, pacer, get, c.wait), { kind: 'gone', status: 404, attempts: 1 });
   const stop = await fetchPolitely('https://h.example/c', src, pacer, get, c.wait);
@@ -687,4 +689,74 @@ test('lane: a missing event map stops the lane on its first unfrozen day instead
   const res = await runLane(source('geonet'), cur, laneCtx({}, () => ({ status: 200, body: geonetBody, retryAfterMs: null }), { partitions: { dayText: async (d) => unfrozen.text(d) } }));
   assert.match(res.error ?? '', /^partition 2026-07-04: event map: .*refusing to read it as empty/);
   assert.deepEqual([res.daysDone, cur.done, res.requests], [[], [], 0]);
+});
+
+// --- answers over the cap ----------------------------------------------------------------------------------------------
+
+const tooLarge = (): never => {
+  throw new AnswerTooLargeError('body over 8388608 bytes: the host answered, the read was stopped');
+};
+
+test('lane: day source — a day answering over the cap is asked once a run and recorded as missing by the third', async () => {
+  const days = { '2026-07-04': partitionLine('geofon', ['gfz2026big1', 'gfz2026big2']), '2026-07-03': partitionLine('geofon', ['gfz2026rvdx']) };
+  const geofonDay = fixture('geofon-allorigins-2026-09-11T1150.xml');
+  const cur = newSourceCursor();
+  const ctx = laneCtx(days, (url) => (url.includes('starttime=2026-07-04') ? tooLarge() : { status: 200, body: geofonDay, retryAfterMs: null }));
+  assert.equal(TOO_LARGE_RETRIES, 3);
+  for (let run = 1; run < TOO_LARGE_RETRIES; run++) {
+    const res = await runLane(source('geofon'), cur, ctx);
+    assert.equal(res.requests, 1);
+    assert.equal(res.records.length, 0);
+    assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 0, tooLarge: run });
+    assert.match(res.error!, new RegExp(`2026-07-04: body over .*asked again next run \\(${run}/3\\)`));
+  }
+  const last = await runLane(source('geofon'), cur, ctx);
+  assert.equal(last.error, null);
+  assert.deepEqual(last.records.map((r) => [r.provider_event_id, r.missing ?? null]), [
+    ['gfz2026big1', 'answer too large'],
+    ['gfz2026big2', 'answer too large'],
+    ['gfz2026rvdx', null],
+  ]);
+  assert.deepEqual(cur.done, [['2026-07-01', '2026-07-04']]);
+  assert.equal(cur.pending, undefined);
+});
+
+test('lane: day source — a last day with content that now answers over the cap still shows the node is up', async () => {
+  const cur: SourceCursor = { ...newSourceCursor(), contentDay: '2026-06-30' };
+  const ctx = laneCtx({ '2026-07-04': partitionLine('geofon', ['gfz2026gone']) }, (url) => (url.includes('starttime=2026-06-30') ? tooLarge() : { status: 204, body: '', retryAfterMs: null }));
+  const res = await runLane(source('geofon'), cur, ctx);
+  assert.equal(res.error, null);
+  assert.deepEqual(res.records.map((r) => r.missing), ['http 204']);
+});
+
+test('lane: one-event source — the third run records the report over the cap as missing and collects the next one', async () => {
+  const days = { '2026-07-04': partitionLine('usgs', ['u1', 'u2', 'u3']) };
+  const body = fixture('comcat-superseded-us7000st0n.json');
+  const cur = newSourceCursor();
+  const ctx = laneCtx(days, (url) => (url.includes('eventid=u2&') ? tooLarge() : { status: 200, body, retryAfterMs: null }));
+  const first = await runLane(source('usgs'), cur, ctx);
+  assert.equal(first.records.length, 1);
+  assert.equal(first.requests, 2, 'u1 once, u2 once');
+  assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 1, tooLarge: 1, tooLargeId: 'u2' });
+  assert.match(first.error!, /usgs:u2: body over .*asked again next run \(1\/3\)/);
+  // A run that ends before it reaches the report keeps the count.
+  await runLane(source('usgs'), cur, { ...ctx, deadlineMs: 0 });
+  assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 1, tooLarge: 1, tooLargeId: 'u2' });
+  await runLane(source('usgs'), cur, ctx);
+  assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 1, tooLarge: 2, tooLargeId: 'u2' });
+  const third = await runLane(source('usgs'), cur, ctx);
+  assert.equal(third.error, null);
+  assert.equal(third.records.length, 2);
+  assert.deepEqual([third.records[0]!.provider_event_id, third.records[0]!.missing], ['u2', 'answer too large']);
+  assert.ok(third.records[1]!.versions.length > 0, 'u3 is collected');
+  assert.deepEqual(cur.done, [['2026-07-01', '2026-07-04']]);
+  assert.equal(cur.pending, undefined);
+});
+
+test('lane: a day of 150,000 reports is recorded', async () => {
+  const ids = Array.from({ length: 150_000 }, (_, i) => `g${i}`);
+  const ctx = laneCtx({ '2026-07-04': partitionLine('geofon', ids) }, () => ({ status: 200, body: '<quakeml><eventParameters/></quakeml>', retryAfterMs: null }));
+  const res = await runLane(source('geofon'), newSourceCursor(), ctx);
+  assert.equal(res.error, null);
+  assert.equal(res.records.length, ids.length);
 });

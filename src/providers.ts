@@ -3,6 +3,7 @@ import { guardRows, rejectedField } from './admit.js';
 import { BACKFILL_FETCH_TIMEOUT_MS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { CUSTOM_ADAPTERS } from './custom.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
+import { AnswerTooLargeError } from './fetch-body.js';
 import type { ProviderConfig, ProviderStatus, RawObs } from './types.js';
 import { type FetchResult, fetchText, isoFromMs } from './util.js';
 
@@ -59,7 +60,8 @@ interface FdsnResult {
 }
 
 /**
- * Fail-open FDSN fetch. `overflow` = the result likely hit the row cap (window too wide).
+ * Fail-open FDSN fetch. `overflow` = the result likely hit the row cap (window too wide): a full page, a refusal (400,
+ * 413) or an answer over the feed's own byte or record cap (src/fetch-body.ts).
  *
  * A source with a `fallbackBase` (a second host of the same catalogue, same event ids) is asked there when `base`
  * fails or answers with no rows; the fallback's answer is used only when it has rows, and status then names the host
@@ -96,7 +98,7 @@ async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams,
       rows: stats.rows,
     };
   } catch (err) {
-    return { obs: [], status: { ok: false, error: err instanceof Error ? err.message : String(err) }, overflow: false, rows: 0 };
+    return { obs: [], status: { ok: false, error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError, rows: 0 };
   }
 }
 
@@ -193,7 +195,7 @@ export async function fetchProviderWindow(p: ProviderConfig, startMs: number, en
       // whether the window fits (FEED-PROV-L6; the count was of every row, so a long file read as an overflow).
       return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...rejectedField(rejected) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
     } catch (err) {
-      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) }, overflow: false };
+      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError };
     }
   }
   const r = await fetchFdsn(p, { starttime: startMs, endtime: endMs, minmag }, p.timeoutMs ?? BACKFILL_FETCH_TIMEOUT_MS);

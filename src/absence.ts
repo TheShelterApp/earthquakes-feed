@@ -1,6 +1,7 @@
 import { ABSENCE_LAST_ITEMS_PROVIDERS, ABSENCE_WATCH_DAYS, ABSENCE_WATCH_PROVIDERS } from './config.js';
 import type { FetchOutcome } from './providers.js';
 import type { EventNode } from './types.js';
+import { minOf } from './util.js';
 
 /** How many ids status lists per provider (the count is complete). */
 const MAX_LISTED = 20;
@@ -38,7 +39,7 @@ export function vanishedIds(
     let from = floor;
     if (ABSENCE_LAST_ITEMS_PROVIDERS.has(p)) {
       if (!o.obs.length) continue;
-      from = Math.max(floor, Math.min(...o.obs.map((r) => r.eventTimeMs)));
+      from = Math.max(floor, minOf(o.obs.map((r) => r.eventTimeMs)) ?? floor);
     }
     const gone: string[] = [];
     for (const n of eventMap.values()) {

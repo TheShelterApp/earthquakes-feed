@@ -161,11 +161,14 @@ export async function fetchDayInWindows(
     lastAt = now();
     requests++;
     const log: WindowLog = { start: new Date(s).toISOString(), end: new Date(e).toISOString(), rows: res.obs.length };
-    if (!res.status.ok) {
+    // A window that can still narrow is split on an overflow, failed or not: an answer over the byte or record cap, or
+    // refused with 400 or 413, says the window is too wide.
+    const split = res.overflow && e - s > min;
+    if (!res.status.ok && !split) {
       windows.push(log);
       return { ok: false, rows: [], windows, requests, partial, error: `${log.start}..${log.end}: ${res.status.error ?? `HTTP ${res.status.http_status ?? '?'}`}` };
     }
-    if (res.overflow && e - s > min) {
+    if (split) {
       const mid = s + Math.max(min, Math.floor((e - s) / 2 / 60_000) * 60_000);
       todo.unshift([s, mid], [mid, e]);
       windows.push({ ...log, split: true });

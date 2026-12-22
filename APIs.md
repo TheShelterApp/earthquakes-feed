@@ -1350,6 +1350,30 @@ run with the same input, made on a copy of the data branch after it, appended no
 04:34 → 09-30 02:37 UTC (its 16978–17148, 171 events, while its file had empty ids and the feed dropped every row) lie
 in frozen days and are not in the feed.
 
+## What a source may answer
+
+Every request to a source is read under limits ([`src/fetch-body.ts`](src/fetch-body.ts)). An answer past one fails that
+request like any other error; the other sources go on.
+
+| Request | Most bytes, decoded (a compressed body counts as it inflates) |
+|---|---|
+| FDSN live and sweeps, custom adapters' JSON and XML, discovery probes | 16 MiB |
+| Deep history windows, statistics counts | 64 MiB |
+| RSS feeds and HTML or script pages | 4 MiB (PHIVOLCS 8 MiB) |
+| Earliest solutions | 32 MiB for a whole day or for one event (a ComCat event with every superseded product reaches 15 MB) |
+| Any request that starts over plain http (`mexico`, `koeri`) | 1 MiB |
+| CWA's zip bundles | 4 MiB as downloaded; 64 entries, 1 MiB each, 8 MiB unpacked and 2 MiB packed in all |
+
+- **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
+  history (its largest page is 20,000). A text row is read up to 64 columns.
+- **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
+  up to https); a redirect anywhere else fails the request and is not followed. A source with a pinned certificate
+  follows none.
+- **Time.** One timeout covers a request from connect to last byte, every hop included; a custom adapter's retries share
+  a 45 s deadline per URL.
+- **Too large in a time window** (bytes or records): backfill, onboarding, remediation and the deep-history walk read it
+  as a full page and ask for a shorter window.
+
 ## History and backfill
 
 The feed's history has two parts, and what "the earliest observation of a source" can mean differs between them.
@@ -1442,7 +1466,8 @@ window lies wholly before the edge is done (`stoppedBy: "retention"`), and an op
 closed. Nothing of it reaches the health board: it is not a block, nothing more can be fetched.
 
 A source's walk reports its failures: a window that fails is halved for the next run (a window whose answer is too
-large to stream within the timeout fails as a timeout, never as an overflow), each failure is logged with its error,
+large to stream within the timeout fails as a timeout, never as an overflow; one over the byte or record cap of *What a
+source may answer* reads as an overflow), each failure is logged with its error,
 the cursor keeps `lastError` and `failingSince`, a streak of 24 runs adds a warning to every run, and from 72 runs at a
 one-day window the stall is a block on the run's marker (`walks:backfill:<source>`) on every run while it lasts.
 Before 2026-10-01 a failing walk stayed silent and kept its
@@ -2323,7 +2348,8 @@ EMSC answers some events it counts as empty elements of its json `features` arra
 elements on 12-11 and 12-22). Such a window is narrowed by halves down to an hour and kept only when its rows plus its
 empty elements equal the source's count: the raw header says how many (`unserialized_rows`, and `unserialized` per
 window) and the index entry lists each such window with its count (`raw[].unserialized`: an explicit gap; the month's
-other rows are complete). Any other unreadable answer still fails the month. The live fetch and the EMSC revision sweep
+other rows are complete). A window whose answer fills the page, is over the byte or record cap (*What a source may
+answer*) or times out is split in two. Any other unreadable answer still fails the month. The live fetch and the EMSC revision sweep
 read such an answer too, with no count to check: the empty elements are left out and still take their places on the page,
 so a page they fill to the limit is full and the sweep asks for the next one (round 25). A month is sealed (its next edition built, verified and
 uploaded) as soon as its last source arrives, and a run first seals what an earlier run left complete. At most
@@ -2544,7 +2570,8 @@ was collected for), `method` (`comcat-superseded`, `geonet-history`, `quakeml-al
 of the event), `created` (the source's creation time of the event, QuakeML), `versions` (each `published`, `time`,
 `lat`, `lon`, `depth` km, `mag`, `magType`, `status` = ComCat `review-status` / GeoNet `quality` / QuakeML
 `evaluationMode`, `evaluation`, `source` = ComCat product source or QuakeML agency, `version`; oldest publication
-first), `deleted` (ComCat), `missing` (why there is no version: `http 404`, `no history`, `not in the day answer`, …)
+first), `deleted` (ComCat), `missing` (why there is no version: `http 404`, `no history`, `not in the day answer`,
+`answer too large`, …)
 and `collected` (a version published later is not in it). Each chunk's data carries its source's licence and
 attribution (registry, [ATTRIBUTIONS.md](ATTRIBUTIONS.md)).
 
@@ -2602,8 +2629,10 @@ reads its ids from is skipped with a warning, not a stop; 50 answers in a row wi
 lane (its streak is asked again); a day source's day answered with 204 or 404 is checked against the last day the node
 had content for: content there now means the node is up and the day's reports are recorded as missing at once (USP
 answered 204 for 2026-08-25, whose one report it no longer lists); with no such day yet, or with that day empty too (a
-node that is down), the day is asked again in the next two runs before it is recorded as missing; any other refusal
-stops the lane; a source failing 24 runs in a row warns, from 72 the run turns
+node that is down), the day is asked again in the next two runs before it is recorded as missing; an answer over its cap
+(*What a source may answer*) is not retried within the run, and after three such runs the day, or for a one-event source
+that one report, is recorded as missing (`answer too large`) and the lane goes on; a one-off slice (`FIRST_SOLUTIONS_DAYS`)
+asks such a day again; any other refusal stops the lane; a source failing 24 runs in a row warns, from 72 the run turns
 red about once a day. A run whose upload fails keeps that source's cursor where it was. A run whose commit job never
 lands (until round 14 GitHub cancelled a commit job waiting for the writer lock whenever another writer queued behind
 it, 10 of 126 runs in the week to 2026-10-06, run 36909538501 first; now only a failed push or job is left) is taken

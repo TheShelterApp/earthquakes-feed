@@ -137,6 +137,22 @@ test('windows: a window still full at the smallest size keeps its rows and marks
   assert.match(failed.error!, /2025-07-30T12:00:00.000Z\.\.2025-07-30T18:00:00.000Z: HTTP 503/);
 });
 
+test('windows: a failed answer that says the window is too wide splits it; at the smallest window it fails the day', async () => {
+  // As fetchProviderWindow reports an answer over the byte or record cap (and a 400 or 413).
+  const wide = (min: number): WindowFetcher => async (s, e) =>
+    e - s > min
+      ? { obs: [], status: { ok: false, error: 'answer over 20000 records' }, overflow: true }
+      : { obs: [kagsr(`k${s}`, s)], status: { ok: true }, overflow: false };
+  const r = await fetchDayInWindows(DAY, wide(HOUR), { spacingMs: 0, sleep: async () => {} });
+  assert.ok(r.ok, r.error);
+  assert.equal(r.partial, false);
+  assert.ok(r.windows.some((w) => w.split));
+  assert.equal(r.rows.length, r.windows.filter((w) => !w.split).length);
+  const never = await fetchDayInWindows(DAY, wide(0), { spacingMs: 0, sleep: async () => {} });
+  assert.equal(never.ok, false);
+  assert.match(never.error!, /answer over 20000 records/);
+});
+
 /** The archived day as a Resolver would have left it: nodes from the given reports. */
 function archivedDay(raws: RawObs[]): Map<string, EventNode[]> {
   const map = new Map<string, EventNode>();

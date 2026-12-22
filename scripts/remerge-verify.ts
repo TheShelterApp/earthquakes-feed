@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { featureToNode } from '../src/bitemporal.js';
 import { REPO } from '../src/config.js';
+import { BODY_CAPS, fetchTextBounded } from '../src/fetch-body.js';
 import { ghRetry } from '../src/gh.js';
 import type { EditionMeta } from '../src/history-build.js';
 import { allPeriods, loadHistoryConfig } from '../src/history-config.js';
@@ -223,9 +224,9 @@ if (flag('--comcat')) {
     const count = async (min: number): Promise<number> => {
       const url = `https://earthquake.usgs.gov/fdsnws/event/1/count?starttime=${r.first_day}T00:00:00&endtime=${nextDay(r.last_day)}T00:00:00&minmagnitude=${min}&eventtype=earthquake`;
       for (let attempt = 0; ; attempt++) {
-        const res = await fetch(url, { headers: { 'user-agent': 'earthquakes-feed remerge-verify (+https://github.com/TheShelterApp/earthquakes-feed)' } });
+        const res = await fetchTextBounded(url, { timeoutMs: 90_000, maxBytes: BODY_CAPS.history, headers: { 'user-agent': 'earthquakes-feed remerge-verify (+https://github.com/TheShelterApp/earthquakes-feed)' } });
         await new Promise((ok) => setTimeout(ok, 1100));
-        if (res.ok) return Number((await res.text()).trim());
+        if (res.status >= 200 && res.status < 300) return Number(res.body.trim());
         if (attempt >= 3) throw new Error(`${url}: HTTP ${res.status}`);
       }
     };

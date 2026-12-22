@@ -63,7 +63,7 @@ import { isCoordinateless } from './quality.js';
 import { rowLicense } from './row-license.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
 import { deterministicFeedId } from './ulid.js';
-import { catalogueIdOf, catalogueOf, comcatIdOf, knownAliasIdsOf, mirrorKeys, nativeIdOfComcat, sameCatalogueEvent, statusRank } from './util.js';
+import { catalogueIdOf, catalogueOf, comcatIdOf, knownAliasIdsOf, minOf, mirrorKeys, nativeIdOfComcat, sameCatalogueEvent, statusRank } from './util.js';
 
 const REVIEWED_DT_HARD_MS = 30_000;
 /** How far lateTwin looks for the event a late report duplicates: the widest identity window. */
@@ -1869,7 +1869,7 @@ export class Resolver {
     const from = this.withdrawRow(node, idx, ingestTime);
     const to = this.applyIngest(home.feedId, raw, ingestTime);
     this.alias.set(key, to.node.feedId);
-    const dt = Math.min(...others.map((r) => Math.abs(r.eventTimeMs - raw.eventTimeMs))) / 1000;
+    const dt = minOf(others.map((r) => Math.abs(r.eventTimeMs - raw.eventTimeMs)))! / 1000;
     const reason = `${REHOMED_REASON_PREFIX} EMSC ${raw.providerEventId} re-pointed, ${dt.toFixed(1)} s or more from every other row of ${node.feedId}; one quake with ${to.node.feedId}`;
     this.rehomedStranded.push(`emsc:${raw.providerEventId} ${node.feedId} -> ${to.node.feedId} (${dt.toFixed(1)} s)`);
     return { ...to, rehomed: { from, old, reason } };

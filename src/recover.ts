@@ -1,6 +1,7 @@
 import { guardTimes } from './admit.js';
 import { TEMPORAL_MS } from './config.js';
 import { getText, parseTmd, pinnedCa, tmdEventPageRow } from './custom.js';
+import { BODY_CAPS } from './fetch-body.js';
 import type { EventNode, ProviderConfig, RawObs } from './types.js';
 import { isoFromMs } from './util.js';
 
@@ -121,7 +122,7 @@ export interface RecoverDeps {
 
 const defaultFetch = (url: string, cfg: ProviderConfig): Promise<string> =>
   // One attempt per call: the retry is spaced like any other request (recoverReports), getText's own is not.
-  getText(url, { timeoutMs: 15_000, retries: 0, ca: cfg.tlsIntermediates?.length ? pinnedCa(cfg) : undefined });
+  getText(url, { timeoutMs: 15_000, retries: 0, ca: cfg.tlsIntermediates?.length ? pinnedCa(cfg) : undefined, maxBytes: BODY_CAPS.page });
 
 /** The ids (`provider:nativeId`) of `provider` the event map holds, in any event and any state. */
 export function heldIds(eventMap: ReadonlyMap<string, EventNode>, provider: string): Set<string> {

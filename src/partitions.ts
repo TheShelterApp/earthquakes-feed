@@ -4,7 +4,7 @@ import { JSDELIVR_BASE, LIVE_INDEX_DAYS, RETIRED_VISIBLE_MS, SCHEMA_VERSION, dat
 import { featureToNode, nodeToFeature, writeIfChanged } from './bitemporal.js';
 import { reviewStatusOfRow } from './review-status.js';
 import type { EventNode } from './types.js';
-import { isoFromMs } from './util.js';
+import { isoFromMs, maxOf, minOf } from './util.js';
 
 const DOMAIN = 'https://earthquakes-feed.theshelter.app';
 /** Recent days also published to Pages as ready-to-render GeoJSON (map time-slider). */
@@ -255,7 +255,7 @@ export function writeDayPartition(
   const mags = sorted.map((n) => n.mag).filter((m): m is number => m != null);
   return {
     written,
-    stat: { count: nodes.length, bytes: Buffer.byteLength(ndjson), min_mag: mags.length ? Math.min(...mags) : null, max_mag: mags.length ? Math.max(...mags) : null },
+    stat: { count: nodes.length, bytes: Buffer.byteLength(ndjson), min_mag: minOf(mags), max_mag: maxOf(mags) },
     ndjson,
     // The day's full-fat features, partition order (derive builds the day's stats table from them, src/stats.ts).
     feats,
@@ -277,7 +277,7 @@ export function dayMagRange(
 ): Pick<PartStat, 'min_mag' | 'max_mag'> {
   if (frozen && stored && !rewritten) return { min_mag: stored.min_mag, max_mag: stored.max_mag };
   const mags = nodes.filter((n) => n.state === 'live').map((n) => n.mag).filter((m): m is number => m != null);
-  return { min_mag: mags.length ? Math.min(...mags) : null, max_mag: mags.length ? Math.max(...mags) : null };
+  return { min_mag: minOf(mags), max_mag: maxOf(mags) };
 }
 
 export function loadInventory(root: string): Inventory {

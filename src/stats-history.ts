@@ -9,6 +9,7 @@ import type { ArchiveEntry, Archives } from './archive.js';
 import { extractTarball } from './archive-io.js';
 import { eventDayKey, featureToNode, nodeToFeature } from './bitemporal.js';
 import { DATA_DIR, REMERGE_EPOCH, REMERGE_INGEST_TIME, REMERGE_RULES, REPO, dataPaths, envNumber } from './config.js';
+import { BODY_CAPS } from './fetch-body.js';
 import { haversineKm } from './geo.js';
 import { ghRetry } from './gh.js';
 import { historyQueryUrl } from './history-fetch.js';
@@ -853,7 +854,7 @@ export function comcatCounter(usgs: ProviderConfig, o: { gapMs?: number; sleep?:
       if (wait > 0) await sleep(wait);
       last = Date.now();
       try {
-        const r = await fetchText(url, 30_000);
+        const r = await fetchText(url, 30_000, BODY_CAPS.history);
         if (r.status === 200) {
           const j = JSON.parse(r.body) as { count?: unknown };
           if (typeof j.count === 'number') return j.count;

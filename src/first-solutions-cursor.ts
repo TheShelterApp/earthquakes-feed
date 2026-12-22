@@ -10,8 +10,10 @@ export interface SourceCursor {
   /** Event days whose every report of the source is in an uploaded chunk, as merged inclusive ranges, ascending. */
   done: Array<[string, string]>;
   /** A day collected in part: its first `offset` reports (native ids in code-point order) are in uploaded chunks. A
-   *  `day` source's day the node answered with no content `empty` times (first-solutions-collect.ts EMPTY_DAY_RETRIES). */
-  pending?: { day: string; offset: number; empty?: number };
+   *  `day` source's day the node answered with no content `empty` times (first-solutions-collect.ts EMPTY_DAY_RETRIES).
+   *  `tooLarge`: the runs in which the answer was over its cap (TOO_LARGE_RETRIES), for the day, or for the report
+   *  `tooLargeId` of a one-event source. */
+  pending?: { day: string; offset: number; empty?: number; tooLarge?: number; tooLargeId?: string };
   /** `day` sources: the last day the node answered with events. A day it answers with no content is checked against
    *  this one (first-solutions-collect.ts): content there now means the node is up and the empty day is real. */
   contentDay?: string;

@@ -86,7 +86,8 @@ export interface FirstSolutionRecord {
   /** When the provider deleted the event (ComCat: the latest `DELETE` origin product), if it did. */
   deleted?: string;
   /** Why there are no versions: the provider has no such event (`http 404`, `http 204`, `http 409`), keeps no history
-   *  for it (`no history`), or the day's answer did not list it (`not in the day answer`). */
+   *  for it (`no history`), the day's answer did not list it (`not in the day answer`), or the answer was over its cap
+   *  in run after run (`answer too large`). */
   missing?: string;
   /** When the request was answered; a version published later is not in `versions`. */
   collected: string;

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { REGISTRY_PATH, envNumber } from './config.js';
+import { BODY_CAPS, fetchTextBounded } from './fetch-body.js';
 import type { ProviderConfig } from './types.js';
 
 /**
@@ -121,16 +122,17 @@ export function candidateServices(
   return cand;
 }
 
-async function get(url: string): Promise<{ status: number; body: string } | null> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
+/** One probe of the registry or of a candidate service: null when there is no usable answer. Exported for the tests. */
+export async function probeGet(url: string): Promise<{ status: number; body: string } | null> {
   try {
-    const r = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'user-agent': 'earthquakes-feed-discovery/1.0 (+https://earthquakes-feed.theshelter.app)' } });
-    return { status: r.status, body: await r.text() };
+    const { status, body } = await fetchTextBounded(url, {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      maxBytes: BODY_CAPS.live,
+      headers: { 'user-agent': 'earthquakes-feed-discovery/1.0 (+https://earthquakes-feed.theshelter.app)' },
+    });
+    return { status, body };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -150,7 +152,7 @@ async function main(): Promise<void> {
 
   // 1) Newly-registered FDSN event services (the rare, high-value case), then 2) the curated leads (re-probe the
   //    known-down endpoints).
-  const reg = await get(FDSN_REGISTRY);
+  const reg = await probeGet(FDSN_REGISTRY);
   let registryOk = false;
   let dcs: RegistryDatacenter[] = [];
   if (reg && reg.status < 400) {
@@ -176,7 +178,7 @@ async function main(): Promise<void> {
     await Promise.all(
       [...cand.values()].map(async ({ dc, url }): Promise<Live | null> => {
         for (const fmt of ['text', 'geojson'] as const) {
-          const r = await get(`${url}?format=${fmt}&limit=3&starttime=${startISO}&minmagnitude=2.5`);
+          const r = await probeGet(`${url}?format=${fmt}&limit=3&starttime=${startISO}&minmagnitude=2.5`);
           if (!r || r.status >= 400) continue;
           const b = r.body.trim();
           let n = 0;

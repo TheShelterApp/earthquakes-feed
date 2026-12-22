@@ -23,6 +23,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BODY_CAPS, fetchTextBounded } from '../src/fetch-body.js';
 import { type EditionMeta, type RawInput, parseRawText } from '../src/history-build.js';
 import { type Period, allPeriods, loadHistoryConfig } from '../src/history-config.js';
 import { HISTORY_USER_AGENT, historyQueryUrl } from '../src/history-fetch.js';
@@ -110,8 +111,8 @@ if (recount) {
     if (r.provider_count == null) continue;
     const p = byId.get(r.source)!;
     const url = historyQueryUrl(p, Date.parse(r.start), Date.parse(r.end), { limit: 0, minMagnitude: r.fetch_min_magnitude, count: true });
-    const res = await fetch(url, { headers: { 'user-agent': HISTORY_USER_AGENT } });
-    const n = (JSON.parse(await res.text()) as { count?: number }).count;
+    const res = await fetchTextBounded(url, { timeoutMs: 90_000, maxBytes: BODY_CAPS.history, headers: { 'user-agent': HISTORY_USER_AGENT } });
+    const n = (JSON.parse(res.body) as { count?: number }).count;
     const same = n === r.provider_count;
     console.log(`recount ${r.asset}: the source counts ${n} today, ${r.provider_count} at fetch time (${r.fetched_at}); rows kept ${r.rows}${same ? '' : '  <- differs'}`);
     if (!same) console.log(`::warning::${r.asset}: the source's count moved from ${r.provider_count} to ${n} since the fetch (the catalogue changed; the asset stays as fetched)`);

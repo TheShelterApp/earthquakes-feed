@@ -21,6 +21,7 @@ import {
   rawAssetName,
 } from '../src/history-config.js';
 import { type ParseStats, parseGeoJSON, repairEmptyArrayElements } from '../src/fdsn.js';
+import { AnswerTooLargeError, BODY_CAPS } from '../src/fetch-body.js';
 import { COUNT_SERVICE_PROVIDERS, type HttpAnswer, fetchRange, historyQueryUrl, parseRetryAfter, unserializedWindows } from '../src/history-fetch.js';
 import { type HistoryIndex, emptyIndex, indexText, newerNeighbour, parseIndex, pendingUnits, periodsToSeal } from '../src/history-index.js';
 import { LocalStore } from '../src/history-store.js';
@@ -611,4 +612,33 @@ test('history fetch: a run whose time budget ends mid-range fails it as budget, 
   const r = await fetchRange(geofon, S, E, { limit: 100, minMagnitude: null, spacingMs: 1100, timeoutMs: 1000, deadlineMs: 0, ...f.opts });
   assert.equal(r.ok, false);
   if (!r.ok) assert.equal(r.budget, true);
+});
+
+test('history fetch: a window answering over the record or byte cap is split, not retried and not failed', async () => {
+  const header = '#EventID|Time|Latitude|Longitude|Depth/km';
+  const many = [header, ...Array.from({ length: 50_001 }, (_, i) => `x${i}|2022-12-02T00:00:00|1|1|1`)].join('\n');
+  const whole = (url: string): boolean => url.includes('starttime=2022-12-01T00%3A00%3A00') && url.includes('endtime=2023-01-01T00%3A00%3A00');
+  const opts = { limit: 100_000, minMagnitude: null, spacingMs: 0, timeoutMs: 1000, sleep: async () => {} };
+  const answer = (body: string): HttpAnswer => ({ status: 200, body, latencyMs: 1, retryAfterMs: null });
+  // Over the record cap: the parser refuses the month, its halves answer.
+  const records = fakeSource(geofon, [S + 1000, E - 1000], { answers: (url) => (whole(url) ? answer(many) : null) });
+  const r = await fetchRange(geofon, S, E, { ...opts, ...records.opts });
+  assert.ok(r.ok, !r.ok ? r.error : '');
+  assert.equal(r.ok && r.rows.length, 2);
+  assert.equal(records.calls.length, 3, 'the month once, then its two halves');
+  // Over the byte cap: the read itself fails, and is not asked again.
+  const bytes = fakeSource(geofon, [S + 1000, E - 1000], {
+    answers: (url) => {
+      if (whole(url)) throw new AnswerTooLargeError(`body over ${BODY_CAPS.history} bytes: the host answered, the read was stopped`);
+      return null;
+    },
+  });
+  const b = await fetchRange(geofon, S, E, { ...opts, ...bytes.opts });
+  assert.ok(b.ok, !b.ok ? b.error : '');
+  assert.equal(bytes.calls.length, 3);
+  // Too large down to the smallest window: the range fails with the reason.
+  const always = fakeSource(geofon, [], { answers: () => answer(many) });
+  const a = await fetchRange(geofon, S, S + 2 * 3600_000, { ...opts, ...always.opts });
+  assert.equal(a.ok, false);
+  assert.match(!a.ok ? a.error : '', /answer over 50000 records at a 60-minute window/);
 });

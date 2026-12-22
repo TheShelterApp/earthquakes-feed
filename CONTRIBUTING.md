@@ -61,7 +61,9 @@ For sources with a bespoke JSON/HTML/RSS format (AFAD, CENC, JMA, IPMA, …), ad
 `CustomAdapter` in [`src/custom.ts`](src/custom.ts) and register it in the
 `CUSTOM_ADAPTERS` map (keyed by the provider `id`); set `"adapter": "custom"` in the
 registry. Return `RawObs[]`, stay fail-open, convert the source's timezone to UTC, and
-reuse the shared `getText` helper (browser UA by default, a 45 s deadline over all attempts).
+reuse the shared `getText` helper (browser UA by default, a 45 s deadline over all attempts; pass
+`maxBytes: BODY_CAPS.page` for an HTML or RSS answer). Never call `fetch` directly for a source (APIs.md *What a source
+may answer*).
 TLS verification is never turned off: for a host that serves its leaf certificate without
 the intermediate, pin the intermediate in [`providers/tls/`](providers/tls/README.md), name it in
 the entry's `"tlsIntermediates"` and pass `ca: pinnedCa(cfg)`. **Set `fields: flattenScalars(rawRecord)`** so the

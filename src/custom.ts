@@ -3,8 +3,9 @@ import { request as httpsRequest } from 'node:https';
 import { dirname, resolve } from 'node:path';
 import { type TLSSocket, rootCertificates } from 'node:tls';
 import { gunzipSync, inflateSync } from 'node:zlib';
-import { strFromU8, unzipSync } from 'fflate';
+import { strFromU8 } from 'fflate';
 import { QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
+import { AnswerTooLargeError, BODY_CAPS, bodyTooLarge, fetchBounded, unzipBounded } from './fetch-body.js';
 import type { ProviderConfig, RawObs } from './types.js';
 import { flattenScalars, knownAliasIdsOf, num, parseUtcMs } from './util.js';
 
@@ -20,7 +21,7 @@ interface GetOpts {
   ca?: readonly string[];
   /** The whole call, every attempt and backoff included (default 45 s): no attempt starts or runs past it. */
   deadlineMs?: number;
-  /** The most the body may hold once decoded (default MAX_BODY_BYTES): past it the request is aborted. */
+  /** The most the body may hold once decoded (default BODY_CAPS.live): past it the request is aborted. */
   maxBytes?: number;
 }
 
@@ -44,35 +45,6 @@ export const isPinnedCertError = (message: string | null | undefined): boolean =
 
 /** Default bound on one getText call, all attempts included (FEED-SEC-1). */
 export const GET_DEADLINE_MS = 45_000;
-
-/** The most one getText or getBinary body may hold, decoded (FEED-PROV-L5; before, a source could answer with any size
- *  and the run held all of it, a gzip body inflated without a bound). The largest real answers, measured 2026-11-16:
- *  PHIVOLCS's page 1.9 MB, AEC's file 0.76 MB, IMO's 30-day backfill window 0.6 MB, IGP's year file 0.58 MB; IMO's
- *  window over a Reykjanes-sized swarm month (tens of thousands of M >= 1 events at about 400 B each) stays under it too.
- *  A body past it fails the request like any other error; the message never reads as no answer (breaker isNoAnswer), since
- *  the host did answer. */
-export const MAX_BODY_BYTES = 32 * 1024 * 1024;
-const bodyTooLarge = (maxBytes: number): Error => new Error(`body over ${maxBytes} bytes (MAX_BODY_BYTES): the host answered, the read was stopped`);
-
-/** A fetch body read with a running byte count (decoded bytes: fetch inflates a compressed body as it reads), cancelled
- *  past `maxBytes`. */
-async function readCapped(res: Response, maxBytes: number): Promise<Uint8Array> {
-  if (!res.body) return new Uint8Array(0);
-  const reader = res.body.getReader();
-  const parts: Uint8Array[] = [];
-  let n = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    n += value.byteLength;
-    if (n > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw bodyTooLarge(maxBytes);
-    }
-    parts.push(value);
-  }
-  return Buffer.concat(parts, n);
-}
 
 /** The leaf certificate each pinned host presented in this process, by host name: status.json shows its expiry (FEED-SEC-1;
  *  TMD's leaf expires 2026-10-09 01:59 UTC). Read from every pinned response whose chain verified. */
@@ -99,20 +71,7 @@ export function pinnedCa(cfg: Pick<ProviderConfig, 'id' | 'tlsIntermediates'>, r
 }
 
 function once(url: string, timeoutMs: number, ua: string, ca: readonly string[] | undefined, maxBytes: number): Promise<string> {
-  if (!ca) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    return fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'user-agent': ua, accept: '*/*' } })
-      .then(async (res) => {
-        if (res.status < 200 || res.status >= 300) {
-          await res.body?.cancel().catch(() => undefined);
-          throw new Error(`HTTP ${res.status}`);
-        }
-        // UTF-8, as res.text() decodes (a leading BOM dropped, a bad sequence replaced).
-        return new TextDecoder().decode(await readCapped(res, maxBytes));
-      })
-      .finally(() => clearTimeout(timer));
-  }
+  if (!ca) return getBytes(url, timeoutMs, ua, maxBytes).then((bytes) => new TextDecoder().decode(bytes));
   return new Promise<string>((resolvePromise, reject) => {
     const u = new URL(url);
     // Node's roots plus the pinned intermediates: the chain is built leaf → pinned intermediate → root and verified,
@@ -173,9 +132,16 @@ function once(url: string, timeoutMs: number, ua: string, ca: readonly string[] 
   });
 }
 
-export async function getText(url: string, opts: GetOpts = {}): Promise<string> {
-  // National-agency endpoints commonly UA-gate non-browser clients — default to a browser UA.
-  const { timeoutMs = 10_000, retries = 1, ua = BROWSER_UA, ca, deadlineMs = GET_DEADLINE_MS, maxBytes = MAX_BODY_BYTES } = opts;
+/** The body of a 2xx answer (src/fetch-body.ts); any other status throws. */
+async function getBytes(url: string, timeoutMs: number, ua: string, maxBytes: number): Promise<Uint8Array> {
+  const res = await fetchBounded(url, { timeoutMs, maxBytes, headers: { 'user-agent': ua, accept: '*/*' } });
+  if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
+  return res.bytes;
+}
+
+/** `ask` with retries under one deadline: no attempt starts or runs past `deadlineMs`. An answer over its cap is not
+ *  asked again. */
+async function withRetries<T>(retries: number, timeoutMs: number, deadlineMs: number, ask: (timeoutMs: number) => Promise<T>): Promise<T> {
   const startedAt = Date.now();
   const left = (): number => deadlineMs - (Date.now() - startedAt);
   let lastErr: unknown = new Error('no attempt');
@@ -185,37 +151,26 @@ export async function getText(url: string, opts: GetOpts = {}): Promise<string> 
       break;
     }
     try {
-      return await once(url, Math.min(timeoutMs, left()), ua, ca, maxBytes);
+      return await ask(Math.min(timeoutMs, left()));
     } catch (e) {
       lastErr = e;
+      if (e instanceof AnswerTooLargeError) break;
     }
     if (attempt < retries) await new Promise((r) => setTimeout(r, Math.max(0, Math.min(600 * (attempt + 1), left() - 1_000))));
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
+export async function getText(url: string, opts: GetOpts = {}): Promise<string> {
+  // National-agency endpoints commonly UA-gate non-browser clients — default to a browser UA.
+  const { timeoutMs = 10_000, retries = 1, ua = BROWSER_UA, ca, deadlineMs = GET_DEADLINE_MS, maxBytes = BODY_CAPS.live } = opts;
+  return withRetries(retries, timeoutMs, deadlineMs, (ms) => once(url, ms, ua, ca, maxBytes));
+}
+
 /** Fetch a binary body (for zip bundles). S3/CDN endpoints — valid TLS, no UA gating. */
-async function getBinary(url: string, opts: { timeoutMs?: number; retries?: number; maxBytes?: number } = {}): Promise<Uint8Array> {
-  const { timeoutMs = 15_000, retries = 2, maxBytes = MAX_BODY_BYTES } = opts;
-  let lastErr: unknown = new Error('no attempt');
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'user-agent': BROWSER_UA, accept: '*/*' } });
-      if (res.status < 200 || res.status >= 300) {
-        await res.body?.cancel().catch(() => undefined);
-        throw new Error(`HTTP ${res.status}`);
-      }
-      return await readCapped(res, maxBytes);
-    } catch (e) {
-      lastErr = e;
-    } finally {
-      clearTimeout(timer);
-    }
-    if (attempt < retries) await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-  }
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+async function getBinary(url: string, opts: { timeoutMs?: number; retries?: number; maxBytes?: number; deadlineMs?: number } = {}): Promise<Uint8Array> {
+  const { timeoutMs = 15_000, retries = 2, maxBytes = BODY_CAPS.zip, deadlineMs = GET_DEADLINE_MS } = opts;
+  return withRetries(retries, timeoutMs, deadlineMs, (ms) => getBytes(url, ms, BROWSER_UA, maxBytes));
 }
 
 /** "YYYY-MM-DD HH:MM:SS" from epoch-ms (UTC). */
@@ -442,7 +397,7 @@ const kagsr: CustomAdapter = async (cfg, nowMs, window) => {
 
 // --- India: NCS/RISEQ — events embedded as data-json attributes (IST UTC+5:30) ---
 const ncs: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 1, ua: BROWSER_UA });
+  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 1, ua: BROWSER_UA, maxBytes: BODY_CAPS.page });
   const matches = [...html.matchAll(/data-json=(?:"([^"]*)"|'([^']*)')/g)];
   const out: RawObs[] = [];
   for (const m of matches) {
@@ -557,7 +512,7 @@ export function mexicoTitle(title: string): { mag: number | null; place: string 
 
 // --- Mexico: SSN/UNAM (RSS; local time America/Mexico_City = UTC-6, no DST) ---
 const mexico: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2 });
+  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
   const out: RawObs[] = [];
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const it = m[1]!;
@@ -701,11 +656,11 @@ export function parseEnsnRss(xml: string, providerId: string): RawObs[] {
   return out;
 }
 
-const egypt: CustomAdapter = async (cfg) => parseEnsnRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2 }), cfg.id);
+const egypt: CustomAdapter = async (cfg) => parseEnsnRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
 
 // --- United Kingdom: BGS (RSS; pubDate is RFC822 in GMT/UTC) ---
 const bgs: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2 });
+  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
   const out: RawObs[] = [];
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const it = m[1]!;
@@ -751,7 +706,7 @@ function jsonObjectAfter(src: string, marker: string): string | null {
 
 // --- Spain: IGN (JS-wrapped GeoJSON; `dias30` = 30-day superset; `fecha` is UTC) ---
 const ign: CustomAdapter = async (cfg) => {
-  const js = await getText(cfg.base, { timeoutMs: 15_000, retries: 2 });
+  const js = await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page });
   // A file without a readable `dias30` is a failed fetch, not an empty list (FEED-PROV-L3: it read as ok with 0 rows).
   const objText = jsonObjectAfter(js, 'dias30');
   if (!objText) throw new Error(`${cfg.id}: no dias30 object in the answer (${js.length} bytes)`);
@@ -852,7 +807,7 @@ const bmkg: CustomAdapter = async (cfg) => {
 
 // --- Argentina: INPRES (bespoke <lista><item> XML; `idSismo` is 14-digit UTC YYYYMMDDHHMMSS) ---
 const inpres: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2 });
+  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
   const out: RawObs[] = [];
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const it = m[1]!;
@@ -906,11 +861,11 @@ export function parseGaRss(xml: string, providerId: string): RawObs[] {
   return out;
 }
 
-const ga: CustomAdapter = async (cfg) => parseGaRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2 }), cfg.id);
+const ga: CustomAdapter = async (cfg) => parseGaRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
 
 // --- Costa Rica: OVSICORI-UNA (Leaflet L.marker JS; "Fecha y Hora Local" is UTC-6, no DST) ---
 const ovsicori: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2 });
+  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page });
   const out: RawObs[] = [];
   const re = /L\.marker\(\[(-?\d+\.?\d*),(-?\d+\.?\d*)\],\{icon:\s*eq(\d+)\}\)\.bindPopup\('([\s\S]*?)',\{minWidth/g;
   for (const m of html.matchAll(re)) {
@@ -936,7 +891,7 @@ const ovsicori: CustomAdapter = async (cfg) => {
 
 // --- Ecuador: IG-EPN "Últimos 50 eventos" HTML table (13 cols; cell[11] = Fecha UTC) ---
 const igepn: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2 });
+  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page });
   const out: RawObs[] = [];
   for (const row of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)) {
     const c = [...row[1]!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((x) => x[1]!.replace(/<[^>]+>/g, '').trim());
@@ -981,7 +936,7 @@ const csn: CustomAdapter = async (cfg, nowMs, window) => {
     const dd = String(d.getUTCDate()).padStart(2, '0');
     let html: string;
     try {
-      html = await getText(`${cfg.base}${y}/${mm}/${y}${mm}${dd}.html`, { timeoutMs: 12_000, retries: 1 });
+      html = await getText(`${cfg.base}${y}/${mm}/${y}${mm}${dd}.html`, { timeoutMs: 12_000, retries: 1, maxBytes: BODY_CAPS.page });
     } catch (e) {
       failed++;
       lastErr = e;
@@ -1024,14 +979,13 @@ const cwa: CustomAdapter = async (cfg) => {
   for (const file of bundles) {
     let files: Record<string, Uint8Array>;
     try {
-      files = unzipSync(await getBinary(`${cfg.base}${file}`, { timeoutMs: 20_000, retries: 2 }));
+      files = unzipBounded(await getBinary(`${cfg.base}${file}`, { timeoutMs: 20_000, retries: 2 }), (name) => /\.xml$/i.test(name));
     } catch (e) {
       failed++;
       lastErr = e;
       continue;
     }
     for (const name of Object.keys(files)) {
-      if (!/\.xml$/i.test(name)) continue;
       const xml = strFromU8(files[name]!);
       const tag = (n: string): string | null => {
         const m = new RegExp(`<(?:\\w+:)?${n}>([\\s\\S]*?)</(?:\\w+:)?${n}>`).exec(xml);
@@ -1117,7 +1071,7 @@ export function parseKoeri(html: string, providerId: string): RawObs[] {
 }
 
 const koeri: CustomAdapter = async (cfg) =>
-  parseKoeri(await getText(cfg.base, { timeoutMs: 12_000, retries: 2 }), cfg.id);
+  parseKoeri(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
 
 // --- Philippines: PHIVOLCS. Hand-authored HTML whose data rows link to per-event
 //     bulletins; the bulletin FILENAME stamps the origin time in UTC, used for both the
@@ -1165,7 +1119,7 @@ export function parsePhivolcs(html: string, providerId: string): RawObs[] {
 
 const phivolcs: CustomAdapter = async (cfg) =>
   // dost.gov.ph serves its leaf without the GlobalSign intermediate: the registry pins it (providers/tls), verification on.
-  parsePhivolcs(await getText(cfg.base, { timeoutMs: 20_000, retries: 2, ca: pinnedCa(cfg) }), cfg.id);
+  parsePhivolcs(await getText(cfg.base, { timeoutMs: 20_000, retries: 2, ca: pinnedCa(cfg), maxBytes: BODY_CAPS.phivolcs }), cfg.id);
 
 // --- Alaska: AEC, the Alaska Earthquake Center (UAF). The JSON behind its public map
 //     (earthquake.alaska.edu → eqMap2 main-config.js): a flat array of `{event:{…}}` rows,

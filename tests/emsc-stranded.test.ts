@@ -203,3 +203,14 @@ test('a NEIC copy, which FEED-2 keeps in place, still moves when it is stranded 
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test('a stranded row moves out of an event of 150,000 rows (util.ts minOf: no limit on the row count)', () => {
+  const [prefix] = CASES[1]!;
+  const { map, nowMs } = replayed(prefix);
+  const node = live(map).find((n) => n.provenance.some((r) => r.provider === 'emsc'))!;
+  const own = node.provenance.find((r) => r.provider !== 'emsc')!;
+  for (let i = 0; i < 150_000; i++) node.provenance.push({ ...own, nativeId: `pad${i}`, eventTimeMs: own.eventTimeMs + 86_400_000 });
+  const moved = new Resolver(map, prio, cfg, nowMs + 300_000).rehomeStrandedRows(new Date(nowMs + 300_000).toISOString());
+  assert.equal(moved.length, 1);
+  assert.ok(!node.provenance.some((r) => r.provider === 'emsc'));
+});

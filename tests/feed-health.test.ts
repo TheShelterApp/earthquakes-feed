@@ -25,7 +25,6 @@ import {
   evaluateWalks,
   evaluateWriterQueue,
   nextSamples,
-  pickArtifacts,
   GITHUB_API,
   main,
   MANIFEST_V1_URL,
@@ -50,7 +49,6 @@ import {
   type WalkRead,
 } from '../scripts/feed-health.mjs';
 import { mayTurnRed, parseFindingsDocument, RULES, type Finding } from '../scripts/lib/findings.mjs';
-import { trustedRun } from '../scripts/lib/trusted-runs.mjs';
 import type { ProviderCursor } from '../src/backfill-cursor.js';
 import { saturatedReport, stallReport } from '../src/backfill-plan.js';
 import { breakerPlan } from '../src/breaker.js';
@@ -918,12 +916,12 @@ function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | nu
   const run = (id: number, file: string) => [`${API_REPO}/actions/runs/${id}`, () => json(trustedRunJson(id, file))] as [string, () => Response];
   const zipJson = (files: Record<string, unknown>) => new Response(zipSync(Object.fromEntries(Object.entries(files).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))));
   return [
-    [`${API_REPO}/actions/artifacts?name=state-shadow&per_page=10`, () => json({ total_count: 1, artifacts: [art(901, 'state-shadow', 3 * MIN)] })],
+    [`${API_REPO}/actions/artifacts?name=state-shadow&per_page=100&page=1`, () => json({ total_count: 1, artifacts: [art(901, 'state-shadow', 3 * MIN)] })],
     [`${API_REPO}/actions/artifacts/901/zip`, () => zipJson(o.shadow ?? { hydrate: { step: 'hydrate', ok: true, summary: '46 day(s), identical' }, persist: { step: 'persist', ok: true, summary: '46 day(s)' } })],
-    [`${API_REPO}/actions/artifacts?name=state-gc&per_page=10`, () => json({ artifacts: o.gcAgoMs === null ? [] : [art(902, 'state-gc', o.gcAgoMs ?? 20 * HOUR)] })],
-    [`${API_REPO}/actions/artifacts?name=state-backup&per_page=10`, () => json({ artifacts: o.backupNewest === null ? [] : [art(903, 'state-backup', HOUR)] })],
+    [`${API_REPO}/actions/artifacts?name=state-gc&per_page=100&page=1`, () => json({ artifacts: o.gcAgoMs === null ? [] : [art(902, 'state-gc', o.gcAgoMs ?? 20 * HOUR)] })],
+    [`${API_REPO}/actions/artifacts?name=state-backup&per_page=100&page=1`, () => json({ artifacts: o.backupNewest === null ? [] : [art(903, 'state-backup', HOUR)] })],
     [`${API_REPO}/actions/artifacts/903/zip`, () => zipJson({ 'state-backup': { ok: true, newest: o.backupNewest ?? '2026-10-22' } })],
-    [`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=10`, () => json({ artifacts: [art(904, 'repo-size-samples', 2 * HOUR)] })],
+    [`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=100&page=1`, () => json({ artifacts: [art(904, 'repo-size-samples', 2 * HOUR)] })],
     // A week ago the repository was 50 MB smaller: about 7 MB a day, under the 11 MB line.
     [`${API_REPO}/actions/artifacts/904/zip`, () => zipJson({ 'repo-size': { samples: [{ atMs: NOW - 7 * DAY, kb: 6_050_000 }, { atMs: NOW - 2 * HOUR, kb: 6_099_000 }] } })],
     // The runs behind them: scheduled runs of the expected workflow files on main.
@@ -1440,7 +1438,7 @@ test('feed:writer-queue: more than 3 writer runs queued is P2; 3 is not; the man
 
 test('feed:writer-queue through collect: the runs and their jobs read from GitHub with the job token; a failed read is unjudged and a watcher member', async () => {
   const runsAt = (status: string) => `${API_REPO}/actions/runs?status=${status}&per_page=100`;
-  const run = (id: number, wf: string, minAgo: number) => ({ id, path: `.github/workflows/${wf}`, status: 'in_progress', event: 'workflow_dispatch', created_at: ISO(NOW - minAgo * MIN) });
+  const run = (id: number, wf: string, minAgo: number) => ({ id, path: `.github/workflows/${wf}`, status: 'in_progress', event: 'workflow_dispatch', created_at: ISO(NOW - minAgo * MIN), repository: { id: REPO_ID }, head_repository: { id: REPO_ID } });
   const c = clock();
   const w = world([
     [runsAt('in_progress'), () => json({ workflow_runs: [run(10, 'aggregate.yml', 3), run(11, 'aggregate.yml', 1), run(12, 'backfill.yml', 1), run(13, 'history.yml', 1)] })],
@@ -1464,6 +1462,42 @@ test('feed:writer-queue through collect: the runs and their jobs read from GitHu
   assert.deepEqual(r2.unjudged, ['feed:writer-queue']);
   assert.deepEqual(r2.findings.map((f) => [f.key, f.members]), [['watcher:feed-github', ['writer-queue']]]);
   assert.match(r2.findings[0]!.text, /^feed:writer-queue not judged this run: .*: the writer queue: GET \/repos\/TheShelterApp\/earthquakes-feed\/actions\/runs\?status=queued&per_page=100: HTTP 403$/);
+});
+
+test('feed:writer-queue: a queue read in part can open the row; when it shows no problem the key is unjudged, never cleared', async () => {
+  const judge = (queue: ReturnType<typeof q>[]) => evaluateWriterQueue({ nowMs: NOW, writerQueue: { ok: true, queue, truncated: true, foreign: [] }, v1: okRead(NOW - MIN), v2: okRead(NOW - MIN) });
+  const quiet = judge([q(1, 'aggregate.yml', 'holding')]);
+  assert.deepEqual([quiet.findings, quiet.unjudged], [[], ['feed:writer-queue']]);
+  assert.match(quiet.notes.join(), /more open runs than were read/);
+  // 250 open backfill runs of this repository through collect: P2 on the runs that were read.
+  const listed = Array.from({ length: 250 }, (_, i) => ({ id: 1249 - i, path: '.github/workflows/backfill.yml', status: 'queued', event: 'workflow_dispatch', created_at: ISO(NOW - MIN), repository: { id: REPO_ID }, head_repository: { id: REPO_ID } }));
+  const queued = (runs: typeof listed, overcount = 0) => world([
+    [/\/actions\/runs\?status=queued&/, (url) => {
+      const u = new URL(url);
+      const all = runs.filter((r) => !u.searchParams.has('event') || r.event === u.searchParams.get('event'));
+      const from = (Number(u.searchParams.get('page') ?? 1) - 1) * 100;
+      return json({ total_count: all.length + overcount, workflow_runs: all.slice(from, from + 100) });
+    }],
+    [/\/actions\/runs\/\d+\/jobs\?/, () => json({ jobs: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'backfill', status: 'pending', conclusion: null }] })],
+  ]);
+  const judged = async (w: ReturnType<typeof world>) => {
+    const c = clock();
+    return evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep }));
+  };
+  const flood = await judged(queued(listed));
+  assert.deepEqual([flood.findings.map((f) => [f.key, f.severity]), flood.unjudged], [[['feed:writer-queue', 'P2']], []]);
+  assert.match(flood.findings[0]!.text, /^at least 100 writer run\(s\) wait /);
+  // The same runs of a fork's pull requests: no row; the log says what was not counted.
+  const forks = await judged(queued(listed.map((r) => ({ ...r, event: 'pull_request', head_repository: { id: 7 } }))));
+  assert.deepEqual([forks.findings, forks.unjudged], [[], []]);
+  assert.match(forks.notes.join('\n'), /writer queue: 100 open run\(s\) not counted, neither scheduled nor dispatched in this repository: /);
+  // One run waits and the count says two: judged, no row.
+  const counted = await judged(queued(listed.slice(0, 1), 1));
+  assert.deepEqual([counted.findings, counted.unjudged], [[], []]);
+  // More dispatched runs of other workflows than are read: unjudged, and the watcher says so.
+  const other = await judged(queued(Array.from({ length: 301 }, (_, i) => ({ ...listed[0]!, id: 5000 - i, path: '.github/workflows/history.yml' }))));
+  assert.deepEqual([other.findings.map((f) => [f.key, f.members]), other.unjudged], [[['watcher:feed-github', ['writer-queue']]], ['feed:writer-queue']]);
+  assert.match(other.findings[0]!.text, /^feed:writer-queue not judged this run: .*: the writer queue: more open runs than were read$/);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1509,21 +1543,6 @@ test('feed:state-shadow: a state step not ok in the newest markers of the last 2
   assert.deepEqual(off.findings, []);
   assert.match(off.notes.join(), /the store off in 2 step\(s\)/);
   assert.deepEqual(evaluateStateShadow({ ok: false, message: 'HTTP 500' }, NOW).unjudged, ['feed:state-shadow']);
-  const main = { repository_id: REPO_ID, head_repository_id: REPO_ID, head_branch: 'main' };
-  const a = (id: number, agoMs: number, wr: Record<string, unknown> | null = { id: id * 10, ...main }, extra: Record<string, unknown> = {}) => ({ id, name: 'x', created_at: ISO(NOW - agoMs), workflow_run: wr, ...extra });
-  assert.deepEqual(pickArtifacts({ artifacts: [a(1, HOUR), a(2, 0), a(3, 0, undefined, { expired: true })] }, 'x', 5).map((x) => x.id), [2, 1]);
-  // Artifact poisoning (a public repository: a pull request's run, a fork's included, uploads any name): only runs on
-  // this repository's main count, then trustedRun checks the run's workflow file and event.
-  const forged = [a(4, 0, { id: 40, repository_id: REPO_ID, head_repository_id: 999, head_branch: 'main' }), a(5, 0, { id: 50, ...main, head_branch: 'feature' }), a(6, 0, null), a(7, 0, { id: 70 })];
-  assert.deepEqual(pickArtifacts({ artifacts: [...forged, a(1, HOUR)] }, 'x', 5).map((x) => x.id), [1]);
-  const run = trustedRunJson(10, 'state-backup.yml');
-  assert.equal(trustedRun(run, ['state-backup.yml']), true);
-  assert.equal(trustedRun({ ...run, event: 'workflow_dispatch' }, ['state-backup.yml']), true);
-  assert.equal(trustedRun({ ...run, event: 'pull_request' }, ['state-backup.yml']), false, 'a PR run executes the PR\'s own workflow files');
-  assert.equal(trustedRun({ ...run, path: '.github/workflows/validate.yml' }, ['state-backup.yml']), false);
-  assert.equal(trustedRun({ ...run, head_branch: 'x' }, ['state-backup.yml']), false);
-  assert.equal(trustedRun({ ...run, head_repository: { id: 5 } }, ['state-backup.yml']), false);
-  assert.equal(trustedRun(null, ['state-backup.yml']), false);
 });
 
 test('collect: a state marker from an untrusted run (a pull request\'s, say) is passed over for the newest trusted one', async () => {
@@ -1533,7 +1552,7 @@ test('collect: a state marker from an untrusted run (a pull request\'s, say) is 
   const w = world([
     // A forged state-backup marker (newest today) from a pull_request run of a modified state-backup.yml, newer than
     // the real one, which is 9 days behind.
-    [`${API_REPO}/actions/artifacts?name=state-backup&per_page=10`, () => json({ artifacts: [
+    [`${API_REPO}/actions/artifacts?name=state-backup&per_page=100&page=1`, () => json({ artifacts: [
       { id: 950, name: 'state-backup', created_at: ISO(NOW - MIN), expired: false, workflow_run: wr(9500) },
       { id: 903, name: 'state-backup', created_at: ISO(NOW - HOUR), expired: false, workflow_run: wr(9030) },
     ] })],
@@ -1546,6 +1565,101 @@ test('collect: a state marker from an untrusted run (a pull request\'s, say) is 
   assert.equal(w.calls.filter((x) => x.url.endsWith('/artifacts/950/zip')).length, 0, 'the forged marker is never downloaded');
   const r = evaluateFeed(inputs);
   assert.deepEqual(r.findings.map((f) => [f.key, f.severity]), [['feed:state-backup', 'P1']]);
+});
+
+/** The world with the artifact searches of the state markers and the samples answered by `gh` (the zip of artifact N holds
+ *  `files[N]` as JSON files). */
+function stateSearchWorld(gh: FakeGitHub, files: Record<number, Record<string, unknown>>) {
+  return world([
+    [/\/actions\/(?:artifacts\?name=(?:state-|repo-size)|workflows\/|runs\/\d{6}(?:$|\/))/, async (url) => {
+      try {
+        return json(await gh.get(url.slice(GITHUB_API.length)));
+      } catch {
+        return json({ message: 'Server Error' }, 500);
+      }
+    }],
+    [/\/actions\/artifacts\/\d+\/zip$/, (url) => new Response(zipSync(Object.fromEntries(Object.entries(files[Number(/(\d+)\/zip$/.exec(url)![1])]!).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))))],
+  ]);
+}
+const STATE_KEYS = ['feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth'];
+/** One health run on that world: the judgement and the sample series it wrote, if any. */
+async function judgeState(gh: FakeGitHub, files: Record<number, Record<string, unknown>>) {
+  const c = clock();
+  const w = stateSearchWorld(gh, files);
+  const inputs = await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep });
+  const r = evaluateFeed(inputs);
+  return { r, found: keys(r.findings), unjudged: r.unjudged.filter((k) => STATE_KEYS.includes(k)), samples: r.samples };
+}
+const SERIES = { samples: [{ atMs: NOW - 7 * DAY, kb: 6_050_000 }, { atMs: NOW - 22 * HOUR, kb: 6_092_000 }] };
+/** This repository's own artifacts: a feed run that stopped at the store, a GC of 20 h ago, a backup 9 days behind, and
+ *  the samples written 90 health runs ago. */
+function ownState(gh: FakeGitHub): Record<number, Record<string, unknown>> {
+  gh.artifact('state-shadow', gh.run(100_001, 'aggregate.yml', NOW - 100 * MIN));
+  gh.artifact('state-gc', gh.run(100_002, 'state-gc.yml', NOW - 20 * HOUR, { event: 'schedule' }));
+  gh.artifact('state-backup', gh.run(100_003, 'state-backup.yml', NOW - 23 * HOUR));
+  gh.artifact('repo-size-samples', gh.run(100_004, 'health.yml', NOW - 22 * HOUR));
+  for (let i = 0; i < 90; i++) gh.run(110_000 + i, 'health.yml', NOW - i * 14 * MIN);
+  return {
+    1: { hydrate: { step: 'hydrate', ok: false, summary: 'failed: HTTP 503' } },
+    2: {},
+    3: { 'state-backup': { ok: true, newest: '2026-10-13' } },
+    4: { 'repo-size': SERIES },
+  };
+}
+const STATE_FILES = { 'state-shadow': 'aggregate.yml', 'state-gc': 'state-gc.yml', 'state-backup': 'state-backup.yml', 'repo-size-samples': 'health.yml' };
+const crowdState = (gh: FakeGitHub, count: number): void =>
+  Object.entries(STATE_FILES).forEach(([name, file], i) => gh.crowd(name, file, count, NOW - 90 * MIN - (count - 90) * MIN, 900_000 + i * 10_000));
+
+test('collect: newer artifacts of other runs leave the state rows and the sample series as they are, however many there are', async () => {
+  const quiet = new FakeGitHub();
+  const plain = await judgeState(quiet, ownState(quiet));
+  assert.deepEqual([plain.found, plain.unjudged], [['feed:state-backup', 'feed:state-shadow'], []]);
+  assert.equal(byKey(plain.r.findings)['feed:state-backup']!.severity, 'P1');
+  assert.deepEqual(plain.samples, { samples: [...SERIES.samples, { atMs: NOW, kb: 6_100_000 }] }, 'the series is extended');
+  const crowded = new FakeGitHub();
+  const files = ownState(crowded);
+  crowdState(crowded, 300);
+  const same = await judgeState(crowded, files);
+  assert.deepEqual([same.found, same.unjudged, same.samples], [plain.found, [], plain.samples]);
+  assert.equal(byKey(same.r.findings)['feed:state-backup']!.severity, 'P1');
+  // Past every page of the listing the state markers are found by their workflows' runs; the samples, which only a few
+  // of the many health runs upload, are not settled: unjudged, and no new series.
+  const flooded = new FakeGitHub();
+  const more = ownState(flooded);
+  crowdState(flooded, 1_001);
+  const r = await judgeState(flooded, more);
+  assert.deepEqual([r.found, r.unjudged, r.samples], [['feed:state-backup', 'feed:state-shadow', 'watcher:feed-github'], ['feed:repo-growth'], null]);
+  assert.deepEqual(byKey(r.r.findings)['watcher:feed-github']!.members, ['repo-size-samples']);
+  assert.ok(!flooded.calls.some((x) => x.includes('/workflows/health.yml/')), 'the health runs are not searched');
+});
+
+test('collect: a state marker search that fails or stays unsettled is unjudged, never "none on record"; a settled one with nothing is', async () => {
+  const broken = new FakeGitHub();
+  const files = ownState(broken);
+  broken.fail = /\/runs\/\d+$/;
+  const failed = await judgeState(broken, files);
+  assert.deepEqual([failed.found, failed.unjudged.sort(), failed.samples], [['watcher:feed-github'], [...STATE_KEYS].sort(), null]);
+  assert.deepEqual(byKey(failed.r.findings)['watcher:feed-github']!.members, ['state-shadow', 'state-gc', 'state-backup', 'repo-size-samples']);
+  // Crowded past every page, and more own runs without an artifact than the search reads.
+  const unsettled = new FakeGitHub();
+  crowdState(unsettled, 1_001);
+  for (const [i, file] of ['aggregate.yml', 'state-gc.yml', 'state-backup.yml'].entries()) for (let n = 0; n < 41; n++) unsettled.run(120_000 + i * 100 + n, file, NOW - n * 2 * MIN);
+  const open = await judgeState(unsettled, {});
+  assert.deepEqual([open.found, open.unjudged.sort(), open.samples], [['watcher:feed-github'], [...STATE_KEYS].sort(), null]);
+  assert.match(open.r.notes.join('\n'), /state backup: marker unreadable \(state-backup: the listing holds too many artifacts of other runs/);
+  // Only artifacts of other runs, all of them read: there is none, and a first series is started.
+  const none = new FakeGitHub();
+  crowdState(none, 300);
+  const empty = await judgeState(none, {});
+  assert.deepEqual([empty.found, empty.samples], [['feed:state-backup', 'feed:state-gc'], { samples: [{ atMs: NOW, kb: 6_100_000 }] }]);
+});
+
+test('the state markers\' search looks as far back as their workflows keep them', () => {
+  for (const key of ['feed:state-gc', 'feed:state-backup'] as const) {
+    const { artifact, workflows, retentionMs } = RULES[key].limits as { artifact: string; workflows: string[]; retentionMs: number };
+    const yml = readFileSync(new URL(`../.github/workflows/${workflows[0]}`, import.meta.url), 'utf8');
+    assert.match(yml, new RegExp(`name: ${artifact}\\n(?: {10}.*\\n)*? {10}retention-days: ${retentionMs / DAY}\\n`), key);
+  }
 });
 
 test('feed:state-gc and feed:state-backup: a GC older than 3 days or none is P2; the newest daily state past 36 h is P2, past 7 days P1', () => {
@@ -1668,9 +1782,9 @@ test('main --samples: the next sample series is written about once a day; a fail
   };
   // The world's newest sample is 2 h old: nothing new.
   assert.equal((await run(null))['s.json'], undefined);
-  const fresh = await run([`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=10`, () => json({ artifacts: [] })]);
+  const fresh = await run([`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=100&page=1`, () => json({ artifacts: [] })]);
   assert.deepEqual(JSON.parse(fresh['s.json']!), { samples: [{ atMs: NOW, kb: 6_100_000 }] });
-  const broken = await run([`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=10`, () => json({ message: 'boom' }, 500)]);
+  const broken = await run([`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=100&page=1`, () => json({ message: 'boom' }, 500)]);
   assert.equal(broken['s.json'], undefined);
 });
 

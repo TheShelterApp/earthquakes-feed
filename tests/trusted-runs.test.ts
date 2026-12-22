@@ -127,6 +127,18 @@ test('findTrustedArtifacts: in the search by runs each listed run is checked aga
   assert.deepEqual([r.ok, r.complete, r.artifacts.map((a) => a.id)], [true, true, [own.id]]);
 });
 
+test('findTrustedArtifacts: listingOnly reads the listing\'s pages and no runs listing; past its pages the answer is not settled', async () => {
+  const gh = new FakeGitHub();
+  const own = gh.artifact(NAME, gh.run(1, FILE, NOW - 23 * HOUR));
+  gh.crowd(NAME, FILE, 3 * PER_PAGE, NOW - 9 * HOUR);
+  assert.deepEqual((await search(gh, { listingOnly: true })).artifacts.map((a) => a.id), [own.id]);
+  gh.crowd(NAME, FILE, MAX_LISTING_PAGES * PER_PAGE, NOW - 22 * HOUR, 800_000);
+  const r = await search(gh, { listingOnly: true });
+  assert.deepEqual([r.ok, r.complete, r.artifacts], [true, false, []]);
+  assert.match('message' in r ? r.message : '', /^walk-blocked-history: the listing holds too many artifacts of other runs; what was read of it left 0 of the 1 wanted$/);
+  assert.ok(gh.calls.every((c) => !c.includes('/workflows/')));
+});
+
 test('findTrustedArtifacts: a failed read, whichever it is, is no answer; so is a body without its list', async () => {
   const gh = new FakeGitHub();
   gh.artifact(NAME, gh.run(1, FILE, NOW - 25 * HOUR));

@@ -12,7 +12,8 @@
 // measures what health WROTE, not whether its runs finished: the boards' newest state.updatedMs (reconcile rewrites every
 // board's hidden state on every run that applies a fresh document; reconcile.mjs lastReconciledMs), the same time
 // reconcile's own gap is measured from, so "health is down" here and "Health runs again" there describe one outage.
-// It reads the boards and health.yml's runs from outside (its cron path shares nothing with the Worker):
+// It reads the boards and health.yml's runs from outside (its cron path shares nothing with the Worker). Of the runs,
+// health.yml's and its own, only scheduled and dispatched ones on this repository's main count (lib/trusted-runs.mjs):
 //
 //   - health last reconciled over HEALTH_STALE_MS (45 min: three missed dispatches) ago: dispatch health.yml once, as the
 //     Worker does (self-heal). Not again while a health run was created within the last 45 min (it is queued or running,
@@ -53,6 +54,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { BOARDS, HEALTH_DEAD_MS, HEALTH_STALE_MS, ageText, matchesKey, utcText } from './lib/findings.mjs';
+import { TRUSTED_EVENTS, trustedRun } from './lib/trusted-runs.mjs';
 import {
   BOARD_NUMBERS_FILE,
   BOT_LOGIN,
@@ -71,7 +73,7 @@ import {
 export { BOT_LOGIN, outageMarker, outageSaid };
 
 const MIN = 60_000;
-/** health.yml's runs read per pass (the dispatch hold and the mention hold): about 12 h at four an hour. */
+/** health.yml's runs read per pass and event (the dispatch hold and the mention hold): about 12 h at four an hour. */
 export const RUNS_PER_PAGE = 50;
 /** The HEALTH_SILENCES key that silences this check (exact, or a prefix such as `health:*`). */
 export const LIVENESS_KEY = 'health:liveness';
@@ -81,6 +83,22 @@ export const MENTION_HOLD_MS = 20 * MIN;
 export const LIVENESS_RED_EVERY_MS = 24 * 60 * MIN;
 /** This check's own workflow file (its red runs, for the once-a-day red). */
 export const SELF_WORKFLOW = 'health-liveness.yml';
+
+/**
+ * The newest runs of a workflow file on this repository's main, `perPage` scheduled and `perPage` dispatched ones: one
+ * listing per event (runs of other events cannot fill it), each run checked again (lib/trusted-runs.mjs trustedRun).
+ * `query`: more filters. A listing that fails fails the whole read.
+ * @returns {Promise<{ ok: true, runs: object[] } | { ok: false, message: string }>}
+ */
+async function listRuns({ gh, repo, workflow, perPage, query = '' }) {
+  const runs = [];
+  for (const event of TRUSTED_EVENTS) {
+    const r = await gh.call('GET', `/repos/${repo}/actions/workflows/${workflow}/runs?branch=main&event=${event}${query}&per_page=${perPage}`);
+    if (!r.ok || !Array.isArray(r.json?.workflow_runs)) return { ok: false, message: r.ok ? 'no workflow_runs' : r.message };
+    runs.push(...r.json.workflow_runs.filter((run) => trustedRun(run, [workflow])));
+  }
+  return { ok: true, runs };
+}
 
 /**
  * health.yml's runs as the Actions API lists them: the newest completed one (by updated_at, its completion; any
@@ -166,9 +184,9 @@ export async function run({ env, nowMs = Date.now(), fetchImpl = globalThis.fetc
     for (const p of problems) log(annotation('error', 'Health liveness', p));
     if (said) return 1;
     if (problems.length === 0) return 0;
-    const own = await gh.call('GET', `/repos/${repo}/actions/workflows/${SELF_WORKFLOW}/runs?status=failure&per_page=5`);
-    const prior = own.ok && Array.isArray(own.json?.workflow_runs)
-      ? own.json.workflow_runs.find((r) => r && String(r.id) !== String(env.GITHUB_RUN_ID ?? '') && nowMs - Date.parse(String(r.created_at)) < LIVENESS_RED_EVERY_MS)
+    const own = await listRuns({ gh, repo, workflow: SELF_WORKFLOW, perPage: 5, query: '&status=failure' });
+    const prior = own.ok
+      ? own.runs.find((r) => String(r.id) !== String(env.GITHUB_RUN_ID ?? '') && nowMs - Date.parse(String(r.created_at)) < LIVENESS_RED_EVERY_MS)
       : undefined;
     if (prior) {
       log(`health-liveness: a run of this check was already red at ${utcText(Date.parse(String(prior.created_at)))} (${prior.html_url ?? prior.id}): this one stays green; the ::error:: above says what fails now`);
@@ -218,12 +236,12 @@ export async function run({ env, nowMs = Date.now(), fetchImpl = globalThis.fetc
   }
 
   // 3. health.yml's runs: the dispatch and mention holds.
-  const runs = await gh.call('GET', `/repos/${repo}/actions/workflows/health.yml/runs?per_page=${RUNS_PER_PAGE}`);
-  if (!runs.ok || !Array.isArray(runs.json?.workflow_runs)) {
-    problems.push(`cannot list health.yml's runs: ${runs.ok ? 'no workflow_runs' : runs.message} (${decision.reason})`);
+  const listed = await listRuns({ gh, repo, workflow: 'health.yml', perPage: RUNS_PER_PAGE });
+  if (!listed.ok) {
+    problems.push(`cannot list health.yml's runs: ${listed.message} (${decision.reason})`);
     return finish();
   }
-  const { lastRun, newestCreatedMs, newestPendingCreatedMs } = summarizeRuns(runs.json.workflow_runs);
+  const { lastRun, newestCreatedMs, newestPendingCreatedMs } = summarizeRuns(listed.runs);
   decision = decide({ nowMs, lastReconciledMs: reconciledMs, newestCreatedMs, newestPendingCreatedMs });
   log(`health-liveness: ${decision.state}: ${decision.reason}`);
 

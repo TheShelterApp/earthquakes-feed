@@ -304,6 +304,12 @@ apart) queued ahead of every aggregate run and the live manifest went 1 h 47 min
   `::warning::` and a green run, and its next run does the work. `aggregate.yml` has no gate: it is never refused. The
   bound is "about 2": a gate that cannot see a run created a moment before its own can let a third in, and a gate
   that cannot read the queue refuses (the input `force` overrides both).
+- **What counts as a writer run.** A scheduled or dispatched run of a writer workflow in this repository, on any branch
+  (`scripts/lib/trusted-runs.mjs`). An open run of another event, a pull request's say, is named in the gate's log and
+  not counted. A status with more than 100 open runs is read again by event, up to 300 runs each, and the jobs of the 100
+  oldest writer runs are read. When there are more than that, the gate and the re-track check refuse (as when the queue
+  cannot be read; `force` overrides the gate), and health judges the runs it has. GitHub's count of a listing can be
+  slightly above the runs it lists; within the pages read, that is not taken as more runs.
 - **The locked part is short.** `backfill` holds the lock on a sparse, blobless checkout of `data` (the index files and
   the months of its windows): the full checkout was 94–101 s of the 2 min 15 s each backfill held it, the backfill
   itself 0–2 s. `archive` (4 runs a day) and `derive` (by hand) keep the full checkout: each reads most of the tree.
@@ -552,7 +558,7 @@ hundred, the board is not written at all: exit 3). The label `health:p1` … `he
 | `alerts:policy` | P1 | The compiled fallback policy runs instead of the signed one | Republish or repair the signed alerts policy |
 | `alerts:apns` | P1 / P2 / P3 | P1: APNs not configured, `apns.problems` not empty, or split mode without production; also when today's fan-out jobs sent 0 with 3 or more pushes failed or queued for retry. P2: at least 20 pushes failed today and they are half or more of today's sent + failed (queued retries left out), or today's last fan-out job ended failed (its deadline passed before every shard reported). P3: today's `skipped_no_key` or `retry_dropped_budget` above 0 | The gateway's APNs keys for the environment named; for the delivery rules, the APNs provider key, Apple's status and the gateway's fan-out shards |
 | `alerts:selftest` | P1 | The selftest (below) | Expected; never stored on a board (with `HEALTH_MENTION`, its comment mentions the owner: the push works) |
-| `feed:writer-queue` | P2 | More than 3 runs wait for (or are about to enter) the `earthquakes-feed-writer` group, or the older live manifest is over 15 min old while any does (unfinished runs older than 6 h are GitHub's ghosts and do not count) | [Writer group](#writer-group): cancel the surplus runs (`gh run cancel <id>`), pace the dispatches; usually a burst dispatched with `force=true` |
+| `feed:writer-queue` | P2 | More than 3 runs wait for (or are about to enter) the `earthquakes-feed-writer` group, or the older live manifest is over 15 min old while any does (unfinished runs older than 6 h are GitHub's ghosts and do not count; neither do runs that were not scheduled or dispatched in this repository) | [Writer group](#writer-group): cancel the surplus runs (`gh run cancel <id>`), pace the dispatches; usually a burst dispatched with `force=true` |
 | `feed:freshness` | P2 (unreachable: 2nd run) | The older of the live `v1` and `v2` manifests past `stale_after_seconds` (1,800 s), confirmed by a re-read 60 s later; or a manifest unreachable | The aggregate runs, the heartbeat Worker and its `GH_PAT`, the Pages deploy; `v1` fresh and `v2` stale means signing stopped |
 | `feed:status` | P3 (2nd run) | `v1/status.json` unreadable | The per-source rows are frozen meanwhile: the aggregate runs' Pages publish |
 | `feed:source:<id>` | P3 | Its fetch failing from `lastSuccessAt` for 3 h (`usgs`, `emsc`, `geofon`), 12 h (the others) or 2 h (HTTP 401/403/404/410, a schema error, a certificate), or silent or frozen past its activity budget; for a source that never fetched successfully, that line counts from the first run that saw it; escalates at 24 h (core sources, definite errors) | Usually the agency; a certificate: [providers/tls/README.md](providers/tls/README.md); a 404 or a schema error: the adapter |
@@ -632,7 +638,8 @@ for 45 minutes dispatches `health.yml` once (not again while a health run create
 everything since the last reconcile: a bot comment with the hidden `<!-- health-liveness v1 outage=<ms> -->` marker since
 then means it was said; nothing in the board body), and that run is red (the failed-run email). The mention waits up to
 20 minutes while a health run created in that window has not completed (this check's own dispatch after a late cron
-delivery, which usually heals it); a run that finished without reconciling holds nothing. With `health.yml` disabled
+delivery, which usually heals it); a run that finished without reconciling holds nothing. Only scheduled and dispatched
+runs on this repository's `main` count, for health's runs and for this check's own red ones. With `health.yml` disabled
 (`gh workflow disable health.yml`, or by GitHub) the check is quiet and green (a warning on each run; `gh workflow enable
 health.yml` resumes it), and a `HEALTH_SILENCES` entry `health:liveness=<until>,<reason>` turns it off until then. A
 failure of the check itself (a board or the runs unreadable, the dispatch or the comment refused) is an `::error::` on
@@ -653,6 +660,8 @@ and the marker as the artifact `walk-blocked-<workflow>`, which the `feed` job f
 Only the newest marker of a walk counts, and only from a scheduled or dispatched run of that walk's own workflow file on
 `main` (`scripts/lib/trusted-runs.mjs`, the check every job that reads another run's artifact shares). A search for it
 that fails, or that its bounds end before it is settled, leaves the walk's rows as they are (unjudged), never cleared.
+The same search finds the state store's markers and the repository-size samples: unsettled, their rows are unjudged too
+(not "none on record"), and no new sample series is started.
 Every line of a marker is read, up to 2,000 characters each. A marker file over 1 MB is not read at all: like any failed
 read it leaves the walk's rows unjudged and is named in `watcher:feed-github`.
 Every walk states every standing block on every run, scheduled and

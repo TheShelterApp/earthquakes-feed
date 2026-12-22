@@ -504,9 +504,10 @@ export const RULES = Object.freeze({
   'feed:state-gc': rule('feed:state-gc', {
     title: 'state store GC not running',
     // No successful state-gc.yml run (its artifact state-gc, uploaded only by a run that completed, dry or not) in
-    // maxAgeMs, or none on record: the bucket grows by about 0.1 GB a day without it, toward the free tier's 10 GB.
+    // maxAgeMs, or none on record (state-gc.yml keeps the artifact for retentionMs): the bucket grows by about 0.1 GB a
+    // day without it, toward the free tier's 10 GB.
     board: 'feed', class: 'capacity', severity: 'P2', key: 'feed:state-gc', check: 'gh-capacity',
-    limits: { artifact: 'state-gc', workflows: ['state-gc.yml'], maxAgeMs: 3 * DAY },
+    limits: { artifact: 'state-gc', workflows: ['state-gc.yml'], retentionMs: 7 * DAY, maxAgeMs: 3 * DAY },
   }),
   'feed:state-backup': rule('feed:state-backup', {
     title: 'state store backup behind',
@@ -514,9 +515,10 @@ export const RULES = Object.freeze({
     // older than p2AfterMs: P2; older than p1AfterMs: P1 (GC keeps the sources of every day not yet copied, at most 120
     // days, and the backup catches up to the first day it has not copied; a week is far from that, but nothing else
     // copies the state off Cloudflare). A marker that names no day is aged by its own date on the same lines. No
-    // successful backup on record: P2. Only markers of scheduled or dispatched runs of `workflows` on main count.
+    // successful backup on record: P2. Only markers of scheduled or dispatched runs of `workflows` on main count;
+    // state-backup.yml keeps them for retentionMs.
     board: 'feed', class: 'redundancy', severity: 'P2', key: 'feed:state-backup', check: 'gh-redundancy',
-    limits: { artifact: 'state-backup', workflows: ['state-backup.yml'], p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY },
+    limits: { artifact: 'state-backup', workflows: ['state-backup.yml'], retentionMs: 90 * DAY, p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY },
   }),
   'feed:state-budget': rule('feed:state-budget', {
     title: 'state store near a free-tier ceiling',

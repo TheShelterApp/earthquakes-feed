@@ -4,8 +4,9 @@
 // counts is an artifact of a run of a named workflow file, on this repository's `main`, started by a schedule or a
 // dispatch.
 //
-// Used by scripts/feed-health.mjs (the walks' and the state store's markers), src/state-gc.ts and src/state-backup.ts
-// (the backup marker) and src/first-solutions-collect.ts (an earlier run's output).
+// Used by scripts/feed-health.mjs (the walks' and the state store's markers, the repository-size samples),
+// src/state-gc.ts and src/state-backup.ts (the backup marker), src/first-solutions-collect.ts (an earlier run's output),
+// scripts/writer-queue.mjs (which open runs are writers) and scripts/health-liveness.mjs (health.yml's runs and its own).
 //
 // Dependency-free (Node >= 22); the caller brings the GitHub reader. Types: trusted-runs.d.mts.
 
@@ -73,8 +74,11 @@ const picked = (a, runId) => ({ id: a.id, createdAtMs: timeOf(a.created_at), run
  *
  * `sinceMs` bounds only the search by runs (the artifact's retention, or the age from which the caller drops it): an
  * older artifact that the listing shows is still returned, with its age.
+ *
+ * `listingOnly` leaves the search by runs out: for an artifact that only a few of its workflow's many runs upload, the
+ * newest `maxRuns` runs would not settle it. A listing that did not settle it is `complete: false` then.
  */
-export async function findTrustedArtifacts({ get, repo, name, workflows, n = 1, sinceMs, maxRuns = MAX_RUNS }) {
+export async function findTrustedArtifacts({ get, repo, name, workflows, n = 1, sinceMs, maxRuns = MAX_RUNS, listingOnly = false }) {
   const found = [];
   const done = () => ({ ok: true, complete: true, artifacts: found.slice(0, n) });
   try {
@@ -111,6 +115,9 @@ export async function findTrustedArtifacts({ get, repo, name, workflows, n = 1, 
       if (body.artifacts.length === 0) break;
     }
     if (settled) return done();
+    if (listingOnly) {
+      return { ok: true, complete: false, artifacts: found, message: `${name}: the listing holds too many artifacts of other runs; what was read of it left ${found.length} of the ${n} wanted` };
+    }
 
     // By runs: nothing but this repository's own runs is in these listings, whatever else carries the name.
     found.length = 0;

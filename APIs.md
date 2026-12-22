@@ -1937,8 +1937,9 @@ re-track (`--retrack`) (below, *Rehearsed*).
     `commits?sha=data&until=` and `contents?ref=`);
   - every daily generation since the first day the backup has not copied.
 
-  It deletes only blobs older than 30 days, at most 600 per listing page, and nothing at all without a readable backup
-  marker. A dispatch defaults to `dry_run`; the scheduled run follows `STATE_GC_SCHEDULED` (`dry-run` until the first
+  It deletes only blobs older than 30 days, at most 600 per listing page, and nothing at all without a backup marker:
+  that there is none and that it could not be read are two answers in the log, and both hold GC.
+  A dispatch defaults to `dry_run`; the scheduled run follows `STATE_GC_SCHEDULED` (`dry-run` until the first
   dry runs' counts are reviewed, then `delete` by a commit). The scheduled run is the heartbeat Worker's daily dispatch
   at 03:33 UTC with `tick=1` (which counts as scheduled), or the 03:23 cron when GitHub delivers it. `feed:state-gc` (P2) fires after 3 days without a
   completed run.
@@ -1948,10 +1949,13 @@ re-track (`--retrack`) (below, *Rehearsed*).
   compressed with zstd level 19, as the asset `state-D.tar.zst`. The job never uses `--clobber`: an incomplete asset
   is followed by `.g2`. Every upload is checked against GitHub's sha256 digest. The job catches up 25 days, or back
   to the first day its previous marker had not copied (at most 120 days, GC's window: GC keeps those days for it), so
-  a longer stall loses no daily state. A month it cannot publish (a tag ruleset, say) stays a draft and is retried; it
+  a longer stall loses no daily state. Without a previous marker, or when it could not be read (a `::warning::`), the
+  job looks at all 120 days: its own marker then says that nothing is missing, and GC goes by it.
+  A month it cannot publish (a tag ruleset, say) stays a draft and is retried; it
   never costs the run its marker. Only a marker of a scheduled or dispatched `state-backup.yml` run on this
-  repository's `main` counts, for GC and for health alike: the repository is public, and a pull request's run (a
-  fork's included) can upload an artifact of any name. A marker that names no day (no generation yet, or the store
+  repository's `main` counts, for GC and for health alike (`scripts/lib/trusted-runs.mjs`): the repository is public,
+  and a pull request's run (a fork's included) can upload an artifact of any name.
+  A marker that names no day (no generation yet, or the store
   off) holds GC (nothing deleted) and is aged by its own date in health.
   `feed:state-backup` is P2 past 36 h and P1 past 7 days. The heartbeat Worker dispatches it twice a day, at 00:31 and
   06:31 UTC, so one lost dispatch or failed run is retried hours before the P2 line (12:00 UTC of the next day); the
@@ -2642,9 +2646,12 @@ red about once a day. A run whose upload fails keeps that source's cursor where 
 lands (until round 14 GitHub cancelled a commit job waiting for the writer lock whenever another writer queued behind
 it, 10 of 126 runs in the week to 2026-10-06, run 36909538501 first; now only a failed push or job is left) is taken
 over by the next run:
-the collect job reads the newest `first-solutions-out` artifact, and when that output was uploaded, was built on
-exactly the cursor and chunk list `data` still holds, and every chunk it added is in its Release with the listed size,
-the run starts from it, so its commit lands both runs' work and nothing is asked twice.
+the collect job reads the newest `first-solutions-out` artifact of a dispatched or scheduled `first-solutions.yml` run
+on `main` (`scripts/lib/trusted-runs.mjs`), and when that output was uploaded, was built on exactly the cursor and chunk
+list `data` still holds, has the shape the collector writes (known sources and fields, no day in the future, files under
+their size caps: `validateAdoptedOutput`), and every chunk it added is in its Release with the listed size,
+the run starts from it, so its commit lands both runs' work and nothing is asked twice. Otherwise it takes over nothing
+and does its normal work; a read that failed or an output of another shape is a `::warning::`.
 
 ## EMSC's copies of agencies' solutions
 

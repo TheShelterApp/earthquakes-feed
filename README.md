@@ -650,7 +650,12 @@ on the boards; GitHub can drop a scheduled run, so 35 days without one opens `wa
 
 **Walks and writers.** `history`, `first-solutions`, `backfill`, `archive`, `remerge` and `stats` keep a blocked run green: a `::warning::`,
 and the marker as the artifact `walk-blocked-<workflow>`, which the `feed` job files as `walks:<workflow>:<source>`.
-Only the newest marker of a walk counts. Every walk states every standing block on every run, scheduled and
+Only the newest marker of a walk counts, and only from a scheduled or dispatched run of that walk's own workflow file on
+`main` (`scripts/lib/trusted-runs.mjs`, the check every job that reads another run's artifact shares). A search for it
+that fails, or that its bounds end before it is settled, leaves the walk's rows as they are (unjudged), never cleared.
+Every line of a marker is read, up to 2,000 characters each. A marker file over 1 MB is not read at all: like any failed
+read it leaves the walk's rows unjudged and is named in `watcher:feed-github`.
+Every walk states every standing block on every run, scheduled and
 nothing-to-do runs included (SHLTR-151): `backfill` an open dispatched window, a stalled walk, an unreadable archive and
 a saturated day no remediation edition has completed yet; `stats` a year whose ledger entry failed its ComCat gate;
 `history` a source month failing for a day or more and a stopped walk (from `history-state.json`) and its re-merge

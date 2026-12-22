@@ -561,7 +561,8 @@ export const RULES = Object.freeze({
     // counts. Every walk states every standing block on every run and uploads a marker with only a '#' line when it
     // evaluated them all and nothing is blocked (SHLTR-151; backfill and stats since 2026-11), which clears its keys on
     // the next health run. The 26 h hold is the fallback: a walk that stopped running (switched off, its schedule
-    // dropped) has moved on when no marker is newer than that.
+    // dropped) has moved on when no marker is newer than that. Only a marker of a scheduled or dispatched run of the
+    // walk's own workflow file on main counts (scripts/lib/trusted-runs.mjs).
     board: 'feed', class: 'maintenance', severity: 'P3', keyPrefix: 'walks:',
     limits: { workflows: ['history', 'first-solutions', 'backfill', 'archive', 'remerge', 'stats'], artifactPrefix: 'walk-blocked-', markerHoldMs: 26 * HOUR },
   }),

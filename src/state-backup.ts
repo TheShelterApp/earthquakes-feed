@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { REPO } from './config.js';
 import { blobSizes, parseGeneration, type Generation } from './event-map-store.js';
-import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, githubSources, readBackupMarkerWithGh, type BackupMarker } from './state-gc.js';
+import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, githubSources, readBackupMarkerWithGh, type BackupMarkerRead } from './state-gc.js';
 import { backendFromEnv, casKey, getBlobs, sha256Hex, type StateBackend } from './state-store.js';
 
 /**
@@ -27,8 +27,10 @@ import { backendFromEnv, casKey, getBlobs, sha256Hex, type StateBackend } from '
  * Catch-up: every day without a complete asset, oldest first, from BACKUP_CATCHUP_DAYS back, or further back to the
  * first day the previous marker had not copied (its first_missing, else the day after its newest), at most
  * GC_MAX_WINDOW_DAYS back. GC keeps the daily generations back to that same day (it reads the same marker), so a backup
- * stalled for longer than BACKUP_CATCHUP_DAYS still copies every day GC kept for it. A previous marker that names no day
- * (no generation yet, or the store off) widens the walk to GC_MAX_WINDOW_DAYS (GC holds everything then). A day before
+ * stalled for longer than BACKUP_CATCHUP_DAYS still copies every day GC kept for it. Without a previous marker, with one
+ * that could not be read, or with one that names no day (no generation yet, or the store off), the walk goes back
+ * GC_MAX_WINDOW_DAYS (GC holds everything then): this run's own marker says that nothing before today is missing, and GC
+ * goes by it, so the run has to have looked at every day GC may have kept. A day before
  * the first generation (before phase 3a) has nothing to copy.
  *
  * Publishing a finished month is best effort: a refusal (a tag ruleset, say) is reported and retried by the next run,
@@ -256,12 +258,13 @@ export interface BackupResult {
 }
 
 /** The first day a run backs up (module comment): BACKUP_CATCHUP_DAYS back, or the previous marker's first uncopied
- *  day when that is older, never more than GC_MAX_WINDOW_DAYS back. */
-export function backupFrom(today: string, previous: BackupMarker | null | undefined): string {
+ *  day when that is older, never more than GC_MAX_WINDOW_DAYS back; all of those when no marker says. */
+export function backupFrom(today: string, previous: BackupMarkerRead): string {
   const usual = addDays(today, -BACKUP_CATCHUP_DAYS);
   const oldest = addDays(today, -GC_MAX_WINDOW_DAYS);
-  if (!previous) return usual;
-  const first = previous.first_missing ?? (previous.newest ? addDays(previous.newest, 1) : oldest);
+  if (previous.status !== 'found') return oldest;
+  const { newest, first_missing } = previous.marker;
+  const first = first_missing ?? (newest ? addDays(newest, 1) : oldest);
   return first < usual ? (first < oldest ? oldest : first) : usual;
 }
 
@@ -269,7 +272,7 @@ export function backupFrom(today: string, previous: BackupMarker | null | undefi
 export async function runBackup(
   io: BackupIo,
   backend: StateBackend,
-  opts: { nowMs: number; workDir: string; log?: (l: string) => void; previous?: BackupMarker | null },
+  opts: { nowMs: number; workDir: string; previous: BackupMarkerRead; log?: (l: string) => void },
 ): Promise<BackupResult> {
   const log = opts.log ?? (() => {});
   const today = dayKey(opts.nowMs);
@@ -381,7 +384,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   try {
     const nowMs = Date.now();
     // The previous marker (of a trusted run only): how far back the copying has to reach (backupFrom).
-    const previous = readBackupMarkerWithGh();
+    const previous = await readBackupMarkerWithGh();
+    if (previous.status === 'unreadable') console.log(`::warning title=State backup::the previous marker could not be read, so this run looks at the last ${GC_MAX_WINDOW_DAYS} days: ${previous.message}`);
     const r = await runBackup(githubBackupIo(token), backend, { nowMs, workDir: work, log: (l) => console.log(l), previous });
     const summary =
       `uploaded ${r.uploaded.length} day(s)${r.uploaded.length ? ` (${r.uploaded.join(', ')})` : ''}; newest ${r.newest ?? 'none'}` +

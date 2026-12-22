@@ -452,7 +452,7 @@ export function remergeMonth(
   }
   const gates = remergeGateProblems(before, own, res);
   if (gates.length) return { blocked: `${period}: gates: ${gates.slice(0, 5).join('; ')}` };
-  const dayFiles = remergedDayFiles(own, res.dayOf);
+  const dayFiles = remergedDayFiles(own, res);
   // 5. The archive asset: the day files and _archive.json, under the next free name after the indexed ones. The output is
   // deterministic, so an earlier run's upload of that name whose commit never landed has exactly these bytes and is
   // adopted; an unindexed asset with other bytes goes to archives.json `unused` and its name is never used again.

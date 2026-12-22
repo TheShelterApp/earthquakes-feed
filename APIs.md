@@ -746,7 +746,7 @@ the report is kept:
 
 | Value | Limit |
 |---|---|
-| `status` / `magType` | a string of at most 64 / 32 characters, else `null` |
+| `status` / `magType` | a string of at most 64 / 32 characters, else `null`; control characters become a space |
 | `place` | a string, cut at 512 characters, else `null`; control characters become a space |
 | `mag` / `depth` | -5 to 11 / -15 to 1,000 km, else `null` |
 | other ids the report names | strings of at most 192 characters, at most 64 |
@@ -764,8 +764,10 @@ resolution and counted (`rows_rejected` in `status.json`, and on that source's `
 A source's update stamp (`updated`, `provider_updated`) is optional: one that cannot be read, lies outside the window or
 is more than an hour ahead of the current time is read as absent, and the report is kept. A row already stored keeps the
 stamp it was stored with while its solution does not change (`provenance[].provider_updated` shows it); while that stamp
-is more than an hour ahead of the current time, it counts neither for the event's `updated` nor in the choice of the
-event's solution.
+is more than an hour ahead of the time a run works at, it counts neither for the event's `updated` nor in the choice of
+the event's solution. On the live paths that time is the current time. A history edition takes the newest fetch of its
+sources, and a re-merge or row normalization the newest ingest time of its input, so their output does not depend on
+when they run.
 
 **What "stable" means for `feed_id`.** Once minted, an event's id never changes; a fold retires
 the loser (`superseded_by`) and its provider ids resolve to the survivor. Which id an event gets is

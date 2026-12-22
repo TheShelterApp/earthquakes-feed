@@ -116,6 +116,22 @@ test('normalizeRows: published ISC and AFAD rows corrected, representatives re-d
   ]);
 });
 
+test('normalizeRows: a re-derived representative still counts the update stamps of the rows ingested', () => {
+  const gcmtId = 'efd_01K452RKQ0XHZFB9516GHVDBG2';
+  const node = byId(lines(), gcmtId);
+  const base = node.provenance[0]!;
+  const row = (provider: string, nativeId: string, over: Partial<typeof base>): typeof base => ({ ...base, provider, nativeId, status: 'reviewed', fields: {}, chosen: false, ...over });
+  node.provenance = [
+    row('usgs', 'u1', { providerUpdatedMs: null, chosen: true }),
+    row('geofon', 'g1', { providerUpdatedMs: Date.parse(node.lastIngestTime) }),
+    row('isc', 'i1', { status: null, providerUpdatedMs: null, fields: { MagAuthor: 'AUST', MagType: 'Mw' } }),
+  ];
+  node.chosenProvider = 'usgs';
+  const res = normalizeRows([node], registry);
+  assert.equal(res.counts.isc_magnitude_dropped, 1);
+  assert.equal(res.rows[0]!.chosenProvider, 'geofon');
+});
+
 test('normalizeRows is idempotent, and normalizeRowTimes is the same function', () => {
   const once = normalizeRows(lines(), registry);
   const twice = normalizeRows(once.rows, registry);

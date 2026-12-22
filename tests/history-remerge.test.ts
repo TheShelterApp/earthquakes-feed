@@ -222,7 +222,7 @@ test('verifyEdition: a merged edition passes; a lost id, a lost row, a dangling 
   const own = before.map((n) => structuredClone(n));
   const res = remergeNodes({ own, memberDay, startMs: period.startMs, endMs: period.endMs, older: [], newer: [], anchored: new Set(), registry, ingestTime: NOW_ISO, epoch: 1 });
   assert.equal(res.offUnit.length, 1);
-  const files = remergedDayFiles(own, res.dayOf);
+  const files = remergedDayFiles(own, res);
   const meta = (m = mergeMeta(res, { epoch: 1, ingestTime: NOW_ISO, from: { edition: 1, asset: 'a', sha256: 's' }, older: null, newer: null, anchored: new Set() })): EditionMeta => ({
     kind: EDITION_KIND, version: 1, period: '2022-11', edition: 2, era: 'pilot', min_magnitude: null, boundary: CFG.boundary, start: '', end: '', sources: [], raw: [], context: null,
     events: own.filter((n) => n.state === 'live').length, days: [...files.keys()],

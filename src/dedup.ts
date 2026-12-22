@@ -244,8 +244,8 @@ export class Resolver {
   private readonly alias = new Map<string, string>();
   private readonly geo = new Map<string, Set<string>>();
   private readonly hotFloor: number;
-  /** The current time as stored update stamps are judged by (stampOf). */
-  private readonly clockMs: number;
+  /** The time stored update stamps are judged at (stampOf). */
+  private readonly stampNowMs: number;
   /** When set, a cell's density counts only live events at or after it (isDense). */
   private readonly denseFloor: number | null;
   private readonly mergePass: boolean;
@@ -300,10 +300,12 @@ export class Resolver {
       pairPrefilterMs?: number;
       rules?: IdentityRules;
       densityAt?: (lat: number, lon: number, atMs: number) => boolean;
+      /** The time stored update stamps are judged at (admit.ts usableStamp), `nowMs` when not given. A caller whose
+       *  `nowMs` is not the time of its data (a history period's end, a re-merge window's end) passes it. */
+      stampNowMs?: number;
     } = {},
   ) {
-    // Some callers pass a past `nowMs` (deep history: the period's end): a stamp is in the future only past both clocks.
-    this.clockMs = Math.max(nowMs, Date.now());
+    this.stampNowMs = opts.stampNowMs ?? nowMs;
     this.rules = opts.rules ?? LIVE_IDENTITY_RULES;
     this.densityAt = this.rules.densityAsOfPair ? (opts.densityAt ?? null) : null;
     this.pinned = opts.pinned ?? new Set();
@@ -1377,10 +1379,10 @@ export class Resolver {
     return node;
   }
 
-  /** A stored row's update stamp as the rules read it: none when it lies in the future (admit.ts usableStamp). Rows
+  /** A stored row's update stamp as the rules read it: none when it lies after stampNowMs (admit.ts usableStamp). Rows
    *  stored before admission checked stamps keep theirs. */
   private stampOf(row: ProvenanceRow): number | null {
-    return usableStamp(row.providerUpdatedMs, this.clockMs);
+    return usableStamp(row.providerUpdatedMs, this.stampNowMs);
   }
 
   private makeRow(raw: RawObs): ProvenanceRow {

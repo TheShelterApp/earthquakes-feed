@@ -1,3 +1,4 @@
+import { latestIngestMs } from './admit.js';
 import { eventDayKey, nodeToFeature } from './bitemporal.js';
 import { GRID_CELL_DEG, HOT_WINDOW_DAYS, MAX_PAIR_DT_MS, REMERGE_RULES, SWARM_CELL_ABSOLUTE, identityRules } from './config.js';
 import { type RowNormalizeCounts, normalizeRows } from './row-normalize.js';
@@ -72,6 +73,9 @@ export interface RemergeResult {
   offUnit: string[];
   /** feedId → the day file every own event is written to. */
   dayOf: Map<string, string>;
+  /** The time stored update stamps were judged at: the newest ingest time of the input. A fold writes `ingestTime` over
+   *  an event's own, so the day files take this value, not the events'. */
+  stampNowMs: number;
   /** Own superseded lines whose pointer names an event outside the unit and its context and that this run did not
    *  change (a live-era fold published before the re-merge): kept as they are. */
   external: { loser: string; survivor: string }[];
@@ -210,6 +214,9 @@ export function remergeNodes(input: RemergeInput): RemergeResult {
   const order = [...older, ...own, ...newer].sort(byTimeThenId);
   const rules = identityRules(input.epoch);
   const densityAt = rules.densityAsOfPair ? swarmCellsAsOf(order) : undefined;
+  // A window's end is a simulated time, and `ingestTime` may be a constant older than the unit's rows: stored update
+  // stamps are judged at the newest time the input was ingested, read before a window changes a node.
+  const stampNowMs = latestIngestMs(order, Date.parse(input.ingestTime));
 
   const merges: { loser: EventNode; survivor: EventNode; reason: string }[] = [];
   const steps = { rehomed: 0, stranded: 0, rederived: 0, folds: 0, windows: 0, slowest_ms: 0 };
@@ -226,7 +233,7 @@ export function remergeNodes(input: RemergeInput): RemergeResult {
     }
     if (!ownLive) continue;
     const t0 = performance.now();
-    const r = new Resolver(w, prio, cfg, now, { hotFloorMs: floor, pinned, frozen, pairPrefilterMs: MAX_PAIR_DT_MS, rules, ...(densityAt ? { densityAt } : {}) });
+    const r = new Resolver(w, prio, cfg, now, { hotFloorMs: floor, pinned, frozen, pairPrefilterMs: MAX_PAIR_DT_MS, rules, stampNowMs, ...(densityAt ? { densityAt } : {}) });
     const s = feedSideSteps(r, input.ingestTime, { healDue: true, maxFolds: Infinity, withdrawals: false });
     steps.windows++;
     steps.rehomed += s.rehomed.length;
@@ -307,6 +314,7 @@ export function remergeNodes(input: RemergeInput): RemergeResult {
     intoNewer: intoNewer.sort((a, b) => (a.loser < b.loser ? -1 : 1)),
     offUnit: offUnit.sort(),
     dayOf,
+    stampNowMs,
     external: external.sort((a, b) => (a.loser < b.loser ? -1 : 1)),
     steps,
     live_before: liveBefore,
@@ -315,17 +323,18 @@ export function remergeNodes(input: RemergeInput): RemergeResult {
 }
 
 /** The day files of a unit after remergeNodes: every own event in its day (dayOf), in the day partitions' order (event
- *  time, then feed id), serialized with the review status (REMERGED_FEATURE_OPTS). */
-export function remergedDayFiles(own: EventNode[], dayOf: ReadonlyMap<string, string>): Map<string, string> {
+ *  time, then feed id), serialized with the review status (REMERGED_FEATURE_OPTS), stamps judged as the merge did. */
+export function remergedDayFiles(own: EventNode[], { dayOf, stampNowMs }: Pick<RemergeResult, 'dayOf' | 'stampNowMs'>): Map<string, string> {
   const byDay = new Map<string, EventNode[]>();
   for (const n of own) {
     const d = dayOf.get(n.feedId)!;
     (byDay.get(d) ?? byDay.set(d, []).get(d)!).push(n);
   }
   const out = new Map<string, string>();
+  const opts = { ...REMERGED_FEATURE_OPTS, stampNowMs };
   for (const d of [...byDay.keys()].sort()) {
     const sorted = byDay.get(d)!.sort(byTimeThenId);
-    out.set(d, sorted.map((n) => JSON.stringify(nodeToFeature(n, REMERGED_FEATURE_OPTS))).join('\n') + '\n');
+    out.set(d, sorted.map((n) => JSON.stringify(nodeToFeature(n, opts))).join('\n') + '\n');
   }
   return out;
 }

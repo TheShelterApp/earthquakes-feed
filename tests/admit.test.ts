@@ -345,7 +345,7 @@ test('random types through the adapters that read their own answer: the source s
   }
 });
 
-test('a stored update stamp in the future is read as none: publication, choice of solution and the stale check', () => {
+test('a stored update stamp later than the time a run works at is read as none: publication, choice of solution and the stale check', () => {
   const map = new Map<string, EventNode>();
   const resolver = resolverOver(map);
   // IPMA's row ranks below USGS's by priority, so only its stamp could put it first.
@@ -363,6 +363,35 @@ test('a stored update stamp in the future is read as none: publication, choice o
   const joined = resolver.ingest(raw({ provider: 'usgs', providerEventId: 'u1', status: null }), INGEST).node;
   assert.equal(joined.feedId, node.feedId);
   assert.equal(joined.chosenProvider, 'usgs');
+});
+
+/** `body` with the wall clock of the process reading `ms`. */
+function atWallClock<T>(ms: number, body: () => T): T {
+  const real = Date.now;
+  Date.now = () => ms;
+  try {
+    return body();
+  } finally {
+    Date.now = real;
+  }
+}
+
+test('the Resolver judges stored stamps at the time it is given, whatever the wall clock reads', () => {
+  const stamp = Date.parse('2027-06-01T00:00:00Z');
+  const map = new Map<string, EventNode>();
+  // IPMA ranks below USGS by priority: only a stored stamp that counts puts it first.
+  resolverOver(map).ingest(raw({ provider: 'ipma', providerEventId: 'p1', status: null }), INGEST).node.provenance[0]!.providerUpdatedMs = stamp;
+  const chosen = (wallClock: number, stampNowMs?: number): string =>
+    atWallClock(wallClock, () => {
+      const resolver = new Resolver(structuredClone(map), priorityMap(registry), configMap(registry), NOW, stampNowMs === undefined ? {} : { stampNowMs });
+      return resolver.ingest(raw({ provider: 'usgs', providerEventId: 'u1', status: null }), INGEST).node.chosenProvider;
+    });
+  for (const wallClock of [NOW, stamp - DAY, stamp + DAY, Date.UTC(2098, 0, 1)]) {
+    assert.equal(chosen(wallClock), 'usgs', 'without stampNowMs the time is nowMs');
+    assert.equal(chosen(wallClock, stamp - 2 * HOUR), 'usgs', 'a stamp after the passed time is read as none');
+    assert.equal(chosen(wallClock, stamp - HOUR), 'ipma', 'within the hour of skew it counts');
+    assert.equal(chosen(wallClock, stamp + DAY), 'ipma');
+  }
 });
 
 test('aggregate run: status.json counts the rows not admitted and the fields removed', async () => {

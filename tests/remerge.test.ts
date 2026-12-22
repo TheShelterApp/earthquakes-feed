@@ -251,12 +251,26 @@ test('remerge: an event whose time left the unit stays in its member day (off_un
   assert.equal(zero.provenance.length, 1);
 });
 
+test('remerge: update stamps are judged at the newest ingest time of the input, not at REMERGE_INGEST_TIME or a window\'s end', () => {
+  const stamp = Date.parse(IT) + 30 * DAY;
+  // The same quake, GEOFON's solution updated and ingested after IT: its stamp puts it ahead of ComCat's in the fold.
+  const [usgs, geofon] = m6Split();
+  const own = [...split([{ ...usgs!, fields: {} }, { ...geofon!, providerUpdatedMs: stamp }]).values()];
+  for (const n of own) if (n.chosenProvider === 'geofon') n.lastIngestTime = new Date(stamp).toISOString();
+  const res = remerge(own);
+  assert.equal(res.merges.length, 1);
+  const live = own.find((n) => n.state === 'live')!;
+  assert.equal(live.chosenProvider, 'geofon');
+  const lines = [...remergedDayFiles(own, res).values()].join('').trim().split('\n').map((l) => JSON.parse(l) as { properties: { updated: number; feed: { state: string } } });
+  assert.equal(lines.find((f) => f.properties.feed.state === 'live')!.properties.updated, stamp);
+});
+
 test('remerge: identical bytes on two runs', () => {
   const rows = [...m6Split(), ...m6Split(START + 3 * DAY, 'b'), ...m6Split(START + 20 * DAY + 1, 'c')];
   const run = (): string => {
     const own = [...split(rows).values()];
     const res = remerge(own);
-    return JSON.stringify([...remergedDayFiles(own, res.dayOf)]) + JSON.stringify(res.merges);
+    return JSON.stringify([...remergedDayFiles(own, res)]) + JSON.stringify(res.merges);
   };
   assert.equal(run(), run());
 });

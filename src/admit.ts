@@ -68,6 +68,17 @@ export function usableStamp(ms: unknown, nowMs: number): number | null {
   return typeof ms === 'number' && inTimeWindow(ms) && ms <= nowMs + WATERMARK_SKEW_MS ? ms : null;
 }
 
+/** The newest ingest time among `floorMs` and the events given: a time a run that must not read the clock (the
+ *  re-merge, the row normalization) takes from its input to judge stored update stamps at. */
+export function latestIngestMs(nodes: Iterable<{ lastIngestTime: string }>, floorMs = 0): number {
+  let latest = floorMs;
+  for (const n of nodes) {
+    const ms = Date.parse(n.lastIngestTime);
+    if (ms > latest) latest = ms;
+  }
+  return latest;
+}
+
 function aliasesOf(list: unknown): string[] {
   if (!Array.isArray(list)) return [];
   const kept = (list as unknown[])

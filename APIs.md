@@ -608,11 +608,11 @@ not have it yet: the day keeps its Pages copy, and its `url` stays on it, for on
 Last run's per-provider health, counts, timings, `degraded[]` (a provider's `via` names the host that answered when it was the
 source's fallback host, see *Greece (NOA)*). Counts include `merged`
 (`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable origin time,
-see *Timestamps*), `coordinateless_dropped` (coordinate-less reports
-refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id, see
-below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*), `held_retracted` when a run
-withdrew held solutions (since round 26, see *Regional agencies outside their own region*), `rederived` when a run
-re-derived an event's representative (since round 27, same section);
+see *Timestamps*, or for being over a size limit, see *What a source may answer*), `coordinateless_dropped`
+(coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
+see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
+`held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
+`rederived` when a run re-derived an event's representative (since round 27, same section);
 the heal run also carries `heal`, and the one-time correction run `correction` (see *Turkey (AFAD)*,
 *California (NCEDC, SCEDC)* and *Canada (NRCan)*). `sweeps.updated` / `sweeps.deleted` hold the outcome (`ok`,
 `http_status`, `latency_ms`, `events_returned`, `error`) of each source's `updatedafter` revision
@@ -1366,6 +1366,11 @@ request like any other error; the other sources go on.
 
 - **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
   history (its largest page is 20,000). A text row is read up to 64 columns.
+- **SSN and KOERI**, the plain http sources, are read with scans that only go forward
+  ([`src/scan.ts`](src/scan.ts)). One SSN answer holds at most 1,000 items; an item over 16,384 characters is left out
+  and a title is read up to 512. KOERI's list is the page's first `<pre>`: a page without one fails the source (it is
+  not an empty list), a line over 512 characters is left out, and more than 1,000 data rows fail the request. A row left
+  out for its size counts in `rows_rejected`.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
   up to https); a redirect anywhere else fails the request and is not followed. A source with a pinned certificate
   follows none.
@@ -2949,7 +2954,7 @@ item 0 to 18 s earlier in origin time and 3 to 111 km away, and each stayed in t
 a magnitude (the title was read for a leading number). Since 2026-10-04 (FEED-5):
 
 - a preliminary item keeps its magnitude and place and is published with `status: automatic`; its `fields.title` is
-  SSN's title as sent;
+  SSN's title, read up to 512 characters (*What a source may answer*);
 - once a reviewed SSN solution with an origin within 60 s and a position within 150 km is in the feed, the preliminary
   row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays published,
   non-live, for 48 h), on days the manifest does not call frozen; a preliminary item that arrives when its reviewed one

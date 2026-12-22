@@ -64,6 +64,8 @@ registry. Return `RawObs[]`, stay fail-open, convert the source's timezone to UT
 reuse the shared `getText` helper (browser UA by default, a 45 s deadline over all attempts; pass
 `maxBytes: BODY_CAPS.page` for an HTML or RSS answer). Never call `fetch` directly for a source (APIs.md *What a source
 may answer*).
+Read markup with the helpers of [`src/scan.ts`](src/scan.ts), which only go forward through the text, bound the rows of
+an answer and the length of one, and report a row left out for its size to the adapter's `onSkip`.
 TLS verification is never turned off: for a host that serves its leaf certificate without
 the intermediate, pin the intermediate in [`providers/tls/`](providers/tls/README.md), name it in
 the entry's `"tlsIntermediates"` and pass `ca: pinnedCa(cfg)`. **Set `fields: flattenScalars(rawRecord)`** so the

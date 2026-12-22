@@ -131,8 +131,9 @@ export async function fetchProvider(p: ProviderConfig, nowMs: number, fetcher: F
     if (!adapter) return { provider: p.id, obs: [], status: { ok: false, error: `no custom adapter for '${p.id}'` } };
     const started = performance.now();
     try {
-      const { rows: obs, rejected } = guardRows(await adapter(p, nowMs), nowMs);
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length, ...rejectedField(rejected) } };
+      let skipped = 0;
+      const { rows: obs, rejected } = guardRows(await adapter(p, nowMs, undefined, () => skipped++), nowMs);
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length, ...rejectedField(rejected + skipped) } };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) } };
     }
@@ -188,12 +189,13 @@ export async function fetchProviderWindow(p: ProviderConfig, startMs: number, en
     const started = performance.now();
     try {
       // The adapter takes the window's end as its clock; the time check takes the current time.
-      const { rows: raw, rejected } = guardRows(await adapter(p, endMs, { startMs, endMs }), Date.now());
+      let skipped = 0;
+      const { rows: raw, rejected } = guardRows(await adapter(p, endMs, { startMs, endMs }, () => skipped++), Date.now());
       const obs = raw.filter(inWindow);
       // AFAD's query caps an answer at 500 rows; a window that held ~490 of them is too wide. Counted on the window's
       // rows: an adapter that returns a whole file or list (most do) holds rows outside it, which say nothing about
       // whether the window fits (FEED-PROV-L6; the count was of every row, so a long file read as an overflow).
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...rejectedField(rejected) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...rejectedField(rejected + skipped) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError };
     }

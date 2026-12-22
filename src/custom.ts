@@ -6,6 +6,7 @@ import { gunzipSync, inflateSync } from 'node:zlib';
 import { strFromU8 } from 'fflate';
 import { QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { AnswerTooLargeError, BODY_CAPS, bodyTooLarge, fetchBounded, unzipBounded } from './fetch-body.js';
+import { between, blocks, clip, firstBlock, stripTags } from './scan.js';
 import type { ProviderConfig, RawObs } from './types.js';
 import { flattenScalars, knownAliasIdsOf, num, parseUtcMs } from './util.js';
 
@@ -194,7 +195,9 @@ export interface Window {
   startMs: number;
   endMs: number;
 }
-export type CustomAdapter = (cfg: ProviderConfig, nowMs: number, window?: Window) => Promise<RawObs[]>;
+/** `onSkip` is told of each row of an answer that the adapter leaves out for being over a size limit (status.json
+ *  `rows_rejected`). */
+export type CustomAdapter = (cfg: ProviderConfig, nowMs: number, window?: Window, onSkip?: () => void) => Promise<RawObs[]>;
 
 /** The error of a multi-request adapter (IPMA, IGP, BMKG, CSN, CWA) whose every request failed. It throws, so the run
  *  records the source as failed (ok: false, the error in status.json; the breaker and the health board see it at once)
@@ -500,39 +503,50 @@ export function parseJmaList(list: unknown, providerId: string): RawObs[] {
 const jma: CustomAdapter = async (cfg) =>
   parseJmaList(JSON.parse(await getText(cfg.base, { timeoutMs: 12_000, retries: 2 })), cfg.id);
 
+/** What one SSN answer may hold: its items (SSN lists its last 15), the characters of one, and of a title. */
+const SSN_MAX_ITEMS = 1_000;
+const SSN_MAX_ITEM_CHARS = 16 * 1024;
+const SSN_MAX_TITLE_CHARS = 512;
+
 /** An SSN item title: "4.2, 188 km al SUROESTE de  MAPASTEPEC, CHIS", or for a quick solution "Preliminar: M 4.4, 85 km
  *  al SUROESTE de MAPASTEPEC, CHIS" (FEED-5: before 2026-10-04 such a title gave no magnitude and the whole title as
- *  the place). A preliminary item is published as `automatic` and superseded by the reviewed one (preliminary.ts). */
-export function mexicoTitle(title: string): { mag: number | null; place: string | null; preliminary: boolean } {
-  const pre = /^\s*Preliminar\b\s*:?\s*(?:M\s*)?([\d.]+)\s*,\s*([\s\S]*)$/i.exec(title);
-  if (pre) return { mag: num(pre[1]), place: pre[2]!.trim() || null, preliminary: true };
-  if (/^\s*Preliminar\b/i.test(title)) return { mag: null, place: title.trim() || null, preliminary: true };
+ *  the place). A preliminary item is published as `automatic` and superseded by the reviewed one (preliminary.ts).
+ *  Read up to SSN_MAX_TITLE_CHARS. */
+export function mexicoTitle(text: string): { mag: number | null; place: string | null; preliminary: boolean } {
+  const title = clip(text, SSN_MAX_TITLE_CHARS);
+  const trimmed = title.trim();
+  if (/^Preliminar\b/i.test(trimmed)) {
+    const head = /^Preliminar\b[\s:]*(?:M\s*)?([\d.]+)\s*,/i.exec(trimmed);
+    if (!head) return { mag: null, place: trimmed, preliminary: true };
+    return { mag: num(head[1]), place: trimmed.slice(head[0].length).trim() || null, preliminary: true };
+  }
   return { mag: num(/^([\d.]+)/.exec(title)?.[1]), place: title.replace(/^[\d.]+,\s*/, '') || null, preliminary: false };
 }
 
 // --- Mexico: SSN/UNAM (RSS; local time America/Mexico_City = UTC-6, no DST) ---
-const mexico: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
+export function parseSsnRss(xml: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-    const it = m[1]!;
-    const lat = num(/<geo:lat>([^<]+)</.exec(it)?.[1]);
-    const lon = num(/<geo:long>([^<]+)</.exec(it)?.[1]);
-    const desc = /<description>([\s\S]*?)<\/description>/.exec(it)?.[1] ?? '';
+  for (const it of blocks(xml, '<item>', '</item>', { maxItems: SSN_MAX_ITEMS, maxChars: SSN_MAX_ITEM_CHARS, onSkip })) {
+    const lat = num(between(it, '<geo:lat>', '<'));
+    const lon = num(between(it, '<geo:long>', '<'));
+    const desc = between(it, '<description>', '</description>') ?? '';
     const local = /Fecha:\s*([\d-]+ [\d:]+)/.exec(desc)?.[1] ?? null;
     const t = local ? shiftUtc(local, -6) : null;
     if (lat == null || lon == null || t == null) continue;
-    const title = htmlDecode(/<title>([^<]+)</.exec(it)?.[1] ?? '');
+    const title = clip(htmlDecode(between(it, '<title>', '<') ?? ''), SSN_MAX_TITLE_CHARS);
     const head = mexicoTitle(title);
     out.push({
-      provider: cfg.id, providerEventId: `${local!.replace(/[ :]/g, '')}_${lat}_${lon}`, eventTimeMs: t,
+      provider: providerId, providerEventId: `${local!.replace(/[ :]/g, '')}_${lat}_${lon}`, eventTimeMs: t,
       providerUpdatedMs: null, status: head.preliminary ? 'automatic' : null, lat, lon, depth: num(/Profundidad:\s*([\d.]+)/.exec(desc)?.[1]),
       mag: head.mag, magType: null, place: head.place,
-      knownAliasIds: [], fields: { title, description: desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() },
+      knownAliasIds: [], fields: { title, description: stripTags(desc, ' ').replace(/\s+/g, ' ').trim() },
     });
   }
   return out;
-};
+}
+
+const mexico: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseSsnRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Portugal + Azores: IPMA (UTC times; areas 3=Azores, 7=mainland; magnitud -99 = none) ---
 const ipma: CustomAdapter = async (cfg) => {
@@ -1042,11 +1056,22 @@ const geosphere: CustomAdapter = async (cfg) =>
 //     already in UTC, pure ASCII). Fixed-width text inside a single <pre>. No native
 //     event id — synthesise one from the UTC origin second so re-issued rows fold as a
 //     revision. `-.-` marks an absent magnitude; prefer Mw > ML > MD. ---
-export function parseKoeri(html: string, providerId: string): RawObs[] {
-  const pre = /<pre[^>]*>([\s\S]*?)<\/pre>/i.exec(html)?.[1] ?? '';
+/** What one KOERI page may hold: data rows (it lists 500), and the characters of one line. */
+const KOERI_MAX_ROWS = 1_000;
+const KOERI_MAX_LINE_CHARS = 512;
+
+export function parseKoeri(html: string, providerId: string, onSkip?: () => void): RawObs[] {
+  // A page without its list is a failed fetch, not an empty one.
+  const pre = firstBlock(html, 'pre', { maxChars: BODY_CAPS.cleartext });
   const out: RawObs[] = [];
+  let rows = 0;
   for (const l of pre.split('\n')) {
     if (!/^\d{4}\.\d{2}\.\d{2} /.test(l)) continue;
+    if (++rows > KOERI_MAX_ROWS) throw new AnswerTooLargeError(`answer over ${KOERI_MAX_ROWS} rows`);
+    if (l.length > KOERI_MAX_LINE_CHARS) {
+      onSkip?.();
+      continue;
+    }
     const s = (a: number, b?: number): string => l.slice(a, b).trim();
     const lat = num(s(21, 28));
     const lon = num(s(31, 38));
@@ -1070,8 +1095,8 @@ export function parseKoeri(html: string, providerId: string): RawObs[] {
   return out;
 }
 
-const koeri: CustomAdapter = async (cfg) =>
-  parseKoeri(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
+const koeri: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseKoeri(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Philippines: PHIVOLCS. Hand-authored HTML whose data rows link to per-event
 //     bulletins; the bulletin FILENAME stamps the origin time in UTC, used for both the

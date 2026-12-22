@@ -71,6 +71,17 @@ for (const newerOn of ['usgs', 'emsc'] as const) {
   });
 }
 
+for (const aheadOn of ['usgs', 'emsc'] as const) {
+  test(`a fold reads a stored stamp far after the run's time as none (on the ${aheadOn} event)`, () => {
+    const usgs = eventWith(obs('usgs', 'us7000abcd', { mag: 4.7 }), T0 + 900_000, aheadOn === 'usgs' ? 4.4 : 4.8);
+    const emsc = eventWith(obs('emsc', '20261114_0000101', { mag: 4.6, lat: 36.44, lon: 70.69 }), T0 + 900_000, aheadOn === 'emsc' ? 4.4 : 4.8);
+    // As a stored row can hold it: a new report's stamp this far ahead is not admitted.
+    geofonRow(aheadOn === 'usgs' ? usgs : emsc)[0]!.providerUpdatedMs = Date.UTC(2099, 11, 31);
+    const { survivor } = fold(usgs, emsc);
+    assert.deepEqual(geofonRow(survivor).map((r) => [r.providerUpdatedMs, r.mag]), [[T0 + 900_000, 4.8]]);
+  });
+}
+
 test('a row without a stamp never replaces one; two unstamped rows keep the survivor’s', () => {
   for (const [usgsStamp, emscStamp] of [[T0 + 900_000, null], [null, T0 + 900_000]] as const) {
     const usgs = eventWith(obs('usgs', 'us7000abcd', { mag: 4.7 }), usgsStamp, usgsStamp == null ? 4.4 : 4.8);

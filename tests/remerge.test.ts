@@ -261,7 +261,16 @@ test('remerge: update stamps are judged at the newest ingest time of the input, 
   assert.equal(res.merges.length, 1);
   const live = own.find((n) => n.state === 'live')!;
   assert.equal(live.chosenProvider, 'geofon');
-  const lines = [...remergedDayFiles(own, res).values()].join('').trim().split('\n').map((l) => JSON.parse(l) as { properties: { updated: number; feed: { state: string } } });
+  // The day files are written with the wall clock set before the stamp: they take the merge's time, not the clock's.
+  const clock = Date.now;
+  let files: Map<string, string>;
+  try {
+    Date.now = () => Date.parse(IT);
+    files = remergedDayFiles(own, res);
+  } finally {
+    Date.now = clock;
+  }
+  const lines = [...files.values()].join('').trim().split('\n').map((l) => JSON.parse(l) as { properties: { updated: number; feed: { state: string } } });
   assert.equal(lines.find((f) => f.properties.feed.state === 'live')!.properties.updated, stamp);
 });
 

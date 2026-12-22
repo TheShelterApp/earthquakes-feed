@@ -345,9 +345,10 @@ async function main(): Promise<void> {
   };
   const sweepsFailed = sweepRuns.filter((r) => !r.complete).map((r) => r.key);
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
-  // Rows the fetch layer dropped for an origin time it cannot use (src/admit.ts): never silent.
+  // Rows left out for an origin time the fetch layer cannot use (src/admit.ts) or for a size limit (src/custom.ts):
+  // never silent.
   const rejected = rejectedRows([...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))]);
-  if (rejected.total) console.warn(`::warning::aggregate: dropped ${rejected.total} obs with an unusable origin time: ${JSON.stringify(rejected.byProvider)}`);
+  if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);
   const status = {
     generated: ingestTime,
     head_seq: seq,

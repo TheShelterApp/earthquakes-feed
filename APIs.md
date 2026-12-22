@@ -610,9 +610,9 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 (`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable origin time,
 see *Timestamps*, or for being over a size limit, see *What a source may answer*), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
-see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*), `held_retracted` when a run
-withdrew held solutions (since round 26, see *Regional agencies outside their own region*), `rederived` when a run
-re-derived an event's representative (since round 27, same section);
+see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
+`held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
+`rederived` when a run re-derived an event's representative (since round 27, same section);
 the heal run also carries `heal`, and the one-time correction run `correction` (see *Turkey (AFAD)*,
 *California (NCEDC, SCEDC)* and *Canada (NRCan)*). `sweeps.updated` / `sweeps.deleted` hold the outcome (`ok`,
 `http_status`, `latency_ms`, `events_returned`, `error`) of each source's `updatedafter` revision
@@ -2954,7 +2954,7 @@ item 0 to 18 s earlier in origin time and 3 to 111 km away, and each stayed in t
 a magnitude (the title was read for a leading number). Since 2026-10-04 (FEED-5):
 
 - a preliminary item keeps its magnitude and place and is published with `status: automatic`; its `fields.title` is
-  SSN's title as sent;
+  SSN's title, read up to 512 characters (*What a source may answer*);
 - once a reviewed SSN solution with an origin within 60 s and a position within 150 km is in the feed, the preliminary
   row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays published,
   non-live, for 48 h), on days the manifest does not call frozen; a preliminary item that arrives when its reviewed one

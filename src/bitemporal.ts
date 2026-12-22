@@ -6,7 +6,7 @@ import { GRID_CELL_DEG, SCHEMA_VERSION, dataPaths } from './config.js';
 import { dayFileName, eventMapFiles, eventMapShardHours, readGeneration } from './event-map-store.js';
 import { gridKey } from './geo.js';
 import type { EventNode, Extra, Head, Observation, ProvenanceRow, State, Watermarks } from './types.js';
-import { isoFromMs, round6 } from './util.js';
+import { inTimeWindow, isoFromMs, isoOrNull, round6 } from './util.js';
 
 const readJson = <T>(path: string, fallback: T): T =>
   existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as T) : fallback;
@@ -337,7 +337,7 @@ export function saveMeta(root: string, head: Head, watermarks: Watermarks, statu
 
 const maxUpdated = (node: EventNode): number | null => {
   let m = -Infinity;
-  for (const r of node.provenance) if (r.providerUpdatedMs != null) m = Math.max(m, r.providerUpdatedMs);
+  for (const r of node.provenance) if (r.providerUpdatedMs != null && inTimeWindow(r.providerUpdatedMs)) m = Math.max(m, r.providerUpdatedMs);
   return m === -Infinity ? null : m;
 };
 
@@ -421,7 +421,7 @@ export function nodeToFeature(node: EventNode, opts?: { compact?: boolean; revie
       mag: r.mag,
       magType: r.magType,
       status: r.status,
-      provider_updated: r.providerUpdatedMs != null ? isoFromMs(r.providerUpdatedMs) : null,
+      provider_updated: isoOrNull(r.providerUpdatedMs),
       lat: round6(r.lat),
       lon: round6(r.lon),
       depth: r.depth,

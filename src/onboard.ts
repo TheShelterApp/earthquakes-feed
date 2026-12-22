@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rejectedField } from './admit.js';
 import { FETCH_LIMIT, QUERY_LOOKBACK_MS, dataPaths, envNumber } from './config.js';
 import { backfillCfg } from './backfill-cfg.js';
 import { eventDayKey, loadEventMap, saveEventMap } from './bitemporal.js';
@@ -34,6 +35,8 @@ export interface OnboardResult {
   /** What the ingest screen kept out of this chunk (the live path's door) — reported, never
    *  silent. */
   screened?: { bad_coords: number; coordinateless: number };
+  /** Rows of this chunk the fetch layer dropped for an unusable origin time (admit.ts); absent when none was. */
+  rows_rejected?: number;
 }
 
 /**
@@ -169,5 +172,6 @@ export async function onboardStep(
     changed,
     overflow: res.overflow,
     screened: { bad_coords: tally.bad_coords, coordinateless: tally.coordinateless },
+    ...rejectedField(res.status.rows_rejected ?? 0),
   };
 }

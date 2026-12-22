@@ -1,4 +1,5 @@
 import { advanceWatermark } from './watermark.js';
+import { rejectedRows } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, SWEEP_EPOCH, dataPaths } from './config.js';
@@ -344,6 +345,9 @@ async function main(): Promise<void> {
   };
   const sweepsFailed = sweepRuns.filter((r) => !r.complete).map((r) => r.key);
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
+  // Rows the fetch layer dropped for an origin time it cannot use (src/admit.ts): never silent.
+  const rejected = rejectedRows([...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))]);
+  if (rejected.total) console.warn(`::warning::aggregate: dropped ${rejected.total} obs with an unusable origin time: ${JSON.stringify(rejected.byProvider)}`);
   const status = {
     generated: ingestTime,
     head_seq: seq,
@@ -352,6 +356,7 @@ async function main(): Promise<void> {
     stale_dropped: staleDropped,
     bad_coords_dropped: tally.bad_coords,
     coordinateless_dropped: tally.coordinateless,
+    rows_rejected: rejected.total,
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -420,6 +425,7 @@ async function main(): Promise<void> {
       (breakers.closed.length ? ` breaker_closed=[${breakers.closed.join(',')}]` : '') +
       (tally.bad_coords ? ` bad_coords_dropped=${tally.bad_coords}` : '') +
       (tally.coordinateless ? ` coordinateless_dropped=${tally.coordinateless}` : '') +
+      (rejected.total ? ` rows_rejected=${rejected.total}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

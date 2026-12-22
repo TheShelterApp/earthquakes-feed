@@ -1,3 +1,4 @@
+import { guardRows } from './admit.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
 import type { ProviderConfig, RawObs } from './types.js';
 
@@ -236,7 +237,8 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
     const stats: ParseStats = { rows: 0 };
     if (a.status === 200) {
       try {
-        obs = p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats) : parseFdsnText(a.body, p.id, stats);
+        // The counts below are the parser's (stats.rows), so the time check does not change them.
+        obs = guardRows(p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats) : parseFdsnText(a.body, p.id, stats), Date.now()).rows;
       } catch (e) {
         return { kind: 'fail', error: `${span}: unreadable answer (${e instanceof Error ? e.message : String(e)})` };
       }

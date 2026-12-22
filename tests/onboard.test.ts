@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { dataPaths } from '../src/config.js';
-import { loadEventMap, saveEventMap } from '../src/bitemporal.js';
+import { loadEventMap, nodeToFeature, saveEventMap } from '../src/bitemporal.js';
 import { emptyGeneration, liveFloor, writeGeneration } from '../src/event-map-store.js';
 import { Resolver } from '../src/dedup.js';
 import { onboardStep } from '../src/onboard.js';
@@ -199,6 +199,29 @@ test('onboard screens reports like the live path: no coordinate-less or out-of-r
     const aliases = [...loadEventMap(root, {}).values()].flatMap((n) => n.aliases);
     assert.ok(aliases.includes('emsc:ok'));
     assert.ok(!aliases.includes('emsc:placeholder') && !aliases.includes('emsc:bad'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onboard: a chunk with a bad update stamp leaves a map that derive can publish', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-onb-'));
+  try {
+    seedEventMap(root);
+    writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: ['usgs'], pending: {} }) + '\n');
+    const stub = async (): Promise<WindowOutcome> => ({
+      provider: 'emsc',
+      status: { ok: true, events_returned: 1, rows_rejected: 1 },
+      overflow: false,
+      obs: [raw({ provider: 'emsc', providerEventId: 'em-stamp', eventTimeMs: Date.parse('2026-07-01T05:00:00Z'), providerUpdatedMs: 1e16, lat: 40, lon: 25 })],
+    });
+
+    const res = await onboardStep(root, ALL, ALL, liveFloor(root, NOW), NOW, '2026-07-05T12:00:00Z', stub);
+
+    const nodes = [...loadEventMap(root, {}).values()];
+    assert.ok(nodes.some((n) => n.aliases.includes('emsc:em-stamp')));
+    for (const n of nodes) nodeToFeature(n);
+    assert.equal(res.rows_rejected, 1, 'the drops are counted in the result aggregate prints');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

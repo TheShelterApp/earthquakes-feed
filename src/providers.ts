@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { guardRows, rejectedField } from './admit.js';
 import { BACKFILL_FETCH_TIMEOUT_MS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { CUSTOM_ADAPTERS } from './custom.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
@@ -66,15 +67,15 @@ interface FdsnResult {
  * registered node `eida.gein.noa.gr` has answered every event query with 204 since 2026-09-24 11:47 UTC, also for
  * years it used to hold, while `eida2.gein.noa.gr` serves the same catalogue under the same ids (PF-5j-NOA).
  */
-async function fetchFdsn(p: ProviderConfig, params: FetchParams, timeoutMs = FETCH_TIMEOUT_MS, fetcher: Fetcher = fetchText): Promise<FdsnResult> {
-  const first = await fetchFdsnAt(p, p.base, params, timeoutMs, fetcher);
+async function fetchFdsn(p: ProviderConfig, params: FetchParams, timeoutMs = FETCH_TIMEOUT_MS, fetcher: Fetcher = fetchText, nowMs = Date.now()): Promise<FdsnResult> {
+  const first = await fetchFdsnAt(p, p.base, params, timeoutMs, fetcher, nowMs);
   if (!p.fallbackBase || first.rows > 0) return first;
-  const second = await fetchFdsnAt(p, p.fallbackBase, params, timeoutMs, fetcher);
+  const second = await fetchFdsnAt(p, p.fallbackBase, params, timeoutMs, fetcher, nowMs);
   if (!second.status.ok || second.rows === 0) return first;
   return { ...second, status: { ...second.status, via: new URL(p.fallbackBase).host } };
 }
 
-async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams, timeoutMs: number, fetcher: Fetcher): Promise<FdsnResult> {
+async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams, timeoutMs: number, fetcher: Fetcher, nowMs: number): Promise<FdsnResult> {
   try {
     const res = await fetcher(buildUrl(p, params, base), timeoutMs);
     // 204 (or 404 when the query asks nodata=404) is an empty answer; any other 404 falls through to the error below.
@@ -85,12 +86,13 @@ async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams,
       return { obs: [], status: { ok: false, http_status: res.status, latency_ms: res.latencyMs, error: `HTTP ${res.status}` }, overflow: res.status === 400 || res.status === 413, rows: 0 };
     }
     const stats: ParseStats = { rows: 0 };
-    const obs = p.parse === 'geojson' ? parseGeoJSON(res.body, p.id, stats) : parseFdsnText(res.body, p.id, stats);
+    const parsed = p.parse === 'geojson' ? parseGeoJSON(res.body, p.id, stats) : parseFdsnText(res.body, p.id, stats);
+    const { rows: obs, rejected } = guardRows(parsed, nowMs);
     return {
       obs,
-      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length },
+      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length, ...rejectedField(rejected) },
       // EMSC's empty array elements (src/fdsn.ts) take places on the page too.
-      overflow: !p.noLimit && Math.max(obs.length, stats.rows + (stats.emptySlots ?? 0)) >= FETCH_LIMIT,
+      overflow: !p.noLimit && Math.max(parsed.length, stats.rows + (stats.emptySlots ?? 0)) >= FETCH_LIMIT,
       rows: stats.rows,
     };
   } catch (err) {
@@ -127,13 +129,13 @@ export async function fetchProvider(p: ProviderConfig, nowMs: number, fetcher: F
     if (!adapter) return { provider: p.id, obs: [], status: { ok: false, error: `no custom adapter for '${p.id}'` } };
     const started = performance.now();
     try {
-      const obs = await adapter(p, nowMs);
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length } };
+      const { rows: obs, rejected } = guardRows(await adapter(p, nowMs), nowMs);
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length, ...rejectedField(rejected) } };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) } };
     }
   }
-  const r = await fetchFdsn(p, p.supportsTimeRange ? { starttime: nowMs - liveLookbackMs(p) } : {}, p.timeoutMs ?? FETCH_TIMEOUT_MS, fetcher);
+  const r = await fetchFdsn(p, p.supportsTimeRange ? { starttime: nowMs - liveLookbackMs(p) } : {}, p.timeoutMs ?? FETCH_TIMEOUT_MS, fetcher, nowMs);
   return { provider: p.id, obs: r.obs, status: r.status };
 }
 
@@ -157,12 +159,13 @@ export interface SweepPage extends FetchOutcome {
   full: boolean;
 }
 
-export async function fetchSweepPage(p: ProviderConfig, q: SweepPageQuery, timeoutMs: number, fetcher: Fetcher = fetchText): Promise<SweepPage> {
+export async function fetchSweepPage(p: ProviderConfig, q: SweepPageQuery, timeoutMs: number, fetcher: Fetcher = fetchText, nowMs = Date.now()): Promise<SweepPage> {
   const r = await fetchFdsn(
     p,
     { updatedafter: q.updatedAfterMs, starttime: q.startMs, offset: q.offset, ...(q.kind === 'deleted' ? { includedeleted: 'only' as const } : {}) },
     timeoutMs,
     fetcher,
+    nowMs,
   );
   // `overflow` counts EMSC's empty array elements too (src/fdsn.ts): they take places on the page, so a page they fill
   // to FETCH_LIMIT is full although fewer records parse (round 25; `rows` alone ended the sweep there, a page early).
@@ -182,12 +185,13 @@ export async function fetchProviderWindow(p: ProviderConfig, startMs: number, en
     if (!adapter) return { provider: p.id, obs: [], status: { ok: false, error: `no custom adapter for '${p.id}'` }, overflow: false };
     const started = performance.now();
     try {
-      const raw = await adapter(p, endMs, { startMs, endMs });
+      // The adapter takes the window's end as its clock; the time check takes the current time.
+      const { rows: raw, rejected } = guardRows(await adapter(p, endMs, { startMs, endMs }), Date.now());
       const obs = raw.filter(inWindow);
       // AFAD's query caps an answer at 500 rows; a window that held ~490 of them is too wide. Counted on the window's
       // rows: an adapter that returns a whole file or list (most do) holds rows outside it, which say nothing about
       // whether the window fits (FEED-PROV-L6; the count was of every row, so a long file read as an overflow).
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...rejectedField(rejected) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) }, overflow: false };
     }

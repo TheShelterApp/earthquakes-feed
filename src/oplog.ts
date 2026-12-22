@@ -1,6 +1,6 @@
 import type { IngestResult, MergeRecord } from './dedup.js';
 import type { EventNode, Observation, Op, RawObs } from './types.js';
-import { isoFromMs, knownAliasIdsOf } from './util.js';
+import { isoFromMs, isoOrNull, knownAliasIdsOf } from './util.js';
 
 /** The observation-log line for one provider report that landed in `r.node`. */
 export function observeLine(raw: RawObs, r: IngestResult, seq: number, ingestTime: string, op: Op = 'observe'): Observation {
@@ -13,7 +13,7 @@ export function observeLine(raw: RawObs, r: IngestResult, seq: number, ingestTim
     event_time: isoFromMs(raw.eventTimeMs),
     provider: raw.provider,
     provider_event_id: raw.providerEventId,
-    provider_updated: raw.providerUpdatedMs != null ? isoFromMs(raw.providerUpdatedMs) : null,
+    provider_updated: isoOrNull(raw.providerUpdatedMs),
     status: raw.status,
     lat: raw.lat,
     lon: raw.lon,
@@ -41,7 +41,7 @@ export function mergeLine(m: MergeRecord, seq: number, ingestTime: string): Obse
     event_time: isoFromMs(loser.eventTimeMs),
     provider: chosen?.provider ?? loser.chosenProvider,
     provider_event_id: chosen?.nativeId ?? '',
-    provider_updated: chosen?.providerUpdatedMs != null ? isoFromMs(chosen.providerUpdatedMs) : null,
+    provider_updated: isoOrNull(chosen?.providerUpdatedMs),
     status: loser.status,
     lat: loser.lat,
     lon: loser.lon,
@@ -72,7 +72,7 @@ export function correctionLine(node: EventNode, seq: number, ingestTime: string,
     event_time: isoFromMs(node.eventTimeMs),
     provider: chosen?.provider ?? node.chosenProvider,
     provider_event_id: chosen?.nativeId ?? '',
-    provider_updated: chosen?.providerUpdatedMs != null ? isoFromMs(chosen.providerUpdatedMs) : null,
+    provider_updated: isoOrNull(chosen?.providerUpdatedMs),
     status: node.status,
     lat: node.lat,
     lon: node.lon,

@@ -3871,14 +3871,14 @@
       "provider": "usgs",
       "day": "2026-11-30",
       "tag": "remediation-2026",
-      "asset": "raw-usgs-2026-11-30.g3.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-11-30.g3.ndjson.gz",
-      "sha256": "421553c65439f0949c1ad1a922a3a0f70bb92bfcea31b70c62e984c9b6934300",
-      "bytes": 55831,
-      "rows": 533,
+      "asset": "raw-usgs-2026-11-30.g4.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-11-30.g4.ndjson.gz",
+      "sha256": "3a6806407222f2b22233bc873d26b792572103898a6f7a2b18691676db888cf9",
+      "bytes": 56811,
+      "rows": 544,
       "requests": 4,
       "partial": false,
-      "fetched_at": "2026-12-21T12:22:08.691Z",
+      "fetched_at": "2026-12-22T12:07:57.605Z",
       "reason": "late_usgs"
     },
     {
@@ -3963,6 +3963,20 @@
       "requests": 4,
       "partial": false,
       "fetched_at": "2026-12-20T10:25:42.560Z",
+      "reason": "late_usgs"
+    },
+    {
+      "provider": "usgs",
+      "day": "2026-12-10",
+      "tag": "remediation-2026",
+      "asset": "raw-usgs-2026-12-10.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-10.ndjson.gz",
+      "sha256": "3abb2a6552ca2f0460b6ed296301bc85f433de35866a00a19118d0fcacaaa89f",
+      "bytes": 35298,
+      "rows": 333,
+      "requests": 4,
+      "partial": false,
+      "fetched_at": "2026-12-22T12:07:57.605Z",
       "reason": "late_usgs"
     }
   ],
@@ -20486,12 +20500,12 @@
     },
     {
       "day": "2026-11-30",
-      "edition": 3,
+      "edition": 4,
       "tag": "remediation-2026",
-      "asset": "events-2026-11-30.e3.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-11-30.e3.ndjson.gz",
-      "sha256": "a1d0a98e2c2d598592ce06dbc29fbc5cd7bee65b2a5dfb596a971df6a64409df",
-      "bytes": 407938,
+      "asset": "events-2026-11-30.e4.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-11-30.e4.ndjson.gz",
+      "sha256": "ef78068eb03eeb711dacfc05ff65e87eeb1ed5521c9e4110b5f5c64530c0de13",
+      "bytes": 409648,
       "built_on": {
         "tag": "data",
         "asset": "events/2026/11/30.ndjson",
@@ -20499,7 +20513,7 @@
         "blob": "28c2ba26daa72f5ff4c12a853482e8c2d5b6caf5"
       },
       "built_from": [
-        "raw-usgs-2026-11-30.g3.ndjson.gz"
+        "raw-usgs-2026-11-30.g4.ndjson.gz"
       ],
       "reason": "late_usgs",
       "context": {
@@ -20522,14 +20536,14 @@
       },
       "stats": {
         "archived_events": 1220,
-        "events": 1249,
+        "events": 1260,
         "live_before": 1178,
-        "live_after": 1199,
-        "rows": 533,
-        "changed": 120,
-        "unchanged": 413,
+        "live_after": 1210,
+        "rows": 544,
+        "changed": 191,
+        "unchanged": 353,
         "screened": 0,
-        "new_events": 29,
+        "new_events": 40,
         "retired": 8,
         "off_day": 0,
         "neighbour_joins": 0,
@@ -20539,7 +20553,7 @@
         "provider_rows": {
           "usgs": {
             "before": 594,
-            "after": 671
+            "after": 683
           }
         },
         "remerge": {
@@ -20547,10 +20561,11 @@
           "from_edition": 0
         }
       },
-      "built_at": "2026-12-21T12:22:08.691Z",
+      "built_at": "2026-12-22T12:07:57.605Z",
       "superseded": [
         "events-2026-11-30.e1.ndjson.gz",
-        "events-2026-11-30.e2.ndjson.gz"
+        "events-2026-11-30.e2.ndjson.gz",
+        "events-2026-11-30.e3.ndjson.gz"
       ]
     },
     {
@@ -20954,6 +20969,73 @@
         }
       },
       "built_at": "2026-12-20T10:25:42.560Z"
+    },
+    {
+      "day": "2026-12-10",
+      "edition": 1,
+      "tag": "remediation-2026",
+      "asset": "events-2026-12-10.e1.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-10.e1.ndjson.gz",
+      "sha256": "868b016e3ad24a7012470794076881702260b93f6b42286da5ba9436f6f43a71",
+      "bytes": 317508,
+      "built_on": {
+        "tag": "data",
+        "asset": "events/2026/12/10.ndjson",
+        "sha256": "5aadf5426f4f7fe9a7197054c32b455a6e3d05d0ce04897cadb678fc8250d0d8",
+        "blob": "f681860e344d2854a35567e0393ccdcd8516dcad"
+      },
+      "built_from": [
+        "raw-usgs-2026-12-10.ndjson.gz"
+      ],
+      "reason": "late_usgs",
+      "context": {
+        "2026-12-09": {
+          "tag": "data",
+          "asset": "events/2026/12/09.ndjson",
+          "sha256": "762730527c7dd58e522d7fbc2e4a7a07a813195213a2deba0fff34e1a87dad9f",
+          "blob": "f456dbfc35983a8c36e4e2e7c6b99fbe5092dc68"
+        },
+        "2026-12-10": {
+          "tag": "data",
+          "asset": "events/2026/12/10.ndjson",
+          "sha256": "5aadf5426f4f7fe9a7197054c32b455a6e3d05d0ce04897cadb678fc8250d0d8",
+          "blob": "f681860e344d2854a35567e0393ccdcd8516dcad"
+        },
+        "2026-12-11": {
+          "tag": "data",
+          "asset": "events/2026/12/11.ndjson",
+          "sha256": "876374be11703d34188dde73e2a3cd6cd7f57d0aab3f582891c4a2e482af6dec",
+          "blob": "51374580e896196a36d45e6914acc1e9016bb30d"
+        }
+      },
+      "stats": {
+        "archived_events": 1074,
+        "events": 1079,
+        "live_before": 1048,
+        "live_after": 1053,
+        "rows": 333,
+        "changed": 41,
+        "unchanged": 292,
+        "screened": 0,
+        "new_events": 5,
+        "retired": 0,
+        "off_day": 0,
+        "neighbour_joins": 0,
+        "afad_retimed": 0,
+        "afad_moved_out": 0,
+        "merged": 0,
+        "provider_rows": {
+          "usgs": {
+            "before": 317,
+            "after": 342
+          }
+        },
+        "remerge": {
+          "epoch": 2,
+          "from_edition": 0
+        }
+      },
+      "built_at": "2026-12-22T12:07:57.605Z"
     }
   ],
   "refill_queue": []

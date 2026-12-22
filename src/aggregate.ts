@@ -1,5 +1,5 @@
 import { advanceWatermark } from './watermark.js';
-import { rejectedRows } from './admit.js';
+import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, SWEEP_EPOCH, dataPaths } from './config.js';
@@ -345,10 +345,13 @@ async function main(): Promise<void> {
   };
   const sweepsFailed = sweepRuns.filter((r) => !r.complete).map((r) => r.key);
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
-  // Rows left out for an origin time the fetch layer cannot use (src/admit.ts) or for a size limit (src/custom.ts):
-  // never silent.
-  const rejected = rejectedRows([...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))]);
-  if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);
+  // Rows not admitted (src/admit.ts) or left out for a parser's size limit (src/custom.ts), and `fields` members removed
+  // from admitted rows: never silent.
+  const fetches = [...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))];
+  const rejected = admissionTotals(fetches, 'rows_rejected');
+  if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable id or origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);
+  const dropped = admissionTotals(fetches, 'fields_dropped');
+  if (dropped.total) console.warn(`::warning::aggregate: removed ${dropped.total} fields over a size limit: ${JSON.stringify(dropped.byProvider)}`);
   const status = {
     generated: ingestTime,
     head_seq: seq,
@@ -358,6 +361,7 @@ async function main(): Promise<void> {
     bad_coords_dropped: tally.bad_coords,
     coordinateless_dropped: tally.coordinateless,
     rows_rejected: rejected.total,
+    fields_dropped: dropped.total,
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -427,6 +431,7 @@ async function main(): Promise<void> {
       (tally.bad_coords ? ` bad_coords_dropped=${tally.bad_coords}` : '') +
       (tally.coordinateless ? ` coordinateless_dropped=${tally.coordinateless}` : '') +
       (rejected.total ? ` rows_rejected=${rejected.total}` : '') +
+      (dropped.total ? ` fields_dropped=${dropped.total}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

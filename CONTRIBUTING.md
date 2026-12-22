@@ -66,11 +66,14 @@ reuse the shared `getText` helper (browser UA by default, a 45 s deadline over a
 may answer*).
 Read markup with the helpers of [`src/scan.ts`](src/scan.ts), which only go forward through the text, bound the rows of
 an answer and the length of one, and report a row left out for its size to the adapter's `onSkip`.
+Read a record's values with `str`, `num`, `idText` and `parseUtcMs` ([`src/util.ts`](src/util.ts)), never with a type
+cast: a source may send any JSON type. Every report then passes [`src/admit.ts`](src/admit.ts), which bounds it
+(APIs.md *Row admission*).
 TLS verification is never turned off: for a host that serves its leaf certificate without
 the intermediate, pin the intermediate in [`providers/tls/`](providers/tls/README.md), name it in
 the entry's `"tlsIntermediates"` and pass `ca: pinnedCa(cfg)`. **Set `fields: flattenScalars(rawRecord)`** so the
 provider's *entire* original vocabulary is preserved (never an allowlist — the feed's
-promise is that no source field is dropped). The existing adapters (AFAD/CENC/TMD/KAGSR/
+promise is that no source field is left out by choice). The existing adapters (AFAD/CENC/TMD/KAGSR/
 NCS/JMA/IPMA/IGP/mexico/egypt/BGS) are the templates.
 
 ## Ground rules

@@ -54,6 +54,7 @@ import {
   type RegionBox,
   type RegionRule,
 } from './config.js';
+import { usableStamp } from './admit.js';
 import { authorityCatalogue, outsideAuthority, regionalProvider } from './authority.js';
 import { qualityCount } from './canonical.js';
 import { ISC_PROVIDER } from './fdsn.js';
@@ -243,6 +244,8 @@ export class Resolver {
   private readonly alias = new Map<string, string>();
   private readonly geo = new Map<string, Set<string>>();
   private readonly hotFloor: number;
+  /** The current time as stored update stamps are judged by (stampOf). */
+  private readonly clockMs: number;
   /** When set, a cell's density counts only live events at or after it (isDense). */
   private readonly denseFloor: number | null;
   private readonly mergePass: boolean;
@@ -299,6 +302,8 @@ export class Resolver {
       densityAt?: (lat: number, lon: number, atMs: number) => boolean;
     } = {},
   ) {
+    // Some callers pass a past `nowMs` (deep history: the period's end): a stamp is in the future only past both clocks.
+    this.clockMs = Math.max(nowMs, Date.now());
     this.rules = opts.rules ?? LIVE_IDENTITY_RULES;
     this.densityAt = this.rules.densityAsOfPair ? (opts.densityAt ?? null) : null;
     this.pinned = opts.pinned ?? new Set();
@@ -1372,6 +1377,12 @@ export class Resolver {
     return node;
   }
 
+  /** A stored row's update stamp as the rules read it: none when it lies in the future (admit.ts usableStamp). Rows
+   *  stored before admission checked stamps keep theirs. */
+  private stampOf(row: ProvenanceRow): number | null {
+    return usableStamp(row.providerUpdatedMs, this.clockMs);
+  }
+
   private makeRow(raw: RawObs): ProvenanceRow {
     if (REVIEWED_ID_WINDOWS.has(raw.provider)) this.reviewedIndex = null;
     const c = this.cfg.get(raw.provider);
@@ -1410,7 +1421,7 @@ export class Resolver {
       if (sr) return sr;
       const ri = richness(b) - richness(a);
       if (ri) return ri;
-      const up = (b.providerUpdatedMs ?? -Infinity) - (a.providerUpdatedMs ?? -Infinity);
+      const up = (this.stampOf(b) ?? -Infinity) - (this.stampOf(a) ?? -Infinity);
       if (up) return up;
       const pr = rank(a.provider) - rank(b.provider);
       if (pr) return pr;
@@ -1646,7 +1657,8 @@ export class Resolver {
     const fid = this.alias.get(`${raw.provider}:${raw.providerEventId}`);
     const node = fid ? this.resolveLive(fid) : undefined;
     const row = node?.provenance.find((r) => r.provider === raw.provider && r.nativeId === raw.providerEventId);
-    return row?.providerUpdatedMs != null && raw.providerUpdatedMs < row.providerUpdatedMs;
+    const stored = row ? this.stampOf(row) : null;
+    return stored != null && raw.providerUpdatedMs < stored;
   }
 
   /** An `updatedafter` observation from a catalog that may publish an event days after its
@@ -2732,7 +2744,7 @@ export class Resolver {
       // Both hold the row (an anomaly the alias map normally prevents): the copy the provider updated last wins, as in
       // isOlderThanStored; later reports reached only the node its alias resolved to, which can be the loser. A row
       // without a stamp never replaces one (two unstamped rows keep the survivor's). reposition below re-derives `chosen`.
-      else if (r.providerUpdatedMs != null && (survivor.provenance[i]!.providerUpdatedMs == null || r.providerUpdatedMs > survivor.provenance[i]!.providerUpdatedMs!)) {
+      else if ((this.stampOf(r) ?? -Infinity) > (this.stampOf(survivor.provenance[i]!) ?? -Infinity)) {
         survivor.provenance[i] = r;
       }
     }

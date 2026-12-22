@@ -1,43 +1,194 @@
 /**
- * The time check on the reports that leave the fetch layer (providers.ts, history-fetch.ts, recover.ts), before the
- * Resolver sees them. It covers every parser, those that read a time without util.ts parseUtcMs too.
+ * The one typed boundary between the parsers and the Resolver: every report that leaves the fetch layer (providers.ts,
+ * history-fetch.ts, recover.ts) passes admitRow. An admitted report has the types schema/observation.schema.json asks
+ * for, bounded strings, usable times and a bounded field map, whatever its source sent and whichever parser read it.
+ *
+ * A report without a usable id or origin time is not admitted (`rows_rejected`). Any other value that is over its limit
+ * is removed or cut, and the report is kept; a removed member of `fields` is counted (`fields_dropped`). The result
+ * depends only on the report and on `nowMs` (the update stamp), so an unchanged report is admitted to the same bytes
+ * every run.
  */
-import type { ProviderStatus, RawObs } from './types.js';
-import { inTimeWindow } from './util.js';
+import { clip } from './scan.js';
+import type { Extra, ProviderStatus, RawObs } from './types.js';
+import { inTimeWindow, isRecord } from './util.js';
 import { WATERMARK_SKEW_MS } from './watermark.js';
 
+/** What one admitted report may hold. Lengths are in characters, sizes (`*Bytes`) in UTF-8 bytes. */
+export const ROW_LIMITS = {
+  /** `providerEventId`: a longer one, an empty one or one with a control character drops the report. */
+  idChars: 128,
+  /** `status` and `magType`: a longer one is read as none. */
+  statusChars: 64,
+  magTypeChars: 32,
+  /** `place`: cut here. */
+  placeChars: 512,
+  /** `knownAliasIds`: at most this many, each at most `aliasChars`. */
+  aliases: 64,
+  aliasChars: 192,
+  /** `fields`: members, the length of a name, one string value, and the whole map written as JSON. */
+  fields: 64,
+  fieldNameChars: 96,
+  fieldBytes: 16 * 1024,
+  fieldMapBytes: 24 * 1024,
+} as const;
+
+/** The magnitudes and depths (km) a report may give; outside them the value is read as none, never moved to the limit. */
+export const MAG_RANGE: readonly [number, number] = [-5, 11];
+export const DEPTH_KM_RANGE: readonly [number, number] = [-15, 1_000];
+
+/** The members of `fields` that identity rules read (knownAliasIdsOf, copyOfProvider) or that name a report: over the
+ *  map's limits they are removed last. */
+const IDENTITY_FIELDS: ReadonlySet<string> = new Set(['ids', 'auth', 'Author', 'unid', 'source_id']);
+
+const CONTROL = /\p{Cc}/u;
+const CONTROLS = /\p{Cc}+/gu;
+
+/** A string value on one line (control characters become a space); null for any other type. */
+function lineOf(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  return CONTROL.test(v) ? v.replace(CONTROLS, ' ').trim() || null : v;
+}
+
+function labelOf(v: unknown, maxChars: number): string | null {
+  const s = lineOf(v);
+  return s != null && s.length <= maxChars ? s : null;
+}
+
+function placeOf(v: unknown): string | null {
+  const s = lineOf(v);
+  return s != null ? clip(s, ROW_LIMITS.placeChars) : null;
+}
+
+const numberWithin = (v: unknown, [min, max]: readonly [number, number]): number | null =>
+  typeof v === 'number' && v >= min && v <= max ? v : null;
+
+/** The update stamp a report or a stored row may be read with at `nowMs`: null when there is none, when it lies outside
+ *  the time window (util.ts inTimeWindow) or when it is later than `nowMs + WATERMARK_SKEW_MS`. */
+export function usableStamp(ms: unknown, nowMs: number): number | null {
+  return typeof ms === 'number' && inTimeWindow(ms) && ms <= nowMs + WATERMARK_SKEW_MS ? ms : null;
+}
+
+function aliasesOf(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const kept = (list as unknown[])
+    .filter((a): a is string => typeof a === 'string' && a !== '' && a.length <= ROW_LIMITS.aliasChars && !CONTROL.test(a))
+    .slice(0, ROW_LIMITS.aliases);
+  return kept.length === list.length ? (list as string[]) : kept;
+}
+
+const isFieldValue = (v: unknown): v is Extra[string] =>
+  v === null ||
+  typeof v === 'boolean' ||
+  (typeof v === 'number' && Number.isFinite(v)) ||
+  (typeof v === 'string' && Buffer.byteLength(v) <= ROW_LIMITS.fieldBytes);
+
+interface Member {
+  name: string;
+  value: Extra[string];
+  /** The member as JSON, `"name":value`. */
+  bytes: number;
+  identity: boolean;
+}
+
 /**
- * A report with its times checked, or null when it cannot be used. The origin time must be a whole number of epoch-ms
- * inside the time window (util.ts inTimeWindow). An update stamp outside the window, or later than
- * `nowMs + WATERMARK_SKEW_MS`, is not a time the feed can use: the report is kept, without it (a copy; an unchanged
- * report comes back as the same object). `nowMs` is the current time, not the end of the window a query asked for.
+ * `fields` within its limits. A member with a name or a string value over its limit, or a value that is not a scalar,
+ * is removed first. While the map then still holds too many members or too many bytes, the largest member goes (ties by
+ * name), the identity members (IDENTITY_FIELDS) only when nothing else is left. A map within the limits is returned as
+ * it is; otherwise the members kept are in their original order.
  */
-export function guardTimes(raw: RawObs, nowMs: number): RawObs | null {
+function fieldsOf(fields: unknown, onDropped: () => void): Extra {
+  if (!isRecord(fields)) return {};
+  const members: Member[] = [];
+  let dropped = 0;
+  for (const [name, value] of Object.entries(fields)) {
+    if (value === undefined) continue;
+    if (name.length > ROW_LIMITS.fieldNameChars || !isFieldValue(value)) {
+      dropped++;
+      continue;
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(name)) + 1 + Buffer.byteLength(JSON.stringify(value));
+    members.push({ name, value, bytes, identity: IDENTITY_FIELDS.has(name) });
+  }
+  let count = members.length;
+  // `{`, `}` and the commas between members.
+  let size = members.reduce((n, m) => n + m.bytes, 0) + Math.max(0, count - 1) + 2;
+  const over = (): boolean => count > ROW_LIMITS.fields || size > ROW_LIMITS.fieldMapBytes;
+  const removed = new Set<string>();
+  if (over()) {
+    const order = [...members].sort(
+      (a, b) => Number(a.identity) - Number(b.identity) || b.bytes - a.bytes || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+    );
+    for (const m of order) {
+      if (!over()) break;
+      removed.add(m.name);
+      count--;
+      size -= m.bytes + (count > 0 ? 1 : 0);
+      dropped++;
+    }
+  }
+  if (!dropped) return fields as Extra;
+  for (let i = 0; i < dropped; i++) onDropped();
+  return Object.fromEntries(members.filter((m) => !removed.has(m.name)).map((m) => [m.name, m.value]));
+}
+
+/**
+ * The report as the feed may hold it, or null when it cannot be used: the id must be a string of 1 to
+ * ROW_LIMITS.idChars characters without control characters, and the origin time a whole number of epoch-ms inside the
+ * time window (util.ts inTimeWindow). The report passed in is not changed; one that needs no change comes back as the
+ * same object. `onFieldDropped` is told of each member removed from `fields`. `nowMs` is the current time, not the end
+ * of the window a query asked for. Position is judged later, by the ingest screens (quality.ts).
+ */
+export function admitRow(raw: RawObs, nowMs: number, onFieldDropped: () => void = () => {}): RawObs | null {
+  const id: unknown = raw.providerEventId;
+  if (typeof id !== 'string' || !id || id.length > ROW_LIMITS.idChars || CONTROL.test(id)) return null;
   if (!Number.isInteger(raw.eventTimeMs) || !inTimeWindow(raw.eventTimeMs)) return null;
   const updated = raw.providerUpdatedMs;
-  if (updated == null || (inTimeWindow(updated) && updated <= nowMs + WATERMARK_SKEW_MS)) return raw;
-  return { ...raw, providerUpdatedMs: null };
+  const stamp = usableStamp(updated, nowMs);
+  const checked = {
+    providerUpdatedMs: updated === undefined ? updated : stamp == null ? null : Math.round(stamp),
+    status: labelOf(raw.status, ROW_LIMITS.statusChars),
+    magType: labelOf(raw.magType, ROW_LIMITS.magTypeChars),
+    place: placeOf(raw.place),
+    depth: numberWithin(raw.depth, DEPTH_KM_RANGE),
+    mag: numberWithin(raw.mag, MAG_RANGE),
+    knownAliasIds: aliasesOf(raw.knownAliasIds),
+    fields: fieldsOf(raw.fields, onFieldDropped),
+  };
+  const same = (Object.keys(checked) as (keyof typeof checked)[]).every((k) => Object.is(checked[k], raw[k]));
+  return same ? raw : { ...raw, ...checked };
 }
 
-/** guardTimes over one answer: the reports kept, in order, and how many were dropped. */
-export function guardRows(raws: readonly RawObs[], nowMs: number): { rows: RawObs[]; rejected: number } {
+/** admitRow over one answer: the reports admitted, in order, how many were not, and how many `fields` members the
+ *  admitted ones lost. */
+export function admitRows(raws: readonly RawObs[], nowMs: number): { rows: RawObs[]; rejected: number; fieldsDropped: number } {
   const rows: RawObs[] = [];
+  let fieldsDropped = 0;
+  const count = (): void => {
+    fieldsDropped++;
+  };
   for (const raw of raws) {
-    const ok = guardTimes(raw, nowMs);
+    const ok = admitRow(raw, nowMs, count);
     if (ok) rows.push(ok);
   }
-  return { rows, rejected: raws.length - rows.length };
+  return { rows, rejected: raws.length - rows.length, fieldsDropped };
 }
 
-/** A fetch status's `rows_rejected` member: absent when the answer lost no row. */
-export const rejectedField = (rejected: number): { rows_rejected?: number } => (rejected > 0 ? { rows_rejected: rejected } : {});
+/** A fetch status's `rows_rejected` and `fields_dropped` members, each absent when it is zero. */
+export const admissionFields = (rejected: number, fieldsDropped = 0): { rows_rejected?: number; fields_dropped?: number } => ({
+  ...(rejected > 0 ? { rows_rejected: rejected } : {}),
+  ...(fieldsDropped > 0 ? { fields_dropped: fieldsDropped } : {}),
+});
 
-/** status.json `rows_rejected`: the rows dropped across a run's fetches (live and sweeps), with the count per source. */
-export function rejectedRows(fetches: readonly { provider: string; status: ProviderStatus }[]): { total: number; byProvider: Record<string, number> } {
+/** status.json `rows_rejected` and `fields_dropped`: one of the two counts across a run's fetches (live and sweeps),
+ *  with the count per source. */
+export function admissionTotals(
+  fetches: readonly { provider: string; status: ProviderStatus }[],
+  count: 'rows_rejected' | 'fields_dropped',
+): { total: number; byProvider: Record<string, number> } {
   let total = 0;
   const byProvider: Record<string, number> = {};
   for (const { provider, status } of fetches) {
-    const n = status.rows_rejected ?? 0;
+    const n = status[count] ?? 0;
     if (!n) continue;
     total += n;
     byProvider[provider] = (byProvider[provider] ?? 0) + n;

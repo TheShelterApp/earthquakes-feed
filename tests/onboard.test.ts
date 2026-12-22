@@ -211,7 +211,7 @@ test('onboard: a chunk with a bad update stamp leaves a map that derive can publ
     writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: ['usgs'], pending: {} }) + '\n');
     const stub = async (): Promise<WindowOutcome> => ({
       provider: 'emsc',
-      status: { ok: true, events_returned: 1, rows_rejected: 1 },
+      status: { ok: true, events_returned: 1, rows_rejected: 1, fields_dropped: 2 },
       overflow: false,
       obs: [raw({ provider: 'emsc', providerEventId: 'em-stamp', eventTimeMs: Date.parse('2026-07-01T05:00:00Z'), providerUpdatedMs: 1e16, lat: 40, lon: 25 })],
     });
@@ -221,7 +221,7 @@ test('onboard: a chunk with a bad update stamp leaves a map that derive can publ
     const nodes = [...loadEventMap(root, {}).values()];
     assert.ok(nodes.some((n) => n.aliases.includes('emsc:em-stamp')));
     for (const n of nodes) nodeToFeature(n);
-    assert.equal(res.rows_rejected, 1, 'the drops are counted in the result aggregate prints');
+    assert.deepEqual([res.rows_rejected, res.fields_dropped], [1, 2], 'the drops are counted in the result aggregate prints');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -29,7 +29,8 @@ export const AUTHOR_MODE_PROVIDERS: ReadonlySet<string> = new Set(['renass', 're
 const AUTOMATIC_AUTHOR = /autoloc|auloc@|_aloc@|_reloc@|_scloc@|scanloc|^scrtdd@|^phasenet$/i;
 
 export function reviewStatusOfRow(row: Pick<ProvenanceRow, 'provider' | 'status' | 'fields'>): ReviewStatus | null {
-  const s = row.status?.trim().toLowerCase();
+  // A stored row may hold a value that is not a string: it says nothing.
+  const s = typeof row.status === 'string' ? row.status.trim().toLowerCase() : null;
   if (s === 'reviewed' || s === 'automatic') return s;
   if (AUTHOR_MODE_PROVIDERS.has(row.provider)) {
     const author = row.fields?.['Author'];

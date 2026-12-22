@@ -356,3 +356,13 @@ test('reconcile v3: the authoritative-region filter (M4.5+, no global network, o
   assert.deepEqual([t.count, t.collapsed, t.out_of_region], [0, 0, 1]);
   assert.equal((JSON.parse(t.body) as { out_of_region: number }).out_of_region, 1);
 });
+
+test('row rule: a number outside its column range is read as none, never moved to the limit', () => {
+  const r = statsEventOf(feat(3, { coords: [1, 2, 2_000], props: { felt: 9223372036854775000, nst: -1, rms: 1_001, mmi: 13, cdi: 5 }, feed: { first_ingest_time: '1700-01-01T00:00:00.000Z' } }));
+  assert.equal(r?.kind, 'event');
+  const ev = (r as { ev: { felt: number | null; nst: number | null; rmsE3: number | null; depthE2: number | null; intensityE1: number | null; delay: number | null } }).ev;
+  assert.deepEqual([ev.felt, ev.nst, ev.rmsE3, ev.depthE2, ev.intensityE1, ev.delay], [null, null, null, null, 50, null]);
+  const edge = statsEventOf(feat(3, { coords: [1, 2, -15], props: { felt: 10_000_000, nst: 10_000, rms: 1_000, mmi: 12 } }));
+  const e = (edge as { ev: { felt: number; nst: number; rmsE3: number; depthE2: number; intensityE1: number; delay: number } }).ev;
+  assert.deepEqual([e.felt, e.nst, e.rmsE3, e.depthE2, e.intensityE1, e.delay], [10_000_000, 10_000, 1_000_000, -1_500, 120, 95]);
+});

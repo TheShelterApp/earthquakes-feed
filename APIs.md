@@ -458,7 +458,9 @@ reconciliation left out still resolves (*Resolving a shared id*).
 **Event table** (format 1, shared by the three file kinds): `{format, kind, t0, count, providers, id, t, lat, lon, mag,
 …optional columns}`, rows sorted by (time, id). `id` is the feed id (`efd_…`, the feature id). `t` holds ms deltas:
 `time[i] = t0 + t[0] + … + t[i]`. Integer scales: `lat`/`lon` × 10⁴, `mag` × 100, `depth` km × 100, `intensity` × 10,
-`rms` × 1000, each `Math.round` (half toward +∞); compare thresholds (M4.5, M5, M6) on the scaled integers. `prov[i]`
+`rms` × 1000, each `Math.round` (half toward +∞); compare thresholds (M4.5, M5, M6) on the scaled integers. A value
+outside its range is `null` in its column: `depth` -15 to 1,000 km, `felt`, `nst`, `rms` and `intensity` (from `mmi`,
+else `cdi`) the ranges of the feature's values (*The Feature*), `delay` at least -86,400 s. `prov[i]`
 indexes `providers` (the sorted chosen providers). Optional columns, an absent one meaning all null: `depth`, `place`,
 `prov`, `felt`, `intensity`, `alert`, `tsunami` (0/1), `status`, `upd`, `nst`, `rms`, `delay`. A day table carries all
 of them, a year table all but `delay`, an area table `depth`, `place`, `prov`. After the columns, `collapsed_into`
@@ -607,8 +609,10 @@ not have it yet: the day keeps its Pages copy, and its `url` stays on it, for on
 
 Last run's per-provider health, counts, timings, `degraded[]` (a provider's `via` names the host that answered when it was the
 source's fallback host, see *Greece (NOA)*). Counts include `merged`
-(`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable origin time,
-see *Timestamps*, or for being over a size limit, see *What a source may answer*), `coordinateless_dropped`
+(`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable id or origin time,
+see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
+`fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
+source's `providers.<id>` entry or sweep outcome when they are not zero), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
@@ -706,7 +710,15 @@ other providers, core geometry/magnitude is never mixed. A top-level **`source`*
 `properties.net`, the chosen network) sits beside `id`/`geometry`/`properties` for
 clients that key a source enum off one required field. `geometry.coordinates` is
 `[lon, lat]` or `[lon, lat, depthKm]` — the depth slot is **omitted (never null)** when
-unknown, so a strictly typed `[Double]`/`[number]` decoder never trips. **`review_status`**
+unknown, so a strictly typed `[Double]`/`[number]` decoder never trips.
+
+**Types and ranges of the merged values.** A source's value is published under a canonical key only when it fits the
+key; one that does not is passed over, so the next spelling or provider fills the key, and the key is `null` (or
+absent) when none fits. A value out of range is never moved to the limit. Integers: `felt` 0 to 10,000,000, `nst` and
+`sig` 0 to 10,000, `tsunami` 0 or 1. Numbers: `cdi` and `mmi` 0 to 12, `gap` 0 to 360, `dmin` 0 to 40,000, `rms` 0 to
+1,000, `tz` -1,440 to 1,440. A numeric string counts. Text is at most 512 characters (`ids`, `sources` and `types`
+2,048), a number under a text key is written out, and `url` and `detail` are `https:` links only. The row's own value
+stays in `provenance[].fields` as the source sent it (within *Row admission*'s limits). **`review_status`**
 (`"automatic"` | `"reviewed"`, absent when the source does not say) tells whether the event's solution is its source's
 automatic one or one a seismologist reviewed — the same on each `provenance[]` row for that row (see *Review status*:
 on the rolling summaries, the live and month indexes and the detail hours since 2026-10, on the Pages day files
@@ -724,7 +736,26 @@ every day). Feed data is under `properties.feed`:
 | `superseded_by` | on a `superseded` feature: the feed id it folded into (`op:merge`); the survivor carries this feature's `aliases[]` |
 | `chosen_provider` | which provenance row won the top-level fields |
 | `aliases[]` | every `provider:native_id` for this event (for realtime dedup) |
-| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (nothing dropped). Present in day files + partitions; omitted from the compact rolling summaries |
+| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (no allowlist; only *Row admission*'s size limits remove a member). Present in day files + partitions; omitted from the compact rolling summaries |
+
+**Row admission.** Every report passes one check ([`src/admit.ts`](src/admit.ts)) between the parsers and identity
+resolution, on the live path, the sweeps, backfill, onboarding, deep history and recovered reports alike. A report
+needs an id (`providerEventId`) of 1 to 128 characters without control characters and a usable origin time (below), or
+it does not enter the feed and is counted (`rows_rejected`). Every other value over its limit is removed or cut, and
+the report is kept:
+
+| Value | Limit |
+|---|---|
+| `status` / `magType` | a string of at most 64 / 32 characters, else `null` |
+| `place` | a string, cut at 512 characters, else `null`; control characters become a space |
+| `mag` / `depth` | -5 to 11 / -15 to 1,000 km, else `null` |
+| other ids the report names | strings of at most 192 characters, at most 64 |
+| `fields` | at most 64 members and 24 KiB as JSON; a name of at most 96 characters; one string of at most 16 KiB (UTF-8) |
+
+A member of `fields` whose name or string is over its limit is removed. While the map still has too many members or
+bytes, its largest member goes (ties by name), and `ids`, `auth`, `Author`, `unid` and `source_id` go last. Every
+removal counts in `fields_dropped`. The same report is admitted to the same bytes every run. A source record is
+flattened into `fields` to a depth of 8, without non-finite numbers.
 
 **Timestamps.** A source's times must lie between 1800-01-01 and 2100-01-01 UTC. A report whose origin time cannot be
 read, or lies outside that window, does not enter the feed. Most are left out while the answer is read; one that a parser
@@ -732,7 +763,9 @@ hands on with such a time, or with one that is not a whole number of millisecond
 resolution and counted (`rows_rejected` in `status.json`, and on that source's `providers.<id>` entry or sweep outcome).
 A source's update stamp (`updated`, `provider_updated`) is optional: one that cannot be read, lies outside the window or
 is more than an hour ahead of the current time is read as absent, and the report is kept. A row already stored keeps the
-stamp it was stored with while its solution does not change.
+stamp it was stored with while its solution does not change (`provenance[].provider_updated` shows it); while that stamp
+is more than an hour ahead of the current time, it counts neither for the event's `updated` nor in the choice of the
+event's solution.
 
 **What "stable" means for `feed_id`.** Once minted, an event's id never changes; a fold retires
 the loser (`superseded_by`) and its provider ids resolve to the survivor. Which id an event gets is

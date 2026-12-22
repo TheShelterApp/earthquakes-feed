@@ -71,29 +71,45 @@ export function maxOf(values: Iterable<number>): number | null {
   return max;
 }
 
+/** A plain JSON object: not null, not an array. */
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** A source value as text: the string itself, null for any other type. */
+export const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+
+/** A source's id as text: a string, or a number written out; '' (no id) for anything else. */
+export const idText = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+
+/** A source value as a finite number: a number, or a string that reads as one. Null for any other type. */
 export function num(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  const n = typeof v === 'number' ? v : Number(v);
+  if ((typeof v !== 'number' && typeof v !== 'string') || v === '') return null;
+  const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
+
+/** How deep flattenScalars follows nested objects. */
+const FLATTEN_MAX_DEPTH = 8;
 
 /**
  * Flatten a source record into a scalar field-map, losslessly capturing its WHOLE
  * vocabulary: nested objects become dotted keys (`nearestLocality.distance`), arrays are
- * JSON-serialized, null/empty are dropped. No allowlist — every field a provider emits is
- * kept verbatim under its original name.
+ * JSON-serialized, null/empty are dropped, as are non-finite numbers and objects nested deeper
+ * than FLATTEN_MAX_DEPTH. No allowlist — every field a provider emits is kept verbatim under its
+ * original name (admit.ts bounds what one report may hold).
  */
 export function flattenScalars(
   obj: Record<string, unknown>,
   prefix = '',
   out: Record<string, number | string | boolean | null> = {},
+  depth = 1,
 ): Record<string, number | string | boolean | null> {
   for (const [k, v] of Object.entries(obj)) {
     const key = prefix ? `${prefix}.${k}` : k;
     if (v == null || v === '') continue;
     if (Array.isArray(v)) out[key] = JSON.stringify(v);
-    else if (typeof v === 'object') flattenScalars(v as Record<string, unknown>, key, out);
-    else if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') out[key] = v;
+    else if (typeof v === 'object') {
+      if (depth < FLATTEN_MAX_DEPTH) flattenScalars(v as Record<string, unknown>, key, out, depth + 1);
+    } else if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[key] = v;
   }
   return out;
 }
@@ -207,9 +223,9 @@ export function knownAliasIdsOf(provider: string, providerEventId: string, field
   return out;
 }
 
-/** reviewed > provisional > automatic > unknown. */
+/** reviewed > provisional > automatic > unknown. A stored row's value that is not a string is unknown. */
 export function statusRank(status: string | null): number {
-  if (!status) return 0;
+  if (typeof status !== 'string' || !status) return 0;
   const s = status.toLowerCase();
   if (s.includes('review')) return 3;
   if (s.includes('provisional') || s.includes('preliminary')) return 2;

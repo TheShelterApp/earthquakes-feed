@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { guardRows, guardTimes, rejectedRows } from '../src/admit.js';
+import { admissionTotals, admitRow, admitRows } from '../src/admit.js';
 import { nodeToFeature } from '../src/bitemporal.js';
 import { HOT_WINDOW_DAYS, dataPaths } from '../src/config.js';
 import { CUSTOM_ADAPTERS, parseAec } from '../src/custom.js';
@@ -74,22 +74,22 @@ test('parseUtcMs: whole epoch-ms inside 1800..2100, null for anything else', () 
   assert.equal(parseUtcMs('2099-12-31T00:00:00Z'), Date.parse('2099-12-31T00:00:00Z'));
 });
 
-test('guardTimes: an unusable origin time drops the row, an unusable update stamp is removed from it', () => {
+test('admitRow: an unusable origin time drops the row, an unusable update stamp is removed from it', () => {
   for (const t of [1e16, -1e16, 1783168682140.5, Number.NaN, Number.POSITIVE_INFINITY, TIME_MAX_MS + 1]) {
-    assert.equal(guardTimes(raw({ eventTimeMs: t }), NOW), null, String(t));
+    assert.equal(admitRow(raw({ eventTimeMs: t }), NOW), null, String(t));
   }
   for (const u of [1e16, -1e16, Number.POSITIVE_INFINITY, Number.NaN, NOW + DAY, NOW + WATERMARK_SKEW_MS + 1]) {
     const row = raw({ providerUpdatedMs: u });
-    const out = guardTimes(row, NOW)!;
+    const out = admitRow(row, NOW)!;
     assert.equal(out.providerUpdatedMs, null, String(u));
     assert.equal(row.providerUpdatedMs, u, 'the report passed in is not changed');
     publish([out]);
   }
   for (const u of [null, NOW, NOW + WATERMARK_SKEW_MS]) {
     const row = raw({ providerUpdatedMs: u });
-    assert.equal(guardTimes(row, NOW), row);
+    assert.equal(admitRow(row, NOW), row);
   }
-  const { rows, rejected } = guardRows([raw({ providerEventId: 'a' }), raw({ providerEventId: 'b', eventTimeMs: 1e16 })], NOW);
+  const { rows, rejected } = admitRows([raw({ providerEventId: 'a' }), raw({ providerEventId: 'b', eventTimeMs: 1e16 })], NOW);
   assert.deepEqual([rows.map((r) => r.providerEventId), rejected], [['a'], 1]);
 });
 
@@ -214,11 +214,14 @@ test('a stored update stamp outside the window is published and logged as none',
 
 test('rows_rejected: totalled per source over the fetches of a run', () => {
   assert.deepEqual(
-    rejectedRows([
-      { provider: 'aec', status: { ok: true, rows_rejected: 2 } },
-      { provider: 'usgs', status: { ok: true } },
-      { provider: 'aec', status: { ok: true, rows_rejected: 1 } },
-    ]),
+    admissionTotals(
+      [
+        { provider: 'aec', status: { ok: true, rows_rejected: 2 } },
+        { provider: 'usgs', status: { ok: true, fields_dropped: 4 } },
+        { provider: 'aec', status: { ok: true, rows_rejected: 1 } },
+      ],
+      'rows_rejected',
+    ),
     { total: 3, byProvider: { aec: 3 } },
   );
 });

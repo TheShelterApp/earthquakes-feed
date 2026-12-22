@@ -1,12 +1,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { usableStamp } from './admit.js';
 import { EXTRA_CANON_KEYS, NULLABLE_STD_KEYS, mergeCanonical } from './canonical.js';
 import { reviewStatusOfNode, reviewStatusOfRow } from './review-status.js';
 import { GRID_CELL_DEG, SCHEMA_VERSION, dataPaths } from './config.js';
 import { dayFileName, eventMapFiles, eventMapShardHours, readGeneration } from './event-map-store.js';
 import { gridKey } from './geo.js';
 import type { EventNode, Extra, Head, Observation, ProvenanceRow, State, Watermarks } from './types.js';
-import { inTimeWindow, isoFromMs, isoOrNull, round6 } from './util.js';
+import { isoFromMs, isoOrNull, round6 } from './util.js';
 
 const readJson = <T>(path: string, fallback: T): T =>
   existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as T) : fallback;
@@ -335,9 +336,10 @@ export function saveMeta(root: string, head: Head, watermarks: Watermarks, statu
 
 // --- Feature <-> node (lossless round-trip, P1: enables identity-from-partitions) ---
 
-const maxUpdated = (node: EventNode): number | null => {
+/** The newest update stamp of the event's rows, a stored one in the future left aside (admit.ts usableStamp). */
+const maxUpdated = (node: EventNode, nowMs: number = Date.now()): number | null => {
   let m = -Infinity;
-  for (const r of node.provenance) if (r.providerUpdatedMs != null && inTimeWindow(r.providerUpdatedMs)) m = Math.max(m, r.providerUpdatedMs);
+  for (const r of node.provenance) m = Math.max(m, usableStamp(r.providerUpdatedMs, nowMs) ?? -Infinity);
   return m === -Infinity ? null : m;
 };
 

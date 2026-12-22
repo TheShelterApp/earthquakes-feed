@@ -23,7 +23,14 @@ interface FakeRun {
   created_at: string;
   updated_at: string;
   html_url?: string;
+  event?: string;
+  head_branch?: string;
+  head_repository?: { id: number };
 }
+const REPO_ID = 42;
+/** `count` runs of a fork's pull requests, created a minute ago and unfinished, on a branch called main there. */
+const forkRuns = (count: number, over: Partial<FakeRun> = {}): FakeRun[] =>
+  Array.from({ length: count }, (_, i) => ({ id: 9000 + i, status: 'queued', conclusion: null, created_at: iso(NOW - MIN), updated_at: iso(NOW - MIN), event: 'pull_request', head_branch: 'main', head_repository: { id: 7 }, ...over }));
 /** A health run created `createdAgo` before NOW that finished `doneAgo` before it. */
 const ran = (id: number, doneAgo: number, conclusion = 'success', createdAgo = doneAgo + 3 * MIN): FakeRun => ({
   id,
@@ -115,8 +122,17 @@ class FakeGitHub {
   commentsStatus = 200;
   commentStatus = 201;
   /** This check's own red runs (newest first). */
-  ownFailed: Array<{ id: number; created_at: string; html_url: string }> = [];
+  ownFailed: Array<Partial<FakeRun> & { id: number; created_at: string; html_url: string }> = [];
   ownStatus = 200;
+  /** Whether the runs listings filter by event and branch, as GitHub does. */
+  filters = true;
+  /** A workflow's runs as GitHub lists them; a dispatched run on this repository's main unless the fixture says otherwise. */
+  private listing(file: string, runs: Array<Partial<FakeRun>>, q: URLSearchParams): { total_count: number; workflow_runs: Array<Partial<FakeRun>> } {
+    const all = runs
+      .map((r) => ({ path: `.github/workflows/${file}`, event: 'workflow_dispatch', head_branch: 'main', repository: { id: REPO_ID }, head_repository: { id: REPO_ID }, ...r }))
+      .filter((r) => !this.filters || ((!q.has('event') || r.event === q.get('event')) && (!q.has('branch') || r.head_branch === q.get('branch'))));
+    return { total_count: all.length, workflow_runs: all.slice(0, Number(q.get('per_page'))) };
+  }
   /** 403: GitHub refuses the bot's comment while the board is locked. */
   lockedRejects = false;
   locked = true;
@@ -138,11 +154,13 @@ class FakeGitHub {
       return json({ number: n, body: ms === null || ms === undefined ? 'no state' : boardBody(board, ms) });
     }
     if (method === 'GET' && path === `/repos/${REPO}/actions/workflows/health.yml`) return json({ id: 1, path: '.github/workflows/health.yml', state: this.workflowState });
-    if (method === 'GET' && path === `/repos/${REPO}/actions/workflows/health.yml/runs?per_page=50`) {
-      return this.listStatus === 200 ? json({ total_count: this.runs.length, workflow_runs: this.runs }) : json({ message: 'boom' }, this.listStatus);
+    const [listed, query] = path.split('?');
+    if (method === 'GET' && listed === `/repos/${REPO}/actions/workflows/health.yml/runs`) {
+      return this.listStatus === 200 ? json(this.listing('health.yml', this.runs, new URLSearchParams(query))) : json({ message: 'boom' }, this.listStatus);
     }
-    if (method === 'GET' && path === `/repos/${REPO}/actions/workflows/health-liveness.yml/runs?status=failure&per_page=5`) {
-      return this.ownStatus === 200 ? json({ workflow_runs: this.ownFailed }) : json({ message: 'boom' }, this.ownStatus);
+    if (method === 'GET' && listed === `/repos/${REPO}/actions/workflows/health-liveness.yml/runs`) {
+      assert.match(query!, /&status=failure&per_page=5$/);
+      return this.ownStatus === 200 ? json(this.listing('health-liveness.yml', this.ownFailed, new URLSearchParams(query))) : json({ message: 'boom' }, this.ownStatus);
     }
     if (method === 'POST' && path === `/repos/${REPO}/actions/workflows/health.yml/dispatches`) {
       if (this.dispatchStatus !== 204) return json({ message: 'boom' }, this.dispatchStatus);
@@ -320,7 +338,7 @@ test('run: health.yml switched off or a health:liveness silence: green and quiet
   const broken = downFor(50 * MIN);
   broken.dispatchStatus = 403;
   assert.equal((await pass(broken)).code, 1);
-  assert.ok(broken.calls.some((c) => c.url.endsWith('/actions/workflows/health-liveness.yml/runs?status=failure&per_page=5')));
+  assert.ok(broken.calls.some((c) => c.url.endsWith('/actions/workflows/health-liveness.yml/runs?branch=main&event=schedule&status=failure&per_page=5')));
   broken.ownFailed = [{ id: 76, created_at: iso(NOW), html_url: `https://github.com/${REPO}/actions/runs/76` }];
   const again = await pass(broken, {}, NOW + 10 * MIN);
   assert.equal(again.code, 0);
@@ -334,6 +352,37 @@ test('run: health.yml switched off or a health:liveness silence: green and quiet
   broken.ownStatus = 500;
   broken.ownFailed = [{ id: 76, created_at: iso(NOW), html_url: '' }];
   assert.equal((await pass(broken, {}, NOW + 10 * MIN)).code, 1);
+});
+
+test('run: only scheduled and dispatched runs on this repository\'s main count: other runs neither hold the dispatch or the mention nor make this check green', async () => {
+  // GitHub's own filters, then a listing that lets everything through: each run is checked either way.
+  for (const filters of [true, false]) {
+    const stale = downFor(50 * MIN);
+    stale.filters = filters;
+    stale.runs = [...forkRuns(filters ? 50 : 20), ...stale.runs];
+    assert.equal((await pass(stale)).code, 0);
+    assert.deepEqual(stale.writes(), [`POST /repos/${REPO}/actions/workflows/health.yml/dispatches`], 'dispatched, as without them');
+
+    const dead = downFor(2 * 60 * MIN);
+    dead.filters = filters;
+    // A real run 30 min ago that failed holds the dispatch; the mention goes out.
+    dead.runs = [...forkRuns(filters ? 50 : 20), ran(6, 28 * MIN, 'failure', 30 * MIN), ...dead.runs];
+    assert.equal((await pass(dead)).code, 1);
+    assert.deepEqual(dead.writes(), [`POST /repos/${REPO}/issues/126/comments`]);
+    assert.match(dead.comments[0]!.body, /the last completed health run \(https:\/\/github\.com\/TheShelterApp\/earthquakes-feed\/actions\/runs\/6, failure\)/);
+
+    // A failed run of another repository's copy of this check is not "already red today".
+    const broken = downFor(50 * MIN);
+    broken.filters = filters;
+    broken.dispatchStatus = 403;
+    broken.ownFailed = forkRuns(filters ? 5 : 2, { status: 'completed', conclusion: 'failure' }).map((r) => ({ ...r, html_url: '' }));
+    assert.equal((await pass(broken)).code, 1);
+    broken.ownFailed.push({ id: 76, created_at: iso(NOW - MIN), html_url: '' });
+    assert.equal((await pass(broken)).code, 0, 'a dispatched one of this repository is');
+    broken.ownFailed.pop();
+    broken.ownFailed.push({ id: 76, created_at: iso(NOW - MIN), html_url: '', event: 'schedule' });
+    assert.equal((await pass(broken)).code, 0, 'and a scheduled one');
+  }
 });
 
 test('run: no mention without HEALTH_MENTION or for an organization; a locked board is unlocked around the comment; dry run writes nothing', async () => {

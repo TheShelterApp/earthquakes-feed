@@ -2,7 +2,7 @@
 // the tests import it from TypeScript.
 
 import type { Finding } from './lib/findings.mjs';
-import type { QueueEntry } from './writer-queue.mjs';
+import type { ForeignRun, QueueEntry } from './writer-queue.mjs';
 
 export const FEED_BASE: string;
 export const MANIFEST_V1_URL: string;
@@ -65,8 +65,8 @@ export type WalkRead =
   | { workflow: string; ok: true; marker: null }
   | { workflow: string; ok: true; marker: { createdAtMs: number; runId: number | null; artifactId?: number; text: string } };
 
-/** The writer queue as read: every unfinished writer run with its state (SHLTR-149). */
-export type WriterQueueRead = { ok: true; queue: QueueEntry[] } | { ok: false; message: string };
+/** The writer queue as read: every unfinished writer run with its state (SHLTR-149), or a part of them (`truncated`). */
+export type WriterQueueRead = { ok: true; queue: QueueEntry[]; truncated?: boolean; foreign?: ForeignRun[] } | { ok: false; message: string };
 
 /** feed:writer-queue: more than 3 writer runs queued, or the older manifest older than 15 min while any is. */
 export function evaluateWriterQueue(opts: { nowMs: number; writerQueue: WriterQueueRead | undefined; v1: ManifestRead; v2: ManifestRead }): Judged;
@@ -126,7 +126,6 @@ export interface RepoSample {
   kb: number;
 }
 
-export function pickArtifacts(listing: unknown, name: string, n: number): Array<{ id: number; createdAtMs: number; runId: number }>;
 /** The state-step files of one marker artifact (hydrate, persist, and any file whose JSON names one, e.g. hydrate-publish), by name. */
 export function stateSteps(steps: unknown): Array<[string, Record<string, unknown>]>;
 /** feed:state-shadow (P2): a state step not ok in the newest markers younger than 2 h; none that young: unjudged.

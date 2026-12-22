@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  MAX_EVENT_PAGES,
   MAX_QUEUED,
+  MAX_RUNS_JUDGED,
   OPEN_RUN_STATUSES,
   STALE_RUN_MS,
   classifyRun,
   decideGate,
   decideRetrack,
+  describeForeign,
   queueOf,
   readQueue,
   run,
@@ -23,7 +26,20 @@ import {
 const NOW = Date.parse('2026-11-14T15:00:00Z');
 const REPO = 'TheShelterApp/earthquakes-feed';
 const iso = (minAgo: number): string => new Date(NOW - minAgo * 60_000).toISOString();
-const runJson = (id: number, wf: string, status: string, minAgo = 1, event = 'workflow_dispatch'): RunJson => ({ id, path: `.github/workflows/${wf}`, status, event, created_at: iso(minAgo) });
+const REPO_ID = 42;
+const runJson = (id: number, wf: string, status: string, minAgo = 1, over: Partial<RunJson> = {}): RunJson => ({
+  id,
+  path: `.github/workflows/${wf}`,
+  status,
+  event: 'workflow_dispatch',
+  created_at: iso(minAgo),
+  head_branch: 'main',
+  repository: { id: REPO_ID },
+  head_repository: { id: REPO_ID },
+  ...over,
+});
+/** The same as a pull request's run from a fork, on a branch called main there. */
+const forkRun = (id: number, wf: string, status: string, minAgo = 1): RunJson => runJson(id, wf, status, minAgo, { event: 'pull_request', head_repository: { id: 7 } });
 const job = (name: string, status: string, conclusion: string | null = null): JobJson => ({ name, status, conclusion });
 
 test('classifyRun: the writing job decides; before it is listed the run is about to enter; a failed gate or skipped jobs is a refusal', () => {
@@ -111,8 +127,8 @@ test('decideGate: 10 backfill dispatches in a loop: 2 join, 8 are refused, wheth
   assert.deepEqual(ids.filter((id) => decideGate({ queue: all, selfId: id, workflow: 'backfill.yml' }).admit), [100, 101]);
 });
 
-/** A fake GitHub API: unfinished runs by status, jobs by run id; every call is recorded. */
-function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf = null as number | null, status = 200, aggregateState = 'active' as string | null } = {}) {
+/** A fake GitHub API: unfinished runs by status and event (newest first, in pages), jobs by run id; every call is recorded. */
+function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf = null as number | null, status = 200, aggregateState = 'active' as string | null, runsBody = null as unknown } = {}) {
   const calls: string[] = [];
   const fetchImpl = async (url: string, init?: { headers?: Record<string, string> }): Promise<Response> => {
     calls.push(url);
@@ -129,8 +145,12 @@ function fakeApi(runs: RunJson[], jobs: Record<number, JobJson[]>, { failJobsOf 
       return Response.json({ total_count: (jobs[Number(m[1])] ?? []).length, jobs: jobs[Number(m[1])] ?? [] });
     }
     assert.equal(u.pathname, '/repos/TheShelterApp/earthquakes-feed/actions/runs');
-    const st = u.searchParams.get('status');
-    return Response.json({ workflow_runs: runs.filter((r) => r.status === st) });
+    if (runsBody !== null) return Response.json(runsBody);
+    const q = u.searchParams;
+    const per = Number(q.get('per_page'));
+    const from = (Number(q.get('page') ?? 1) - 1) * per;
+    const all = runs.filter((r) => r.status === q.get('status') && (!q.has('event') || r.event === q.get('event'))).sort((a, b) => b.id - a.id);
+    return Response.json({ total_count: all.length, workflow_runs: all.slice(from, from + per) });
   };
   return { fetchImpl, calls };
 }
@@ -156,10 +176,96 @@ const fixtureRuns = (): { runs: RunJson[]; jobs: Record<number, JobJson[]> } => 
 test('readQueue: one listing per open status, then the jobs of each writer run that is not a ghost', async () => {
   const { runs, jobs } = fixtureRuns();
   const api = fakeApi(runs, jobs);
-  const q = await readQueue({ repo: REPO, token: 't', nowMs: NOW, fetchImpl: api.fetchImpl, sleep: async () => {} });
+  const { queue: q, truncated, foreign } = await readQueue({ repo: REPO, token: 't', nowMs: NOW, fetchImpl: api.fetchImpl, sleep: async () => {} });
+  assert.deepEqual([truncated, foreign], [false, []]);
   assert.deepEqual(q.map((e) => [e.id, e.state]), [[499, 'stale'], [500, 'holding'], [501, 'waiting'], [502, 'waiting'], [503, 'approaching']]);
   assert.equal(api.calls.filter((c) => c.includes('/jobs')).length, 4, 'no jobs read for the ghost or for other workflows');
   assert.equal(api.calls.filter((c) => !c.includes('/jobs')).length, OPEN_RUN_STATUSES.length);
+});
+
+const readFrom = (api: ReturnType<typeof fakeApi>) => readQueue({ repo: REPO, token: 't', nowMs: NOW, fetchImpl: api.fetchImpl, sleep: async () => {} });
+/** The CLI on a fake API: its exit code, its lines and what it wrote to $GITHUB_OUTPUT. */
+async function cli(cmd: string, api: ReturnType<typeof fakeApi>, env: Record<string, string> = {}) {
+  const lines: string[] = [];
+  let out = '';
+  const code = await run({
+    argv: [cmd],
+    env: { GH_TOKEN: 't', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '900', WRITER_WORKFLOW: 'backfill.yml', GITHUB_OUTPUT: '/out', ...env },
+    nowMs: NOW,
+    fetchImpl: api.fetchImpl,
+    sleep: async () => {},
+    log: (l) => lines.push(l),
+    appendOutput: (_f, t) => (out += t),
+  });
+  return { code, lines, out };
+}
+
+test('readQueue: only scheduled and dispatched runs of this repository are writers, on any branch; the others are named, not counted', async () => {
+  const forks = ['aggregate.yml', 'backfill.yml', 'archive.yml', 'derive.yml', 'state-gc.yml'].map((wf, i) => forkRun(10 + i, wf, 'queued'));
+  const api = fakeApi(forks, {});
+  const read = await readFrom(api);
+  assert.deepEqual([read.queue, read.truncated], [[], false]);
+  assert.deepEqual(read.foreign.map((r) => [r.id, r.workflow, r.event]).sort(), forks.map((r) => [r.id, workflowOf(r), 'pull_request']));
+  assert.equal(api.calls.filter((c) => c.includes('/jobs')).length, 0);
+  // The gate joins, and its log names what it did not count.
+  const gate = await cli('gate', api);
+  assert.deepEqual([gate.code, gate.out], [0, 'admit=true\n']);
+  assert.ok(gate.lines.some((l) => /^writer queue: 5 open run\(s\) not counted, neither scheduled nor dispatched in this repository: .*backfill #11 \(pull_request\)/.test(l)), gate.lines.join('\n'));
+  // A dispatch from a branch and a scheduled run take the group; a pull request's run from a branch of this repository,
+  // and a run without a head repository, do not count.
+  const own = await readFrom(fakeApi([
+    runJson(20, 'backfill.yml', 'queued', 1, { head_branch: 'feature' }),
+    runJson(21, 'archive.yml', 'queued', 1, { event: 'schedule' }),
+    runJson(22, 'derive.yml', 'queued', 1, { event: 'pull_request', head_branch: 'feature' }),
+    runJson(23, 'derive.yml', 'queued', 1, { head_repository: null }),
+  ], {}));
+  assert.deepEqual(own.queue.map((e) => [e.id, e.state]), [[20, 'approaching'], [21, 'approaching']]);
+  assert.deepEqual(own.foreign.map((r) => r.id).sort(), [22, 23]);
+  assert.equal(describeForeign([]), null);
+  assert.match(describeForeign(Array.from({ length: 12 }, (_, i) => ({ id: i, workflow: 'derive.yml', event: null })))!, /derive #9 \(no event\), 2 more$/);
+});
+
+test('readQueue: a status with more runs than one page is read again by event, so runs of other events hide no writer', async () => {
+  const runs = [runJson(1, 'aggregate.yml', 'queued', 5, { event: 'schedule' }), runJson(2, 'backfill.yml', 'queued', 4), ...Array.from({ length: 250 }, (_, i) => forkRun(100 + i, 'validate.yml', 'queued'))];
+  const api = fakeApi(runs, {});
+  const read = await readFrom(api);
+  assert.deepEqual([read.queue.map((e) => e.id), read.truncated], [[1, 2], false]);
+  assert.equal(api.calls.filter((c) => !c.includes('/jobs')).length, OPEN_RUN_STATUSES.length + 2, 'one more listing per event, for that status only');
+  // Both ahead of the gate's own run: refused as at any other time.
+  assert.deepEqual((await cli('gate', api)).out, 'admit=false\n');
+});
+
+test('readQueue: past its limits the answer is truncated: the gate and the re-track check refuse, force joins', async () => {
+  // 250 open writer runs of this repository, all listed; the jobs of the oldest ones only.
+  const many = Array.from({ length: 250 }, (_, i) => runJson(1000 + i, 'backfill.yml', 'queued'));
+  const api = fakeApi(many, {});
+  const read = await readFrom(api);
+  assert.equal(read.truncated, true);
+  assert.deepEqual(read.queue.map((e) => e.id), many.slice(0, MAX_RUNS_JUDGED).map((r) => r.id));
+  assert.equal(api.calls.filter((c) => c.includes('/jobs')).length, MAX_RUNS_JUDGED);
+  assert.deepEqual((await cli('gate', api, { GITHUB_RUN_ID: '1249' })).out, 'admit=false\n');
+  // Nothing read is ahead of run 900: what was left out may be, so it refuses all the same.
+  const first = await cli('gate', api);
+  assert.deepEqual([first.code, first.out], [1, 'admit=false\n']);
+  assert.ok(first.lines.some((l) => /^::error::backfill\.yml: not joining .* 0 writer run\(s\) queued ahead .*; more open runs than were read; every aggregate run/.test(l)), first.lines.join('\n'));
+  assert.deepEqual((await cli('gate', api, { RETRIED: 'true' })).code, 0, 'a refused scheduled run stays a warning');
+  const forced = await cli('gate', api, { FORCE: 'true' });
+  assert.deepEqual([forced.code, forced.out], [0, 'admit=true\n']);
+  assert.ok(forced.lines.some((l) => l.startsWith('::warning::backfill.yml: force=true, joining')));
+  // More dispatched runs than the pages read, none of them a writer: still not known to be all.
+  const paged = fakeApi(Array.from({ length: MAX_EVENT_PAGES * 100 + 1 }, (_, i) => runJson(1000 + i, 'history.yml', 'queued')), {}, { aggregateState: 'disabled_manually' });
+  assert.deepEqual(await readFrom(paged), { queue: [], truncated: true, foreign: [] });
+  assert.equal(paged.calls.filter((c) => c.includes('event=workflow_dispatch')).length, MAX_EVENT_PAGES);
+  const retrack = await cli('retrack-check', paged);
+  assert.equal(retrack.code, 1);
+  assert.ok(retrack.lines.some((l) => /^::error::retrack refused .*more open runs than were read/.test(l)), retrack.lines.join('\n'));
+});
+
+test('readQueue: an answer without a runs list is a failed read, not an empty queue', async () => {
+  const api = fakeApi([], {}, { runsBody: { message: 'Server Error' } });
+  await assert.rejects(readFrom(api), /\/actions\/runs\?status=queued&per_page=100: no runs list in the answer$/);
+  const gate = await cli('gate', api);
+  assert.deepEqual([gate.code, gate.out], [1, 'admit=false\n']);
 });
 
 test('run gate: refused at the bound (exit 1, admit=false, an ::error:: naming the queue); a walk tick is a warning; force joins', async () => {

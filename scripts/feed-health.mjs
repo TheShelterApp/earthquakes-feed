@@ -27,12 +27,14 @@
 //   - providers/registry.json from the checkout (the source ids a marker line is filed under);
 //   - providers/stats.json from the checkout (derive_publish, history_enabled) and, when the v1 manifest has a `stats`
 //     pointer, v1/stats/index.json (the statistics: feed:stats, feed:stats-through, feed:stats-days);
-//   - with GH_TOKEN, the writer queue (scripts/writer-queue.mjs readQueue, the gates' own count: every unfinished run of
-//     the repository and the jobs of each writer run): feed:writer-queue (SHLTR-149). A read that fails leaves it
-//     unjudged and is a member of watcher:feed-github;
+//   - with GH_TOKEN, the writer queue (scripts/writer-queue.mjs readQueue, the gates' own count: the unfinished runs
+//     of the repository and the jobs of each writer run): feed:writer-queue (SHLTR-149). A read that fails, or one that
+//     its limits cut short and that shows no problem, leaves it unjudged and is a member of watcher:feed-github;
 //   - with GH_TOKEN, the state store's markers (storage phase 3): the newest state-shadow artifacts of the aggregate
 //     runs (feed:state-shadow), the newest state-gc and state-backup artifacts (feed:state-gc, feed:state-backup) and the
-//     newest repo-size-samples artifact this job keeps (feed:repo-growth; `--samples` writes the next one);
+//     newest repo-size-samples artifact this job keeps (feed:repo-growth; `--samples` writes the next one). Only
+//     artifacts of scheduled or dispatched runs of the expected workflow on main count, and a search that cannot settle
+//     which is the newest is a failed read: its key is unjudged, and no new sample series is written;
 //   - with the job's OIDC token (permissions: id-token: write), the state Worker's GET /v1/budget (feed:state-budget);
 //     the token goes to that host only. A read that fails is the finding watcher:feed-state.
 //
@@ -53,8 +55,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { annotation, fetchJson } from './alerts-watchdog.mjs';
 import { ageText, findingsDocument, makeFinding, oneLine, RULES, utcText } from './lib/findings.mjs';
-import { findTrustedArtifacts, trustedArtifact, trustedRun } from './lib/trusted-runs.mjs';
-import { describe as describeQueue, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
+import { findTrustedArtifacts } from './lib/trusted-runs.mjs';
+import { describe as describeQueue, describeForeign, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
 
 export const FEED_BASE = 'https://earthquakes-feed.theshelter.app';
 export const MANIFEST_V1_URL = `${FEED_BASE}/v1/manifest.json`;
@@ -652,25 +654,6 @@ export function readZipEntries(bytes) {
 // The state store (storage phase 3): feed:state-shadow, feed:state-gc, feed:state-backup, feed:state-budget,
 // feed:repo-growth
 
-/**
- * The newest `n` non-expired artifacts named `name` of an artifacts listing, newest first, from a run on this
- * repository's `main` only (workflow_run.head_branch main, head_repository_id = repository_id): this repository is
- * public, and a pull request's run (a fork's included) can upload an artifact of any name. trustedRun checks the run
- * itself. Throws on a body without a list.
- */
-export function pickArtifacts(listing, name, n) {
-  const list = isObject(listing) && Array.isArray(listing.artifacts) ? listing.artifacts : null;
-  if (list === null) throw new Error('no artifacts list in the answer');
-  const out = [];
-  for (const a of list) {
-    if (!isObject(a) || a.name !== name || a.expired === true || !isNum(a.id) || !trustedArtifact(a)) continue;
-    const createdAtMs = typeof a.created_at === 'string' ? Date.parse(a.created_at) : NaN;
-    if (!Number.isFinite(createdAtMs)) continue;
-    out.push({ id: a.id, createdAtMs, runId: a.workflow_run.id });
-  }
-  return out.sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, n);
-}
-
 /** The state-step files of one marker artifact: `hydrate`, `persist`, and any other file whose JSON names one of those
  *  steps (derive-publish's re-hydrate writes `hydrate-publish`, src/event-map-store.ts markerFile), by file name. */
 export function stateSteps(steps) {
@@ -910,7 +893,8 @@ export function registryIds(text) {
 /**
  * feed:writer-queue (P2, SHLTR-149): more than `maxQueued` (3) writer runs wait for the earthquakes-feed-writer group or
  * are about to enter it, or the older of the readable manifests is older than `staleWithQueueMs` (15 min) while any
- * writer run waits: every aggregate run waits behind them. `writerQueue` is readQueue()'s answer; unread: unjudged.
+ * writer run waits: every aggregate run waits behind them. `writerQueue` is readQueue()'s answer; unread: unjudged. A
+ * truncated answer is judged on the runs it has: they can open the row, but their silence does not clear it (unjudged).
  */
 export function evaluateWriterQueue({ nowMs, writerQueue, v1, v2 }) {
   const { maxQueued, staleWithQueueMs } = RULES['feed:writer-queue'].limits;
@@ -918,6 +902,9 @@ export function evaluateWriterQueue({ nowMs, writerQueue, v1, v2 }) {
     return { findings: [], unjudged: ['feed:writer-queue'], notes: [`writer queue: ${writerQueue ? oneLine(writerQueue.message, 200) : 'not read'}`] };
   }
   const queue = Array.isArray(writerQueue.queue) ? writerQueue.queue : [];
+  const truncated = writerQueue.truncated === true;
+  const left = describeForeign(writerQueue.foreign);
+  const notes = [...(left ? [`writer queue: ${left}`] : []), ...(truncated ? ['writer queue: more open runs than were read; judged on the runs read'] : [])];
   const queued = queue.filter((q) => isQueued(q.state));
   const holding = queue.filter((q) => q.state === 'holding');
   const readable = [v1, v2].filter((m) => m && m.ok);
@@ -925,7 +912,7 @@ export function evaluateWriterQueue({ nowMs, writerQueue, v1, v2 }) {
   const ageMs = generatedMs === null ? null : nowMs - generatedMs;
   const over = queued.length > maxQueued;
   const staleBehind = queued.length > 0 && ageMs !== null && ageMs > staleWithQueueMs;
-  if (!over && !staleBehind) return { findings: [], unjudged: [], notes: [] };
+  if (!over && !staleBehind) return { findings: [], unjudged: truncated ? ['feed:writer-queue'] : [], notes };
   const created = queued.map((q) => Date.parse(q.created ?? '')).filter(Number.isFinite);
   const shown = queued.slice(0, 6);
   const list = `${describeQueue(shown)}${queued.length > shown.length ? `, ${queued.length - shown.length} more` : ''}`;
@@ -938,13 +925,13 @@ export function evaluateWriterQueue({ nowMs, writerQueue, v1, v2 }) {
         sinceMs: staleBehind ? generatedMs + staleWithQueueMs : created.length ? Math.min(...created) : null,
         members: queued.map((q) => q.workflow.replace(/\.yml$/, '')),
         text:
-          `${queued.length} writer run(s) wait for the ${WRITER_GROUP} group (${list}; holding: ${describeQueue(holding)})` +
+          `${truncated ? 'at least ' : ''}${queued.length} writer run(s) wait for the ${WRITER_GROUP} group (${list}; holding: ${describeQueue(holding)})` +
           `${ageMs !== null ? `, live manifest generated ${ageText(ageMs)} ago` : ''}: every aggregate run (the live feed) waits behind them; ${why}; ` +
           'cancel the surplus (gh run cancel <id>) and pace dispatches (README.md "Writer group")',
       }),
     ],
     unjudged: [],
-    notes: [],
+    notes,
   };
 }
 
@@ -1036,7 +1023,7 @@ export function evaluateFeed(inputs) {
   }
   if (inputs.stateGc) add(evaluateStateGc(inputs.stateGc, nowMs));
   if (inputs.stateBackup) add(evaluateStateBackup(inputs.stateBackup, nowMs));
-  // A failed read of the samples never starts a new series: the next run reads the old one again.
+  // A failed or unsettled read of the samples never starts a new series: the next run reads the old one again.
   const samplesRead = !!(inputs.repoSamples && inputs.repoSamples.ok);
   const samples = samplesRead ? nextSamples(inputs.repoSamples.json, nowMs, repo && repo.ok ? repo.kb : null) : { samples: [], changed: false };
   if (inputs.repoSamples) add(samplesRead ? evaluateRepoGrowth(samples.samples, nowMs, repo && repo.ok ? repo.kb : null) : { findings: [], unjudged: ['feed:repo-growth'], notes: [] });
@@ -1063,6 +1050,7 @@ export function evaluateFeed(inputs) {
     else if (!isObject(tree.json) || !Array.isArray(tree.json.tree)) failed.push(['data-tree', 'the data tree', 'no tree in the answer']);
     for (const r of inputs.walks ?? []) if (!r.ok) failed.push([`walks:${r.workflow}`, `the ${r.workflow} walk's marker`, r.message]);
     if (!wq || !wq.ok) failed.push(['writer-queue', 'the writer queue', wq ? wq.message : 'not read']);
+    else if (unjudged.includes('feed:writer-queue')) failed.push(['writer-queue', 'the writer queue', 'more open runs than were read']);
     for (const [member, what, r] of [['state-shadow', 'the state-shadow markers', inputs.stateShadow], ['state-gc', 'the state-gc marker', inputs.stateGc], ['state-backup', 'the state-backup marker', inputs.stateBackup], ['repo-size-samples', 'the repository-size samples', inputs.repoSamples]]) {
       if (r && !r.ok) failed.push([member, what, r.message]);
     }
@@ -1137,14 +1125,9 @@ async function fetchBytes(url, { headers, fetchImpl, sleep, attempts = 3, timeou
 
 /** One walk's newest marker, of a trusted run of its own workflow file (scripts/lib/trusted-runs.mjs), then (when it is
  *  younger than the hold) the artifact's zip. A search that did not settle whether there is one is a failed read. */
-async function readWalk(workflow, { gh, token, repo, fetchImpl, sleep, nowMs }) {
+async function readWalk(workflow, { get, token, repo, fetchImpl, sleep, nowMs }) {
   const { artifactPrefix, markerHoldMs } = RULES.walks.limits;
   const name = `${artifactPrefix}${workflow}`;
-  const get = async (path) => {
-    const r = await gh(path);
-    if (!r.ok) throw new Error(failText(r));
-    return r.json;
-  };
   const search = await findTrustedArtifacts({ get, repo, name, workflows: [`${workflow}.yml`], sinceMs: nowMs - markerHoldMs });
   const [art] = search.artifacts;
   if (!search.ok || (!art && !search.complete)) return { workflow, ok: false, message: search.message };
@@ -1187,6 +1170,11 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
     };
   }
   const gh = (path, opts = {}) => fetchJson(`${GITHUB_API}${path}`, { init: { headers: ghHeaders(token) }, fetchImpl, sleep, attempts: 3, backoffMs: [2_000, 5_000], ...opts });
+  const get = async (path) => {
+    const r = await gh(path);
+    if (!r.ok) throw new Error(failText(r));
+    return r.json;
+  };
   const notes = [];
   const queue = (async () => {
     if (!env.GITHUB_RUN_ID) {
@@ -1207,21 +1195,14 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
     return isObject(r.json) && isNum(r.json.size) ? { ok: true, kb: r.json.size } : { ok: false, message: 'no size in the answer' };
   });
   const tree = gh(`/repos/${repo}/git/trees/data?recursive=1`, { timeoutMs: 60_000 }).then((r) => (r.ok ? { ok: true, json: r.json } : { ok: false, message: failText(r) }));
-  const walks = Promise.all(workflows.map((workflow) => readWalk(workflow, { gh, token, repo, fetchImpl, sleep, nowMs: now() })));
+  const walks = Promise.all(workflows.map((workflow) => readWalk(workflow, { get, token, repo, fetchImpl, sleep, nowMs: now() })));
   const zipOf = (id) => fetchBytes(`${GITHUB_API}/repos/${repo}/actions/artifacts/${id}/zip`, { headers: ghHeaders(token), fetchImpl, sleep });
-  // Only artifacts of trusted runs (pickArtifacts, trustedRun): the newest candidates are checked in turn until `n` pass.
-  const listed = async (name, n, workflows) => {
-    const r = await gh(`/repos/${repo}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=${Math.max(10, n * 3)}`);
-    if (!r.ok) throw new Error(`listing ${name}: ${failText(r)}`);
-    const out = [];
-    for (const a of pickArtifacts(r.json, name, n * 3)) {
-      if (out.length >= n) break;
-      if (a.runId == null) continue;
-      const run = await gh(`/repos/${repo}/actions/runs/${a.runId}`);
-      if (!run.ok) throw new Error(`the run of ${name} artifact ${a.id}: ${failText(run)}`);
-      if (trustedRun(run.json, workflows)) out.push(a);
-    }
-    return out;
+  // The newest `n` artifacts of a rule, of trusted runs of its workflows only (scripts/lib/trusted-runs.mjs). A search
+  // that did not settle which they are is a failed read, never "none on record".
+  const trusted = async ({ artifact, workflows }, { n = 1, ...search }) => {
+    const r = await findTrustedArtifacts({ get, repo, name: artifact, workflows, n, ...search });
+    if (!r.complete) throw new Error(r.message);
+    return r.artifacts;
   };
   /** The JSON files of an artifact's zip, by base name without .json. */
   const jsonFiles = async (a) => {
@@ -1238,30 +1219,33 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
   const off = Promise.resolve(null);
   const stateShadow = !stateOn ? off : settle(
     (async () => {
-      const arts = (await listed(sh.artifact, sh.runs, sh.workflows)).filter((a) => now() - a.createdAtMs < sh.holdMs);
+      const arts = (await trusted(sh, { n: sh.runs, sinceMs: now() - sh.holdMs })).filter((a) => now() - a.createdAtMs < sh.holdMs);
       const markers = [];
       for (const a of arts) markers.push({ createdAtMs: a.createdAtMs, runId: a.runId, steps: await jsonFiles(a) });
       return { ok: true, markers };
     })(),
   );
-  const stateGc = !stateOn ? off : settle(listed(RULES['feed:state-gc'].limits.artifact, 1, RULES['feed:state-gc'].limits.workflows).then((a) => ({ ok: true, artifact: a[0] ?? null })));
+  const gc = RULES['feed:state-gc'].limits;
+  const stateGc = !stateOn ? off : settle(trusted(gc, { sinceMs: now() - gc.retentionMs }).then((a) => ({ ok: true, artifact: a[0] ?? null })));
+  const backup = RULES['feed:state-backup'].limits;
   const stateBackup = !stateOn ? off : settle(
     (async () => {
-      const [a] = await listed(RULES['feed:state-backup'].limits.artifact, 1, RULES['feed:state-backup'].limits.workflows);
+      const [a] = await trusted(backup, { sinceMs: now() - backup.retentionMs });
       if (!a) return { ok: true, marker: null };
       const files = await jsonFiles(a);
       return { ok: true, marker: { createdAtMs: a.createdAtMs, runId: a.runId, json: files['state-backup'] ?? null } };
     })(),
   );
+  // About one health run in a hundred uploads the samples, so only the listing is searched for them.
   const repoSamples = settle(
     (async () => {
-      const [a] = await listed(RULES['feed:repo-growth'].limits.artifact, 1, RULES['feed:repo-growth'].limits.workflows);
+      const [a] = await trusted(RULES['feed:repo-growth'].limits, { listingOnly: true });
       if (!a) return { ok: true, json: null };
       return { ok: true, json: (await jsonFiles(a))['repo-size'] ?? null };
     })(),
   );
   const writerQueue = readQueue({ repo, token, nowMs: now(), fetchImpl, sleep }).then(
-    (q) => ({ ok: true, queue: q }),
+    (q) => ({ ok: true, ...q }),
     (e) => ({ ok: false, message: errMsg(e) }),
   );
   return { queue, repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, notes, skipped: null };

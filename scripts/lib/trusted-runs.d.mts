@@ -28,7 +28,8 @@ export function ownRepoRun(run: unknown): boolean;
 export function trustedRun(run: unknown, workflows: readonly string[]): boolean;
 /** Whether an artifact's listing entry names a run on this repository's main (no run information: false). */
 export function trustedArtifact(artifact: unknown): boolean;
-/** The newest `n` (default 1) artifacts named `name` of trusted runs of `workflows`; `sinceMs` bounds the search by runs. */
+/** The newest `n` (default 1) artifacts named `name` of trusted runs of `workflows`; `sinceMs` bounds the search by runs,
+ *  which `listingOnly` leaves out. */
 export function findTrustedArtifacts(opts: {
   get: GitHubGet;
   repo: string;
@@ -37,4 +38,5 @@ export function findTrustedArtifacts(opts: {
   n?: number;
   sinceMs?: number;
   maxRuns?: number;
+  listingOnly?: boolean;
 }): Promise<TrustedArtifacts>;

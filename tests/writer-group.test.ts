@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { workflowFor } from '../heartbeat/src/worker.js';
@@ -251,7 +251,7 @@ test('workflows: every writer but aggregate passes the gate first, outside every
     assert.doesNotMatch(gate, /concurrency:/, `${f}: the gate must not wait in any group`);
     assert.match(gate, /\n {4}permissions:\n {6}contents: read\n(?: {6}#.*\n)* {6}actions: read\n/, `${f}: the gate reads the runs (actions: read)`);
     assert.match(gate, /\n {6}admit: \$\{\{ steps\.gate\.outputs\.admit \}\}\n/, f);
-    assert.match(gate, /sparse-checkout: \|\n {12}\.nvmrc\n {12}scripts\/writer-queue\.mjs\n/, f);
+    assert.match(gate, /sparse-checkout: \|\n {12}\.nvmrc\n {12}scripts\/writer-queue\.mjs\n {12}scripts\/lib\/trusted-runs\.mjs\n {10}sparse-checkout-cone-mode: false\n/, f);
     assert.match(gate, new RegExp(`\\n {10}WRITER_WORKFLOW: ${f.replace('.', '\\.')}\\n`), f);
     assert.match(gate, /\n {10}FORCE: \$\{\{ inputs\.force && 'true' \|\| '' \}\}\n/, f);
     assert.match(gate, /\n {8}run: node scripts\/writer-queue\.mjs gate\n/, f);
@@ -264,6 +264,28 @@ test('workflows: every writer but aggregate passes the gate first, outside every
   assert.ok(read('.github/workflows/backfill.yml').includes("RETRIED: ${{ (github.event_name == 'schedule' || !(inputs.starttime && inputs.endtime)) && 'true' || '' }}"));
   assert.ok(read('.github/workflows/archive.yml').includes("RETRIED: ${{ github.event_name == 'schedule' && 'true' || '' }}"));
   assert.doesNotMatch(read('.github/workflows/derive.yml'), /RETRIED:/);
+});
+
+test('workflows: a sparse checkout with the gate\'s script holds every file that script imports', () => {
+  /** The repository files a script loads: itself and its relative imports, theirs included. */
+  const closure = (file: string, seen = new Set<string>()): Set<string> => {
+    if (seen.has(file)) return seen;
+    seen.add(file);
+    for (const m of read(file).matchAll(/(?:from|import)\s*\(?\s*'(\.[^']+)'/g)) closure(posix.join(posix.dirname(file), m[1]!), seen);
+    return seen;
+  };
+  const needed = [...closure('scripts/writer-queue.mjs')].sort();
+  assert.deepEqual(needed, ['scripts/lib/trusted-runs.mjs', 'scripts/writer-queue.mjs']);
+  let gates = 0;
+  for (const [f, yml] of workflows()) {
+    for (const m of yml.matchAll(/\n {10}sparse-checkout: \|\n((?: {12}\S.*\n)+)/g)) {
+      const paths = m[1]!.trim().split(/\n\s*/);
+      if (!paths.includes('scripts/writer-queue.mjs')) continue;
+      gates++;
+      for (const file of needed) assert.ok(paths.includes(file), `${f}: the gate's sparse checkout lacks ${file}`);
+    }
+  }
+  assert.equal(gates, Object.values(WRITERS).filter((w) => w.gated).length);
 });
 
 test('workflows: backfill holds the lock on a sparse data checkout planned by the same environment as the run', () => {

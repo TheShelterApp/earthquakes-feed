@@ -31,6 +31,15 @@
 // has just admitted it: GitHub lists a job only once its `needs` are met) is about to enter; a run whose gate failed or
 // whose jobs were skipped was refused. aggregate is counted like any other writer, and it is never gated.
 //
+// Which runs count: a scheduled or dispatched run of a writer workflow file in this repository, on any branch (a
+// dispatch from a branch takes the group like one from main). A run's `path` alone names only a file, and GitHub lists
+// pull request runs here too; those are left out and logged (lib/trusted-runs.mjs ownRepoRun).
+//
+// What is read: one page of 100 runs per open status. When a status has more, it is read again by event (schedule,
+// workflow_dispatch), up to 3 pages of each, and the jobs of at most the 100 oldest writer runs are read. When these
+// limits leave something out, the answer says `truncated`: the gate and the re-track check refuse then, and health
+// judges the runs it has.
+//
 // Why the bound is "about 2", not exactly 2. Two gates can decide at the same moment. Each counts only the runs created
 // before its own, so a burst of dispatches is ordered: the k-th gate sees the k-1 before it (deciding, admitted or
 // waiting) and refuses once 2 of them are not refused. A run ahead whose gate has not decided yet counts as queued, so
@@ -41,11 +50,14 @@
 // feed:writer-queue (P2) when more than 3 runs wait or the live manifest ages past 15 min while any does
 // (scripts/feed-health.mjs).
 //
-// Dependency-free (Node >= 22, global fetch): the gate job and the health workflow run it without `npm ci`. The pure
+// Dependency-free (Node >= 22, global fetch): the gate job and the health workflow run it without `npm ci`. A gate job
+// checks out only this file and what it imports (lib/trusted-runs.mjs): a new import goes into the sparse-checkout list
+// of every gated workflow in the same commit (tests/writer-group.test.ts checks it). The pure
 // helpers are exported for tests/writer-queue.test.ts and scripts/feed-health.mjs. Types: writer-queue.d.mts.
 
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { PER_PAGE, TRUSTED_EVENTS, ownRepoRun } from './lib/trusted-runs.mjs';
 
 export const WRITER_GROUP = 'earthquakes-feed-writer';
 /** At most this many writer runs wait (or are about to enter the group) once a gated run joins. */
@@ -73,6 +85,10 @@ export const WRITERS = Object.freeze({
 export const STALE_RUN_MS = 6 * 60 * 60_000;
 /** The run states GitHub lists unfinished runs under (GET /actions/runs?status=…). */
 export const OPEN_RUN_STATUSES = Object.freeze(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
+/** Pages read per open status and event when one page does not hold a status's runs. */
+export const MAX_EVENT_PAGES = 3;
+/** Writer runs whose jobs are read, the oldest first. The group itself holds at most 100 pending runs. */
+export const MAX_RUNS_JUDGED = 100;
 
 const API = 'https://api.github.com';
 const READ_ATTEMPTS = 3;
@@ -136,15 +152,24 @@ export function describe(queue) {
   return queue.length ? queue.map((q) => `${q.workflow.replace(/\.yml$/, '')} #${q.id} ${q.state}`).join(', ') : 'nothing';
 }
 
+/** The writer-named runs that are not counted, in one line; null without any. */
+export function describeForeign(foreign) {
+  if (!foreign?.length) return null;
+  const shown = foreign.slice(0, 10).map((r) => `${r.workflow.replace(/\.yml$/, '')} #${r.id} (${r.event ?? 'no event'})`);
+  const more = foreign.length > shown.length ? `, ${foreign.length - shown.length} more` : '';
+  return `${foreign.length} open run(s) not counted, neither scheduled nor dispatched in this repository: ${shown.join(', ')}${more}`;
+}
+
 /**
  * The gate's decision for run `selfId`: admit when fewer than `maxQueued` writer runs created before it are queued
- * (so at most `maxQueued` wait once it joins), or when `force` is set.
+ * (so at most `maxQueued` wait once it joins), or when `force` is set. A queue that was not read to its end
+ * (`truncated`) admits only with `force`.
  */
-export function decideGate({ queue, selfId, force = false, retried = false, workflow, maxQueued = MAX_QUEUED }) {
+export function decideGate({ queue, truncated = false, selfId, force = false, retried = false, workflow, maxQueued = MAX_QUEUED }) {
   const ahead = queue.filter((q) => q.id !== selfId && q.id < selfId && isQueued(q.state));
   const holding = queue.filter((q) => q.id !== selfId && q.state === 'holding');
-  const seen = `${ahead.length} writer run(s) queued ahead (${describe(ahead)}); holding the group: ${describe(holding)}`;
-  if (ahead.length < maxQueued) return { admit: true, level: 'notice', ahead, message: `${workflow}: joining the ${WRITER_GROUP} group: ${seen}` };
+  const seen = `${ahead.length} writer run(s) queued ahead (${describe(ahead)}); holding the group: ${describe(holding)}${truncated ? '; more open runs than were read' : ''}`;
+  if (ahead.length < maxQueued && !truncated) return { admit: true, level: 'notice', ahead, message: `${workflow}: joining the ${WRITER_GROUP} group: ${seen}` };
   if (force) {
     return { admit: true, level: 'warning', ahead, message: `${workflow}: force=true, joining the ${WRITER_GROUP} group although ${seen} (the bound is ${maxQueued}): the live feed's aggregate waits behind them` };
   }
@@ -155,7 +180,7 @@ export function decideGate({ queue, selfId, force = false, retried = false, work
     admit: false,
     level: retried ? 'warning' : 'error',
     ahead,
-    message: `${workflow}: not joining the ${WRITER_GROUP} group: ${seen}, at the bound of ${maxQueued}; every aggregate run (the live feed) would wait behind them; ${how}`,
+    message: `${workflow}: not joining the ${WRITER_GROUP} group: ${seen}${ahead.length < maxQueued ? '' : `, at the bound of ${maxQueued}`}; every aggregate run (the live feed) would wait behind them; ${how}`,
   };
 }
 
@@ -168,14 +193,16 @@ export function decideGate({ queue, selfId, force = false, retried = false, work
  * the history a second time; and once the revert to phase 3a is merged on top, the run after it fails closed. Disabling
  * a workflow does not cancel its runs already queued, hence the queue. Other writers are no harm: they run after this
  * job's push, on the re-tracked branch, and none of them makes the transition (only aggregate's commit step stages it).
+ * A queue that was not read to its end (`truncated`) may hold one: refused.
  */
-export function decideRetrack({ workflowState, queue }) {
+export function decideRetrack({ workflowState, queue, truncated = false }) {
   const problems = [];
   if (workflowState !== 'disabled_manually') {
     problems.push(`aggregate.yml is ${workflowState ? `\`${workflowState}\`` : 'of unknown state'}, not disabled_manually: gh workflow disable aggregate.yml first`);
   }
   const left = (queue ?? []).filter((q) => q.workflow === 'aggregate.yml' && q.state !== 'stale' && q.state !== 'refused');
   if (left.length) problems.push(`aggregate run(s) still in the writer queue (${describe(left)}): cancel them, or wait until \`writer-queue.mjs status\` lists none`);
+  if (truncated) problems.push('the writer queue holds more open runs than were read: dispatch it again once it has drained');
   return { ok: problems.length === 0, problems };
 }
 
@@ -205,28 +232,75 @@ async function getJson(path, { token, fetchImpl, sleep }) {
   throw new Error(`GET ${path}: ${last}`);
 }
 
+/** The unfinished runs of one status: its first page; when that is not all of them, the pages of each trusted event too
+ *  (MAX_EVENT_PAGES), which runs of other events cannot fill. `truncated`: there are more than were read. */
+async function openRuns(repo, status, opts) {
+  const page = async (query) => {
+    const path = `/repos/${repo}/actions/runs?status=${status}${query}`;
+    const body = await getJson(path, opts);
+    if (!Array.isArray(body?.workflow_runs)) throw new Error(`GET ${path}: no runs list in the answer`);
+    return { list: body.workflow_runs, total: typeof body.total_count === 'number' ? body.total_count : null };
+  };
+  const more = ({ list, total }, read) => (total === null ? list.length >= PER_PAGE : total > read);
+  const first = await page(`&per_page=${PER_PAGE}`);
+  const runs = [...first.list];
+  let truncated = false;
+  if (more(first, runs.length)) {
+    for (const event of TRUSTED_EVENTS) {
+      let read = 0;
+      for (let n = 1; ; n++) {
+        const next = await page(`&event=${event}&per_page=${PER_PAGE}&page=${n}`);
+        runs.push(...next.list);
+        read += next.list.length;
+        if (!more(next, read)) break;
+        if (n >= MAX_EVENT_PAGES || next.list.length === 0) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+  }
+  return { runs, truncated };
+}
+
 /**
- * Read the queue: every unfinished run of the repository (one listing per open status), then the jobs of each writer
- * run that is not a ghost. Throws when any read fails (the gate fails closed; health leaves the key unjudged).
+ * Read the queue: the unfinished runs of the repository (openRuns, per open status), then the jobs of each writer run
+ * that is not a ghost, the oldest MAX_RUNS_JUDGED of them. `foreign`: the writer-named runs left out (ownRepoRun).
+ * `truncated`: the limits left runs out, so `queue` is a part of it. Throws when any read fails (the gate fails closed;
+ * health leaves the key unjudged).
  */
 export async function readQueue({ repo, token, nowMs = Date.now(), fetchImpl = globalThis.fetch, sleep = sleepMs }) {
   const opts = { token, fetchImpl, sleep };
   const runs = new Map();
+  const foreign = new Map();
+  let truncated = false;
   for (const status of OPEN_RUN_STATUSES) {
-    const page = await getJson(`/repos/${repo}/actions/runs?status=${status}&per_page=100`, opts);
-    for (const run of Array.isArray(page?.workflow_runs) ? page.workflow_runs : []) if (workflowOf(run)) runs.set(run.id, run);
+    const read = await openRuns(repo, status, opts);
+    if (read.truncated) truncated = true;
+    for (const run of read.runs) {
+      const workflow = workflowOf(run);
+      if (!workflow) continue;
+      if (ownRepoRun(run)) runs.set(run.id, run);
+      else foreign.set(run.id, { id: run.id, workflow, event: run.event ?? null });
+    }
   }
   const entries = [];
-  for (const run of runs.values()) {
+  let judged = 0;
+  for (const run of [...runs.values()].sort((a, b) => a.id - b.id)) {
     const state = classifyRun(run, [], nowMs);
     if (state === 'stale' || state === 'done') {
       entries.push({ run, jobs: [] });
       continue;
     }
+    if (judged >= MAX_RUNS_JUDGED) {
+      truncated = true;
+      continue;
+    }
+    judged++;
     const page = await getJson(`/repos/${repo}/actions/runs/${encodeURIComponent(run.id)}/jobs?filter=latest&per_page=100`, opts);
     entries.push({ run, jobs: Array.isArray(page?.jobs) ? page.jobs : [] });
   }
-  return queueOf(entries, nowMs);
+  return { queue: queueOf(entries, nowMs), truncated, foreign: [...foreign.values()] };
 }
 
 const truthy = (v) => String(v ?? '').trim().toLowerCase() === 'true' || String(v ?? '').trim() === '1';
@@ -240,20 +314,25 @@ export async function run({ argv = process.argv.slice(2), env = process.env, now
     log('::error::writer-queue: usage `writer-queue.mjs gate|status|retrack-check` with GH_TOKEN and GITHUB_REPOSITORY set');
     return 3;
   }
+  const logQueue = ({ queue, truncated, foreign }, also = '') => {
+    log(`writer queue: ${describe(queue)}${truncated ? ' (and more open runs than were read)' : ''}${also}`);
+    const left = describeForeign(foreign);
+    if (left) log(`writer queue: ${left}`);
+  };
   if (cmd === 'retrack-check') {
     // Fails closed: a state or a queue that cannot be read refuses the re-track (run it again).
     let workflowState;
-    let queue;
+    let read;
     try {
       const wf = await getJson(`/repos/${repo}/actions/workflows/aggregate.yml`, { token, fetchImpl, sleep });
       workflowState = typeof wf?.state === 'string' ? wf.state : null;
-      queue = await readQueue({ repo, token, nowMs, fetchImpl, sleep });
+      read = await readQueue({ repo, token, nowMs, fetchImpl, sleep });
     } catch (e) {
       log(`::error::writer-queue: the re-track's preconditions could not be read (${e instanceof Error ? e.message : String(e)}): not re-tracking; dispatch it again`);
       return 1;
     }
-    const d = decideRetrack({ workflowState, queue });
-    log(`writer queue: ${describe(queue)}; aggregate.yml: ${workflowState ?? '?'}`);
+    const d = decideRetrack({ workflowState, queue: read.queue, truncated: read.truncated });
+    logQueue(read, `; aggregate.yml: ${workflowState ?? '?'}`);
     if (!d.ok) {
       log(`::error::retrack refused (APIs.md "Rollback after 3b", steps 1 and 2): ${d.problems.join('; ')}`);
       return 1;
@@ -267,9 +346,9 @@ export async function run({ argv = process.argv.slice(2), env = process.env, now
     return 3;
   }
   const force = truthy(env.FORCE);
-  let queue;
+  let read;
   try {
-    queue = await readQueue({ repo, token, nowMs, fetchImpl, sleep });
+    read = await readQueue({ repo, token, nowMs, fetchImpl, sleep });
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     if (cmd === 'gate' && force) {
@@ -281,13 +360,10 @@ export async function run({ argv = process.argv.slice(2), env = process.env, now
     if (cmd === 'gate' && env.GITHUB_OUTPUT) appendOutput(env.GITHUB_OUTPUT, 'admit=false\n');
     return 1;
   }
-  if (cmd === 'status') {
-    log(`writer queue: ${describe(queue)}`);
-    return 0;
-  }
+  logQueue(read);
+  if (cmd === 'status') return 0;
   const selfId = Number(env.GITHUB_RUN_ID);
-  const d = decideGate({ queue, selfId, force, retried: truthy(env.RETRIED), workflow });
-  log(`writer queue: ${describe(queue)}`);
+  const d = decideGate({ queue: read.queue, truncated: read.truncated, selfId, force, retried: truthy(env.RETRIED), workflow });
   log(d.level === 'notice' ? d.message : `::${d.level}::${d.message}`);
   if (env.GITHUB_OUTPUT) appendOutput(env.GITHUB_OUTPUT, `admit=${d.admit}\n`);
   return d.admit || d.level === 'warning' ? 0 : 1;

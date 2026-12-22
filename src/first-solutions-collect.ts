@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { findTrustedArtifacts } from '../scripts/lib/trusted-runs.mjs';
 import { extractTarball } from './archive-io.js';
 import { eventDayKey, loadEventMap } from './bitemporal.js';
 import { EVENT_MAP_HORIZON_DAYS, REPO, dataPaths, envNumber } from './config.js';
@@ -34,8 +35,8 @@ import {
   parseGeonetHistory,
   parseQuakemlAllOrigins,
 } from './first-solutions.js';
-import { gh, ghRetry, ghRetryNet, sleepMs } from './gh.js';
-import { GitHubStore } from './history-store.js';
+import { gh, ghApiJson, ghRetry, ghRetryNet, sleepMs } from './gh.js';
+import { type AssetInfo, GitHubStore } from './history-store.js';
 import { partitionTexts } from './live-baseline.js';
 import { FROZEN_AFTER_DAYS, PAGES_PARTITION_GRACE_DAYS, dayPartitionFile, frozenBefore, loadPartitionFormat } from './partitions.js';
 import { isoFromMs } from './util.js';
@@ -594,6 +595,7 @@ export interface ChunkLine {
 }
 
 export const releaseTag = (month: string): string => `first-solutions-${month}`;
+const chunkAsset = (source: string, month: string, run: string): string => `fs-${source}-${month}-${run}.ndjson.gz`;
 
 /** Group a lane's records into chunks, one per event month: gzip NDJSON, records in (day, id) order. */
 export function buildChunks(provider: string, records: FirstSolutionRecord[], run: string): Array<{ line: ChunkLine; body: Buffer }> {
@@ -612,7 +614,7 @@ export function buildChunks(provider: string, records: FirstSolutionRecord[], ru
         source: provider,
         month,
         tag: null,
-        asset: `fs-${provider}-${month}-${run}.ndjson.gz`,
+        asset: chunkAsset(provider, month, run),
         records: recs.length,
         bytes: body.length,
         sha256: createHash('sha256').update(body).digest('hex'),
@@ -668,15 +670,108 @@ export interface RunOutput {
   summary: { run?: string; uploaded?: boolean };
 }
 
+/** The files of a `first-solutions-out` artifact this collector takes over, each with the most it reads of it. On
+ *  2026-12-22 `data` held a 116 KB cursor and a 1.6 MB chunk list, which grows by up to about 0.6 MB a month. */
+export const ADOPTED_FILE_CAPS = {
+  'cursor.json': 4 * 2 ** 20,
+  'chunks.ndjson': 48 * 2 ** 20,
+  'base.json': 64 * 1024,
+  'summary.json': 2 ** 20,
+} as const;
+/** first-solutions.yml keeps the artifact this many days. */
+export const ADOPT_RETENTION_DAYS = 7;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isCount = (v: unknown): boolean => Number.isSafeInteger(v) && (v as number) >= 0;
+const isText = (max: number) => (v: unknown): boolean => typeof v === 'string' && v.length <= max;
+const isInstant = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(v) && !Number.isNaN(Date.parse(v));
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+const RUN = /^(r\d{1,20}-\d{1,6}|local-\d{8}T\d{6})$/;
+/** `invalid`: the output is not one this collector writes, which is worth a warning; the other reasons are everyday. */
+export type AdoptVerdict = { added: ChunkLine[] } | { reason: string; invalid?: true };
+type Checks<T> = { [K in keyof Required<T>]: (v: unknown) => boolean };
+
+/** The first field of `o` that `checks` does not know or refuses, else the first of `needed` that is missing, or null. */
+function badField<T>(o: Record<string, unknown>, checks: Checks<T>, needed: readonly (keyof T & string)[]): string | null {
+  for (const [k, v] of Object.entries(o)) if (!Object.hasOwn(checks, k) || !checks[k as keyof T](v)) return k.slice(0, 40);
+  return needed.find((k) => !Object.hasOwn(o, k)) ?? null;
+}
+
+/**
+ * Whether an earlier run's cursor and the chunk lines it added have the shape this collector writes: known sources,
+ * known fields (Checks makes the type check fail when SourceCursor or ChunkLine gains one), real days that are not in the
+ * future, chunks named as buildChunks names them. Returns the added lines, or why not.
+ */
+export function validateAdoptedOutput(cursorText: string, addedText: string, nowMs: number): AdoptVerdict {
+  const invalid = (reason: string): AdoptVerdict => ({ reason, invalid: true });
+  const today = eventDayKey(nowMs);
+  const isDay = (v: unknown): v is string => {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+    const ms = Date.parse(`${v}T00:00:00Z`);
+    return !Number.isNaN(ms) && eventDayKey(ms) === v && v <= today;
+  };
+  const isSource = (v: unknown): boolean => HISTORY_SOURCES.some((s) => s.provider === v);
+  const isRange = (v: unknown): v is [string, string] => Array.isArray(v) && v.length === 2 && isDay(v[0]) && isDay(v[1]) && v[0] <= v[1];
+  const pending: Checks<NonNullable<SourceCursor['pending']>> = { day: isDay, offset: isCount, empty: isCount, tooLarge: isCount, tooLargeId: isText(200) };
+  const file: Checks<FirstSolutionsCursor> = { schema: (v) => v === 1, sources: isObj };
+  const source: Checks<SourceCursor> = {
+    done: (v) => Array.isArray(v) && v.every((r, i) => isRange(r) && (i === 0 || (v[i - 1] as [string, string])[1] < r[0])),
+    pending: (v) => isObj(v) && badField(v, pending, ['day', 'offset']) === null,
+    contentDay: isDay,
+    failures: isCount,
+    lastError: isText(300),
+    failingSince: isInstant,
+    deep: (v) => isObj(v) && Object.entries(v).every(([month, key]) => MONTH.test(month) && isDay(`${month}-01`) && isText(2_000)(key)),
+    requests: isCount,
+    records: isCount,
+    lastRun: isInstant,
+  };
+  const line: Checks<ChunkLine> = {
+    source: isSource,
+    month: (v) => typeof v === 'string' && MONTH.test(v),
+    tag: (v) => v === null || isText(40)(v),
+    asset: isText(120),
+    records: isCount,
+    bytes: isCount,
+    sha256: (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v),
+    days: isRange,
+    run: (v) => typeof v === 'string' && RUN.test(v),
+    collected: isInstant,
+  };
+  try {
+    const cursor = JSON.parse(cursorText) as unknown;
+    const badFile = isObj(cursor) ? badField(cursor, file, ['schema', 'sources']) : 'not an object';
+    if (badFile) return invalid(`its cursor is not valid: ${badFile}`);
+    for (const [provider, cur] of Object.entries((cursor as FirstSolutionsCursor).sources)) {
+      if (!isSource(provider)) return invalid(`its cursor names an unknown source: ${provider.slice(0, 40)}`);
+      const bad = isObj(cur) ? badField(cur, source, ['done', 'failures', 'requests', 'records']) : 'not an object';
+      if (bad) return invalid(`its cursor of ${provider} is not valid: ${bad}`);
+    }
+    const added: ChunkLine[] = [];
+    for (const text of addedText.split('\n').filter((l) => l.trim())) {
+      const l = JSON.parse(text) as unknown;
+      const bad = isObj(l) ? badField(l, line, Object.keys(line) as (keyof ChunkLine)[]) : 'not an object';
+      if (bad) return invalid(`a chunk line is not valid: ${bad}`);
+      const c = l as ChunkLine;
+      if (c.tag !== releaseTag(c.month)) return invalid('a chunk line names no Release asset');
+      if (c.asset !== chunkAsset(c.source, c.month, c.run) || !c.days.every((d) => d.startsWith(c.month))) return invalid('a chunk line does not match its asset');
+      added.push(c);
+    }
+    return { added };
+  } catch (err) {
+    return invalid(`its output does not parse: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /**
  * Whether an earlier run's output can be taken over as this run's starting point. A commit job waiting for the writer
  * lock is cancelled when another writer queues behind it (GitHub keeps one pending job per group; run 36909538501 on
  * 2026-10-01 lost its commit that way, 41 uploaded chunks and half an hour of requests unlisted). Its output is still
  * valid when it was uploaded and built on exactly the cursor and chunk list `data` holds now: then its commit never
- * landed and nothing else did, and its chunk list is the current one with lines added. Returns the added lines, or
- * why not.
+ * landed and nothing else did, and its chunk list is the current one with lines added. What it adds has to pass
+ * validateAdoptedOutput. Returns the added lines, or why not.
  */
-export function adoptable(prev: RunOutput, now: { cursorText: string | null; chunksText: string | null }): { added: ChunkLine[] } | { reason: string } {
+export function adoptable(prev: RunOutput, now: { cursorText: string | null; chunksText: string | null }, nowMs: number = Date.now()): AdoptVerdict {
   if (prev.summary.uploaded !== true) return { reason: 'it uploaded nothing' };
   if (prev.base.cursor_sha256 !== sha256Of(now.cursorText) || prev.base.chunks_sha256 !== sha256Of(now.chunksText)) {
     return { reason: 'it was built on another cursor or chunk list than data holds now (its commit landed, or a later one did)' };
@@ -684,48 +779,72 @@ export function adoptable(prev: RunOutput, now: { cursorText: string | null; chu
   const have = now.chunksText ?? '';
   if (!prev.chunksText.startsWith(have)) return { reason: 'its chunk list does not extend the current one' };
   if (prev.chunksText === have && prev.cursorText === (now.cursorText ?? '')) return { reason: 'it changed nothing' };
-  let added: ChunkLine[];
-  try {
-    JSON.parse(prev.cursorText);
-    added = prev.chunksText
-      .slice(have.length)
-      .split('\n')
-      .filter((l) => l.trim())
-      .map((l) => JSON.parse(l) as ChunkLine);
-  } catch (err) {
-    return { reason: `its output does not parse: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (added.some((l) => !l.tag || !l.asset || l.tag !== releaseTag(l.month))) return { reason: 'a chunk line names no Release asset' };
-  return { added };
+  return validateAdoptedOutput(prev.cursorText, prev.chunksText.slice(have.length), nowMs);
 }
 
-/** The newest earlier run that left a `first-solutions-out` artifact, when its output is adoptable and every chunk it
- *  added is in its Release with the listed size. Read only; any failure means no adoption. */
-function adoptEarlierRun(now: { cursorText: string | null; chunksText: string | null }): { run: string; cursorText: string; chunksText: string; added: ChunkLine[] } | null {
+/** What adoptEarlierRun reads from GitHub. */
+export interface AdoptIo {
+  /** GitHub's parsed JSON for an API path; throws when it cannot be read. */
+  json(path: string): Promise<unknown>;
+  /** Unpack the run's `first-solutions-out` artifact into `dir`. */
+  download(runId: number, dir: string): void;
+  /** The assets of a Release. */
+  assets(tag: string): AssetInfo[];
+}
+
+const ghAdoptIo = (): AdoptIo => {
+  const store = new GitHubStore();
+  return {
+    json: ghApiJson,
+    download: (runId, dir) => void gh(['run', 'download', String(runId), '-R', REPO, '-n', 'first-solutions-out', '-D', dir]),
+    assets: (tag) => store.list(tag),
+  };
+};
+
+/** The newest earlier run of first-solutions.yml on `main` (scripts/lib/trusted-runs.mjs) that left a
+ *  `first-solutions-out` artifact, when its output is adoptable and every chunk it added is in its Release with the
+ *  listed size. Read only; any failure, and a search its bounds cut short, means no adoption. */
+export async function adoptEarlierRun(
+  now: { cursorText: string | null; chunksText: string | null },
+  io: AdoptIo = ghAdoptIo(),
+  nowMs: number = Date.now(),
+): Promise<{ run: string; cursorText: string; chunksText: string; added: ChunkLine[] } | null> {
   const staging = mkdtempSync(join(tmpdir(), 'efd-fs-adopt-'));
   try {
-    // Newest first. This run's own artifact does not exist yet; on a re-run of the whole run it is the first attempt's,
-    // which is exactly the output to take over.
-    const artifacts = JSON.parse(
-      ghRetryNet(['api', `repos/${REPO}/actions/artifacts?name=first-solutions-out&per_page=5`, '--jq', '[.artifacts[] | {run: .workflow_run.id, expired}]']),
-    ) as Array<{ run: number; expired: boolean }>;
-    const newest = artifacts[0];
-    if (!newest || newest.expired) return null;
-    gh(['run', 'download', String(newest.run), '-R', REPO, '-n', 'first-solutions-out', '-D', staging]);
-    const read = (f: string): string | null => readOr(join(staging, f));
+    // This run's own artifact does not exist yet; on a re-run of the whole run it is the first attempt's, which is
+    // exactly the output to take over.
+    const search = await findTrustedArtifacts({
+      get: (path) => io.json(path),
+      repo: REPO,
+      name: 'first-solutions-out',
+      workflows: ['first-solutions.yml'],
+      sinceMs: nowMs - ADOPT_RETENTION_DAYS * DAY,
+    });
+    const [newest] = search.artifacts;
+    if (!newest) {
+      if (search.complete) console.log('first-solutions: no earlier run left an output to take over');
+      else console.log(`::warning::first-solutions: could not look for an earlier run to take over: ${search.message}`);
+      return null;
+    }
+    io.download(newest.runId, staging);
+    const read = (f: keyof typeof ADOPTED_FILE_CAPS): string | null => {
+      const file = join(staging, f);
+      const size = existsSync(file) ? statSync(file).size : 0;
+      if (size > ADOPTED_FILE_CAPS[f]) throw new Error(`${f} of run ${newest.runId} has ${size} bytes, over ${ADOPTED_FILE_CAPS[f]}`);
+      return readOr(file);
+    };
     const [cursorText, chunksText, baseText, summaryText] = [read('cursor.json'), read('chunks.ndjson'), read('base.json'), read('summary.json')];
     if (cursorText == null || chunksText == null || baseText == null || summaryText == null) return null;
     const prev: RunOutput = { cursorText, chunksText, base: JSON.parse(baseText) as RunOutput['base'], summary: JSON.parse(summaryText) as RunOutput['summary'] };
-    const name = prev.summary.run ?? `r${newest.run}`;
-    const verdict = adoptable(prev, now);
+    const name = typeof prev.summary.run === 'string' && RUN.test(prev.summary.run) ? prev.summary.run : `r${newest.runId}`;
+    const verdict = adoptable(prev, now, nowMs);
     if ('reason' in verdict) {
-      console.log(`first-solutions: nothing to take over from run ${name}: ${verdict.reason}`);
+      console.log(`${verdict.invalid ? '::warning::' : ''}first-solutions: nothing to take over from run ${name}: ${verdict.reason.replace(/\s+/g, ' ').slice(0, 300)}`);
       return null;
     }
-    const store = new GitHubStore();
-    const listed = new Map<string, Map<string, { size: number; state: string }>>();
+    const listed = new Map<string, Map<string, AssetInfo>>();
     for (const l of verdict.added) {
-      const assets = listed.get(l.tag!) ?? listed.set(l.tag!, new Map(store.list(l.tag!).map((a) => [a.name, a]))).get(l.tag!)!;
+      const assets = listed.get(l.tag!) ?? listed.set(l.tag!, new Map(io.assets(l.tag!).map((a) => [a.name, a]))).get(l.tag!)!;
       const a = assets.get(l.asset);
       if (!a || a.size !== l.bytes || a.state !== 'uploaded') {
         console.log(`::warning::first-solutions: run ${name} is not taken over: ${l.tag}/${l.asset} is not in its Release with ${l.bytes} bytes`);
@@ -793,7 +912,7 @@ async function main(): Promise<void> {
   // An uploading run first takes over an earlier run whose commit never landed (FIRST_SOLUTIONS_ADOPT=1 / 0 forces or
   // forbids the look, which only reads). What this run writes is then that run's work plus its own.
   const adopt = process.env.FIRST_SOLUTIONS_ADOPT ? process.env.FIRST_SOLUTIONS_ADOPT === '1' : upload;
-  const adopted = adopt ? adoptEarlierRun({ cursorText, chunksText }) : null;
+  const adopted = adopt ? await adoptEarlierRun({ cursorText, chunksText }) : null;
   if (adopted) {
     console.log(`first-solutions: taking over run ${adopted.run}, whose commit never landed: ${adopted.added.length} chunk(s), ${adopted.added.reduce((n, l) => n + l.records, 0)} record(s) already uploaded`);
   }

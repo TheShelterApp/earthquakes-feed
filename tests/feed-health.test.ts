@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 import {
+  capMarker,
   classifyFailure,
   collect,
   decodeManifestV2,
@@ -16,7 +17,6 @@ import {
   evaluateStats,
   evaluateRepoGrowth,
   evaluateStateBackup,
-  trustedRun,
   evaluateStateBudget,
   evaluateStateQuota,
   quotaOf,
@@ -30,9 +30,9 @@ import {
   main,
   MANIFEST_V1_URL,
   MANIFEST_V2_URL,
+  MARKER_MAX_CHARS,
   parseArgs,
   parseMarker,
-  pickMarkerArtifact,
   readManifestV1,
   readZipEntries,
   readStatsConfig,
@@ -50,9 +50,11 @@ import {
   type WalkRead,
 } from '../scripts/feed-health.mjs';
 import { mayTurnRed, parseFindingsDocument, RULES, type Finding } from '../scripts/lib/findings.mjs';
+import { trustedRun } from '../scripts/lib/trusted-runs.mjs';
 import { breakerPlan } from '../src/breaker.js';
 import { loadRegistry } from '../src/providers.js';
 import { enrichStatusV2 } from '../src/status-v2.js';
+import { FakeGitHub } from './fixtures/github-runs.js';
 
 // The feed health evaluator (scripts/feed-health.mjs, the `feed` job of .github/workflows/health.yml): the findings of
 // the "[health] feed" board (alerting plan of 2026-10-22, section 3b). The cases of tests/health-check.test.ts (the
@@ -746,16 +748,17 @@ test('evaluateWalks: a one-off block clears with the walk\'s next run (its "#" m
   assert.equal(open, 49);
 });
 
-test('pickMarkerArtifact: the newest non-expired artifact of that name; none; a body without a list throws', () => {
-  const name = 'walk-blocked-history';
-  const art = (id: number, createdAgoH: number, extra: Record<string, unknown> = {}) => ({ id, name, expired: false, created_at: ISO(NOW - createdAgoH * HOUR), workflow_run: { id: id * 10 }, ...extra });
-  assert.deepEqual(pickMarkerArtifact({ artifacts: [art(1, 30), art(2, 2), art(3, 5)] }, name), { id: 2, createdAtMs: NOW - 2 * HOUR, runId: 20 });
-  assert.deepEqual(pickMarkerArtifact({ artifacts: [art(1, 30), art(2, 2, { expired: true })] }, name), { id: 1, createdAtMs: NOW - 30 * HOUR, runId: 10 });
-  assert.equal(pickMarkerArtifact({ artifacts: [art(2, 2, { expired: true })] }, name), null);
-  assert.equal(pickMarkerArtifact({ artifacts: [art(2, 2, { name: 'walk-blocked-history-2' })] }, name), null);
-  assert.equal(pickMarkerArtifact({ total_count: 0, artifacts: [] }, name), null);
-  assert.deepEqual(pickMarkerArtifact({ artifacts: [art(4, 1, { workflow_run: null })] }, name), { id: 4, createdAtMs: NOW - HOUR, runId: null });
-  assert.throws(() => pickMarkerArtifact({ message: 'Server Error' }, name), /no artifacts list/);
+test('capMarker: a marker is read up to 2,000 characters, cut at the end of a line; what a longer one does not name stays unjudged', () => {
+  assert.equal(MARKER_MAX_CHARS, 2_000);
+  assert.deepEqual(capMarker('history: tmd stalled\n'), { text: 'history: tmd stalled\n', cut: false });
+  assert.deepEqual(capMarker('x'.repeat(2_000)), { text: 'x'.repeat(2_000), cut: false });
+  assert.deepEqual(capMarker('x'.repeat(2_001)), { text: 'x'.repeat(2_000), cut: true }, 'one line without an end');
+  const line = `history: tmd ${'z'.repeat(1_500)}\n`;
+  const capped = capMarker(`${line}history: usgs ${'z'.repeat(1_500)}\nhistory: emsc stalled\n`);
+  assert.deepEqual(capped, { text: line.trimEnd(), cut: true });
+  const r = evaluateWalks([{ workflow: 'history', ok: true, marker: { createdAtMs: MARKER_AT, runId: 1, ...capped } }], NOW, IDS);
+  assert.deepEqual([keys(r.findings), r.unjudged], [['walks:history:tmd'], ['walks:history:*']]);
+  assert.match(r.notes.join(), /walks: history: the marker of .* is over 2000 characters: the rest was not read/);
 });
 
 test('readZipEntries: fflate zips, deflated and stored, both read; refuses no zip, too many entries, too large an entry, a lying size', () => {
@@ -866,7 +869,7 @@ function stub(routes: Array<[string | RegExp, (url: string, n: number) => Respon
 }
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const API_REPO = `${GITHUB_API}/repos/${REPO}`;
-const listing = (workflow: string) => `${API_REPO}/actions/artifacts?name=walk-blocked-${workflow}&per_page=10`;
+const listing = (workflow: string) => `${API_REPO}/actions/artifacts?name=walk-blocked-${workflow}&per_page=100&page=1`;
 
 /** A clock that `sleep` advances, so a 60 s re-read moves time like the real one. */
 function clock(start = NOW) {
@@ -905,6 +908,11 @@ const trustedRunJson = (id: number, file: string, over: Record<string, unknown> 
   head_repository: { id: REPO_ID },
   ...over,
 });
+
+/** The run behind an artifact, as a listing entry names it: on this repository's main. */
+const onMain = (id: number) => ({ id, repository_id: REPO_ID, head_repository_id: REPO_ID, head_branch: 'main' });
+/** The route of a run that is a dispatched run of `file` on main. */
+const runRoute = (id: number, file: string): [string, () => Response] => [`${API_REPO}/actions/runs/${id}`, () => json(trustedRunJson(id, file, { event: 'workflow_dispatch' }))];
 
 /** Healthy state-store markers as GitHub lists and zips them. */
 function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | null; backupNewest?: string | null } = {}): Array<[string | RegExp, (url: string, n: number) => Response]> {
@@ -1008,13 +1016,15 @@ test('collect: manifests use 4 tries 3 s apart; a 404 or a garbage v2 payload is
 
 test('collect: walk markers: the newest artifact under 26 h is downloaded and read; older or expired ones are not; failures leave the walk unjudged', async () => {
   const marker = 'first-solutions emsc: 30 failed runs in a row since 2026-10-20T10:00:00.000Z: HTTP 503\n';
-  const artifact = (id: number, agoMs: number, extra: Record<string, unknown> = {}) => ({ id, name: '', expired: false, created_at: ISO(NOW - agoMs), workflow_run: { id: 900 + id }, ...extra });
+  const artifact = (id: number, agoMs: number, extra: Record<string, unknown> = {}) => ({ id, name: '', expired: false, created_at: ISO(NOW - agoMs), workflow_run: onMain(900 + id), ...extra });
   const c = clock();
   const w = world([
     [listing('first-solutions'), () => json({ total_count: 2, artifacts: [{ ...artifact(11, 2 * HOUR), name: 'walk-blocked-first-solutions' }, { ...artifact(10, 30 * HOUR), name: 'walk-blocked-first-solutions' }] })],
     [`${API_REPO}/actions/artifacts/11/zip`, () => new Response(zipSync({ 'blocked.txt': strToU8(marker) }))],
+    runRoute(911, 'first-solutions.yml'),
     [listing('backfill'), () => json({ total_count: 1, artifacts: [{ ...artifact(20, 27 * HOUR), name: 'walk-blocked-backfill' }] })],
-    [listing('archive'), () => json({ total_count: 2, artifacts: [{ ...artifact(31, HOUR, { expired: true }), name: 'walk-blocked-archive' }] })],
+    runRoute(920, 'backfill.yml'),
+    [listing('archive'), () => json({ total_count: 1, artifacts: [{ ...artifact(31, HOUR, { expired: true }), name: 'walk-blocked-archive' }] })],
     [listing('history'), () => new Response('oops', { status: 500 })],
   ]);
   const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep }));
@@ -1032,7 +1042,9 @@ test('collect: walk markers: the newest artifact under 26 h is downloaded and re
   const w2 = world([
     [listing('history'), () => json({ artifacts: [{ ...artifact(40, HOUR), name: 'walk-blocked-history' }] })],
     [`${API_REPO}/actions/artifacts/40/zip`, () => new Response(zipSync({ 'history-blocked.txt': [strToU8('history: no progress for 24 run(s)\n'), { level: 0 }] }))],
+    runRoute(940, 'history.yml'),
     [listing('archive'), () => json({ artifacts: [{ ...artifact(41, HOUR), name: 'walk-blocked-archive' }] })],
+    runRoute(941, 'archive.yml'),
     [`${API_REPO}/actions/artifacts/41/zip`, () => new Response('<html>not a zip</html>')],
   ]);
   const r2 = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w2.fetchImpl, now: c2.now, sleep: c2.sleep }));
@@ -1040,6 +1052,71 @@ test('collect: walk markers: the newest artifact under 26 h is downloaded and re
   assert.deepEqual(byKey(r2.findings)['watcher:feed-github']!.members, ['walks:archive']);
   assert.deepEqual(r2.unjudged, ['walks:archive:*']);
   assert.match(r2.notes.join('\n'), /artifact 41 of walk-blocked-archive: not a readable zip \(not a zip/);
+});
+
+/** The world with the walk markers' reads answered by `gh` (the zip of artifact N holds `texts[N]`). */
+function walkWorld(gh: FakeGitHub, texts: Record<number, string>) {
+  return world([
+    [/\/actions\/(?:artifacts\?name=walk-blocked-|workflows\/|runs\/\d{6}(?:$|\/))/, async (url) => {
+      try {
+        return json(await gh.get(url.slice(GITHUB_API.length)));
+      } catch {
+        return json({ message: 'Server Error' }, 500);
+      }
+    }],
+    [/\/actions\/artifacts\/\d{1,2}\/zip$/, (url) => new Response(zipSync({ 'blocked.txt': strToU8(texts[Number(/(\d+)\/zip$/.exec(url)![1])]!) }))],
+  ]);
+}
+
+test('collect: a walk marker counts only from a run of that walk\'s own workflow file on main; newer ones of other runs neither open nor clear a row', async () => {
+  const judge = async (gh: FakeGitHub, texts: Record<number, string>) => {
+    const c = clock();
+    const w = walkWorld(gh, texts);
+    const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep }));
+    return { r, zips: w.calls.flatMap((x) => /\/artifacts\/(\d{1,2})\/zip$/.exec(x.url)?.[1] ?? []) };
+  };
+  const name = 'walk-blocked-history';
+  const others: Array<[string, (gh: FakeGitHub) => void]> = [
+    ['a fork', (gh) => gh.crowd(name, 'history.yml', 1, NOW - HOUR)],
+    ['a pull request of this repository', (gh) => void gh.artifact(name, gh.run(100_002, 'history.yml', NOW - HOUR, { event: 'pull_request' }))],
+    ['another branch', (gh) => void gh.artifact(name, gh.run(100_002, 'history.yml', NOW - HOUR, { head_branch: 'feature' }))],
+    ['another workflow', (gh) => void gh.artifact(name, gh.run(100_002, 'validate.yml', NOW - HOUR))],
+    ['no run', (gh) => void gh.artifact(name, gh.run(100_002, 'history.yml', NOW - HOUR), { workflow_run: null })],
+    ['a crowd past the first pages', (gh) => gh.crowd(name, 'history.yml', 250, NOW - 5 * HOUR)],
+    ['a crowd past every page', (gh) => gh.crowd(name, 'history.yml', 1_001, NOW - 20 * HOUR)],
+  ];
+  for (const [what, add] of others) {
+    const blocked = new FakeGitHub();
+    blocked.artifact(name, blocked.run(100_001, 'history.yml', NOW - 21 * HOUR));
+    add(blocked);
+    const standing = await judge(blocked, { 1: 'history: tmd stalled\n', 2: '# nothing blocked\n' });
+    assert.deepEqual([keys(standing.r.findings), standing.r.unjudged, standing.zips], [['walks:history:tmd'], [], ['1']], `${what}: the row stays`);
+    const alone = new FakeGitHub();
+    add(alone);
+    const none = await judge(alone, { 1: 'history: usgs stalled\n' });
+    assert.deepEqual([none.r.findings, none.r.unjudged, none.zips], [[], [], []], `${what}: no row, and the walk is judged clear`);
+  }
+});
+
+test('collect: a walk marker search that fails or stays unsettled leaves the walk unjudged, never clear', async () => {
+  const judge = async (gh: FakeGitHub) => {
+    const c = clock();
+    return evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: walkWorld(gh, { 1: 'history: tmd stalled\n' }).fetchImpl, now: c.now, sleep: c.sleep }));
+  };
+  const name = 'walk-blocked-history';
+  const gh = new FakeGitHub();
+  gh.artifact(name, gh.run(100_001, 'history.yml', NOW - HOUR));
+  gh.fail = /\/runs\/100001$/;
+  const broken = await judge(gh);
+  assert.deepEqual([keys(broken.findings), broken.unjudged], [['watcher:feed-github'], ['walks:history:*']]);
+  assert.match(broken.notes.join('\n'), /walks: history: marker unreadable \(the run of walk-blocked-history artifact 1: HTTP 500 after 3 attempt\(s\)\)/);
+  // Crowded past every page, and more own runs without a marker than the search reads.
+  const crowded = new FakeGitHub();
+  crowded.crowd(name, 'history.yml', 1_001, NOW - 20 * HOUR);
+  for (let i = 0; i < 41; i++) crowded.run(100_100 + i, 'history.yml', NOW - i * 10 * MIN);
+  const unsettled = await judge(crowded);
+  assert.deepEqual([keys(unsettled.findings), unsettled.unjudged], [['watcher:feed-github'], ['walks:history:*']]);
+  assert.match(unsettled.notes.join('\n'), /too many artifacts of other runs/);
 });
 
 test('main --findings: a healthy run writes a valid document and exits 0; only GitHub calls carry the token, and it is never logged', async () => {
@@ -1167,7 +1244,8 @@ test('main: in Actions, no GH_TOKEN or a failed created_at read is watcher:feed-
 test('main: the registry unreadable files marker lines by status.json\'s ids', async () => {
   const c = clock();
   const w = world([
-    [listing('history'), () => json({ artifacts: [{ id: 5, name: 'walk-blocked-history', expired: false, created_at: ISO(NOW - HOUR), workflow_run: { id: 6 } }] })],
+    [listing('history'), () => json({ artifacts: [{ id: 5, name: 'walk-blocked-history', expired: false, created_at: ISO(NOW - HOUR), workflow_run: onMain(6) }] })],
+    runRoute(6, 'history.yml'),
     [`${API_REPO}/actions/artifacts/5/zip`, () => new Response(zipSync({ 'history-blocked.txt': strToU8('history: tmd/2024-03 has failed 3 runs\n') }))],
   ]);
   const inputs = await collect({ env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep, readFile: () => { throw new Error('ENOENT'); } });

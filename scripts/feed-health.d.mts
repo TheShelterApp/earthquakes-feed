@@ -54,14 +54,16 @@ export function evaluateRepoSize(kb: unknown): Judged;
 /** Each non-empty line of a blocked marker, filed under the leftmost whole-word registry id, else 'run'. */
 export function parseMarker(text: string, ids: Iterable<string>): Array<{ source: string; line: string }>;
 
-/** The newest non-expired artifact named `name` of an artifacts listing; null when none; throws on a body without a list. */
-export function pickMarkerArtifact(listing: unknown, name: string): { id: number; createdAtMs: number; runId: number | null } | null;
+/** What is read of a walk's marker. */
+export const MARKER_MAX_CHARS: number;
+/** A marker's text up to MARKER_MAX_CHARS, cut at the end of a line; `cut`: something was left out. */
+export function capMarker(text: string): { text: string; cut: boolean };
 
-/** One walk's marker read: a failed read (listing or zip) leaves `walks:<workflow>:*` unjudged. */
+/** One walk's marker read: a failed or unsettled read (listing, run or zip) leaves `walks:<workflow>:*` unjudged. */
 export type WalkRead =
   | { workflow: string; ok: false; message: string }
   | { workflow: string; ok: true; marker: null }
-  | { workflow: string; ok: true; marker: { createdAtMs: number; runId: number | null; artifactId?: number; text: string } };
+  | { workflow: string; ok: true; marker: { createdAtMs: number; runId: number | null; artifactId?: number; text: string; cut?: boolean } };
 
 /** The writer queue as read: every unfinished writer run with its state (SHLTR-149). */
 export type WriterQueueRead = { ok: true; queue: QueueEntry[] } | { ok: false; message: string };
@@ -124,9 +126,7 @@ export interface RepoSample {
   kb: number;
 }
 
-export function pickArtifacts(listing: unknown, name: string, n: number): Array<{ id: number; createdAtMs: number; runId: number | null }>;
-/** Whether a workflow run may vouch for a state marker: one of `workflows`, on this repository's main, by schedule or dispatch. */
-export function trustedRun(run: unknown, workflows: readonly string[]): boolean;
+export function pickArtifacts(listing: unknown, name: string, n: number): Array<{ id: number; createdAtMs: number; runId: number }>;
 /** The state-step files of one marker artifact (hydrate, persist, and any file whose JSON names one, e.g. hydrate-publish), by name. */
 export function stateSteps(steps: unknown): Array<[string, Record<string, unknown>]>;
 /** feed:state-shadow (P2): a state step not ok in the newest markers younger than 2 h; none that young: unjudged.

@@ -24,21 +24,24 @@ import {
   type ReleaseAsset,
 } from '../src/state-backup.js';
 import {
+  BACKUP_MARKER_ARTIFACT,
+  BACKUP_MARKER_RETENTION_DAYS,
   GC_DAILY_DAYS,
   GC_MAX_WINDOW_DAYS,
   STATE_GC_SCHEDULED,
   collect,
   dryRunOf,
   main as gcMain,
-  mainArtifactRuns,
   planKeep,
   readBackupMarkerWithGh,
-  trustedRun,
+  type BackupMarkerRead,
   type GcSources,
+  type MarkerGh,
 } from '../src/state-gc.js';
 import { rehearse } from '../src/state-rehearsal.js';
 import { FsBackend, backendFromEnv, casKey, sha256Hex, stateBackendSetting, type GcRequest, type StateBackend } from '../src/state-store.js';
 import { stateBackendOn } from '../scripts/feed-health.mjs';
+import { FakeGitHub } from './fixtures/github-runs.js';
 
 // The state store's daily jobs (storage phase 3): GC's keep set and paging (src/state-gc.ts), the deterministic backup
 // into draft monthly Releases (src/state-backup.ts), and the staging rehearsal (src/state-rehearsal.ts) on the
@@ -58,6 +61,9 @@ const genWith = (blobs: Record<string, { hex: string; bytes: Buffer }>, headSeq 
   days: Object.fromEntries(Object.entries(blobs).map(([d, b]) => [d, { sha256: 'e'.repeat(64), bytes: 1, nodes: 1, blob: b.hex, blob_bytes: b.bytes.length }])),
 });
 
+const found = (newest: string | null, first_missing: string | null = null): BackupMarkerRead => ({ status: 'found', marker: { newest, first_missing } });
+const NONE: BackupMarkerRead = { status: 'none' };
+
 /** A data branch as GC and the backup see it: one commit per UTC day (its generation at 00:00), and HEAD. */
 function history(gens: Map<string, Generation>, head: Generation, marker: { newest: string | null; first_missing: string | null } | null) {
   const asked: string[] = [];
@@ -73,7 +79,7 @@ function history(gens: Map<string, Generation>, head: Generation, marker: { newe
       return null;
     },
     async backupMarker() {
-      return marker;
+      return marker ? { status: 'found', marker } : NONE;
     },
   };
   return { src, asked };
@@ -98,6 +104,9 @@ test('GC keep set: the current generation, every daily generation of the last 31
   assert.ok(new Set(behind.keep).has(b(40).hex));
   // No marker, or a backup further behind than GC_MAX_WINDOW_DAYS: nothing is deleted.
   assert.match((await planKeep(history(gens, head, null).src, NOW)).holdReason!, /no state-backup marker/);
+  // A marker that could not be read is not the same as none, and holds GC too.
+  const unread = await planKeep({ ...history(gens, head, null).src, backupMarker: async () => ({ status: 'unreadable', message: 'HTTP 500' }) }, NOW);
+  assert.match(unread.holdReason!, /^the state-backup marker could not be read \(HTTP 500\): nothing is deleted/);
   // A marker that names no backed-up day (written before the first generation, or with the store off): no backup is
   // known, so nothing is deleted (later failed runs write no marker, so it can stay the newest for months).
   assert.match((await planKeep(history(gens, head, { newest: null, first_missing: null }).src, NOW)).holdReason!, /names no backed-up day/);
@@ -245,10 +254,10 @@ test('backup run: every day of the catch-up window with a generation, into its m
     }
     const { src } = history(gens, gens.get('2026-12-20')!, null);
     const { io, rel } = releases(src);
-    const r = await runBackup(io, be, { nowMs: NOW, workDir: work });
+    const r = await runBackup(io, be, { nowMs: NOW, workDir: work, previous: NONE });
     assert.equal(r.failed.length, 0, JSON.stringify(r.failed));
     assert.equal(r.uploaded.length, 22);
-    assert.equal(r.noGeneration.length, BACKUP_CATCHUP_DAYS + 1 - 22);
+    assert.equal(r.noGeneration.length, GC_MAX_WINDOW_DAYS + 1 - 22, 'without a previous marker, every day GC may keep is looked at');
     assert.equal(r.newest, '2026-12-20');
     assert.deepEqual(r.published, ['state-2026-11'], 'November is over and complete');
     assert.equal(rel.get('state-2026-12')!.draft, true, 'December is still running');
@@ -256,18 +265,18 @@ test('backup run: every day of the catch-up window with a generation, into its m
     const back = verifyBackup(readTar(decompressBackup(asset)));
     assert.deepEqual(Object.keys(back.generation.days), ['2026-12-05']);
     // The next run uploads nothing again.
-    const again = await runBackup(io, be, { nowMs: NOW, workDir: work });
-    assert.deepEqual([again.uploaded, again.newest], [[], '2026-12-20']);
+    const again = await runBackup(io, be, { nowMs: NOW, workDir: work, previous: found('2026-12-20') });
+    assert.deepEqual([again.uploaded, again.newest, again.from], [[], '2026-12-20', dayKey(NOW - BACKUP_CATCHUP_DAYS * DAY_MS)]);
     // A blob gone from the store: that day fails, the others are unaffected.
     const fresh = releases(src);
     rmSync(join(dir, ...casKey(gens.get('2026-12-10')!.days['2026-12-10']!.blob).split('/')));
-    const partial = await runBackup(fresh.io, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-w2-')) });
+    const partial = await runBackup(fresh.io, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-w2-')), previous: NONE });
     assert.deepEqual(partial.failed.map((f) => f.day), ['2026-12-10']);
     assert.equal(partial.firstMissing, '2026-12-10');
     assert.equal(partial.uploaded.length, 21);
     // An upload whose digest does not read back as the local sha256 does not count.
     const corrupt = releases(src, { corrupt: true });
-    const c = await runBackup(corrupt.io, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-w3-')) });
+    const c = await runBackup(corrupt.io, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-w3-')), previous: NONE });
     assert.equal(c.uploaded.length, 0);
     assert.match(c.failed[0]!.error, /reads back as/);
   } finally {
@@ -363,12 +372,13 @@ test('workflows: storage phase 3b has no kill switch: every production job sets 
 test('backup: a stall longer than the 25-day catch-up is copied back to the previous marker\'s first uncopied day; a month that cannot be published keeps the run\'s marker', async () => {
   // Where a run starts.
   const today = dayKey(NOW);
-  assert.equal(backupFrom(today, null), dayKey(NOW - BACKUP_CATCHUP_DAYS * DAY_MS));
-  assert.equal(backupFrom(today, { newest: dayKey(NOW - 3 * DAY_MS), first_missing: null }), dayKey(NOW - BACKUP_CATCHUP_DAYS * DAY_MS));
-  assert.equal(backupFrom(today, { newest: dayKey(NOW - 41 * DAY_MS), first_missing: null }), dayKey(NOW - 40 * DAY_MS));
-  assert.equal(backupFrom(today, { newest: dayKey(NOW - 41 * DAY_MS), first_missing: dayKey(NOW - 50 * DAY_MS) }), dayKey(NOW - 50 * DAY_MS));
-  assert.equal(backupFrom(today, { newest: dayKey(NOW - 400 * DAY_MS), first_missing: null }), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), 'never past GC\'s window');
-  assert.equal(backupFrom(today, { newest: null, first_missing: null }), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), 'no day known: as far as GC holds');
+  assert.equal(backupFrom(today, NONE), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), 'no marker says which days are copied');
+  assert.equal(backupFrom(today, { status: 'unreadable', message: 'HTTP 500' }), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS));
+  assert.equal(backupFrom(today, found(dayKey(NOW - 3 * DAY_MS))), dayKey(NOW - BACKUP_CATCHUP_DAYS * DAY_MS));
+  assert.equal(backupFrom(today, found(dayKey(NOW - 41 * DAY_MS))), dayKey(NOW - 40 * DAY_MS));
+  assert.equal(backupFrom(today, found(dayKey(NOW - 41 * DAY_MS), dayKey(NOW - 50 * DAY_MS))), dayKey(NOW - 50 * DAY_MS));
+  assert.equal(backupFrom(today, found(dayKey(NOW - 400 * DAY_MS))), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), 'never past GC\'s window');
+  assert.equal(backupFrom(today, found(null)), dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), 'no day known: as far as GC holds');
   const dir = mkdtempSync(join(tmpdir(), 'state-backup-stall-'));
   const work = mkdtempSync(join(tmpdir(), 'state-backup-stall-w-'));
   try {
@@ -383,7 +393,7 @@ test('backup: a stall longer than the 25-day catch-up is copied back to the prev
     const { src } = history(gens, gens.get(today)!, null);
     const { io, rel } = releases(src);
     // The backup stalled 40 days: its last good marker's newest is 41 days ago. GC kept every day since (planKeep).
-    const r = await runBackup(io, be, { nowMs: NOW, workDir: work, previous: { newest: dayKey(NOW - 41 * DAY_MS), first_missing: null } });
+    const r = await runBackup(io, be, { nowMs: NOW, workDir: work, previous: found(dayKey(NOW - 41 * DAY_MS)) });
     assert.equal(r.failed.length, 0, JSON.stringify(r.failed));
     assert.equal(r.from, dayKey(NOW - 40 * DAY_MS));
     assert.equal(r.uploaded.length, 41, 'days 40..0 back, not only the last 25');
@@ -395,7 +405,7 @@ test('backup: a stall longer than the 25-day catch-up is copied back to the prev
     const refusing = (): void => {
       throw new Error('HTTP 422: tag creation is restricted');
     };
-    const p = await runBackup({ ...fresh.io, publish: refusing }, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-stall-w2-')) });
+    const p = await runBackup({ ...fresh.io, publish: refusing }, be, { nowMs: NOW, workDir: mkdtempSync(join(tmpdir(), 'state-backup-stall-w2-')), previous: found(dayKey(NOW - DAY_MS)) });
     assert.equal(p.failed.length, 0);
     assert.equal(p.newest, today);
     assert.deepEqual(p.published, []);
@@ -407,40 +417,102 @@ test('backup: a stall longer than the 25-day catch-up is copied back to the prev
   }
 });
 
-test('GC\'s backup marker comes only from a scheduled or dispatched state-backup.yml run on this repository\'s main (no artifact poisoning)', () => {
-  const REPO_ID = 42;
-  const wr = (id: number, over: Record<string, unknown> = {}) => ({ id, repository_id: REPO_ID, head_repository_id: REPO_ID, head_branch: 'main', ...over });
-  const art = (id: number, agoH: number, workflow_run: unknown, extra: Record<string, unknown> = {}) => ({ id, name: 'state-backup', expired: false, created_at: new Date(NOW - agoH * 3_600_000).toISOString(), workflow_run, ...extra });
-  const listing = {
-    artifacts: [
-      art(1, 1, wr(100, { head_repository_id: 7 })), // a fork's pull request
-      art(2, 2, wr(200, { head_branch: 'feature' })),
-      art(3, 3, wr(300)), // main, but a pull_request run of a modified state-backup.yml (its run says so)
-      art(4, 4, wr(400)), // the real one
-      art(5, 0, wr(500), { expired: true }),
-      art(6, 5, null),
-    ],
-  };
-  assert.deepEqual(mainArtifactRuns(listing, 'state-backup'), [300, 400]);
-  const run = (id: number, over: Record<string, unknown> = {}) => ({ id, path: '.github/workflows/state-backup.yml', event: 'schedule', head_branch: 'main', repository: { id: REPO_ID }, head_repository: { id: REPO_ID }, ...over });
-  assert.equal(trustedRun(run(1), 'state-backup.yml'), true);
-  assert.equal(trustedRun(run(1, { event: 'workflow_dispatch' }), 'state-backup.yml'), true);
-  assert.equal(trustedRun(run(1, { event: 'pull_request' }), 'state-backup.yml'), false);
-  assert.equal(trustedRun(run(1, { path: '.github/workflows/validate.yml' }), 'state-backup.yml'), false);
-  assert.equal(trustedRun(run(1, { head_repository: { id: 7 } }), 'state-backup.yml'), false);
+/** The marker reader over GitHub in memory: `texts` is the marker file of each run. */
+const markerGh = (gh: FakeGitHub, texts: Record<number, string>): MarkerGh & { downloads: number[] } => {
   const downloads: number[] = [];
-  const io = {
-    json: (path: string): unknown => {
-      if (path.includes('/artifacts?')) return listing;
-      const id = Number(/runs\/(\d+)$/.exec(path)![1]);
-      return id === 300 ? run(300, { event: 'pull_request' }) : run(id);
-    },
-    download: (id: number): string => {
+  return {
+    json: gh.get,
+    downloads,
+    download: (id) => {
       downloads.push(id);
-      return JSON.stringify({ ok: true, newest: '2026-11-01', first_missing: null });
+      if (texts[id] === undefined) throw new Error('HTTP 502');
+      return texts[id];
     },
   };
-  assert.deepEqual(readBackupMarkerWithGh('o/r', io), { newest: '2026-11-01', first_missing: null });
-  assert.deepEqual(downloads, [400], 'only the trusted run\'s marker is downloaded');
-  assert.equal(readBackupMarkerWithGh('o/r', { ...io, json: (p: string) => (p.includes('/artifacts?') ? { artifacts: [art(3, 3, wr(300))] } : run(300, { event: 'pull_request' })) }), null);
+};
+const HOUR_MS = 3_600_000;
+const markerText = (newest: string | null, first_missing: string | null = null): string => JSON.stringify({ ok: true, newest, first_missing });
+
+test('GC\'s backup marker comes only from a scheduled or dispatched state-backup.yml run on this repository\'s main', async () => {
+  const gh = new FakeGitHub();
+  gh.artifact('state-backup', gh.run(400, 'state-backup.yml', NOW - 6 * HOUR_MS, { event: 'schedule' }));
+  gh.artifact('state-backup', gh.run(300, 'state-backup.yml', NOW - 4 * HOUR_MS, { event: 'pull_request' }));
+  gh.artifact('state-backup', gh.run(200, 'state-backup.yml', NOW - 3 * HOUR_MS, { head_branch: 'feature' }));
+  gh.artifact('state-backup', gh.run(150, 'validate.yml', NOW - 2 * HOUR_MS));
+  gh.artifact('state-backup', gh.run(500, 'state-backup.yml', NOW - HOUR_MS), { expired: true });
+  gh.crowd('state-backup', 'state-backup.yml', 1, NOW - HOUR_MS);
+  const io = markerGh(gh, { 400: markerText('2026-11-01') });
+  assert.deepEqual(await readBackupMarkerWithGh('o/r', io, NOW), found('2026-11-01'));
+  assert.deepEqual(io.downloads, [400], 'only the trusted run\'s marker is downloaded');
+  // Nothing but others' artifacts: there is none, and that is settled.
+  gh.artifacts.shift();
+  assert.deepEqual(await readBackupMarkerWithGh('o/r', io, NOW), NONE);
+  // 300 newer artifacts of other runs do not hide it.
+  const crowded = new FakeGitHub();
+  crowded.artifact('state-backup', crowded.run(400, 'state-backup.yml', NOW - 30 * HOUR_MS));
+  crowded.crowd('state-backup', 'state-backup.yml', 300, NOW - 20 * HOUR_MS);
+  assert.deepEqual(await readBackupMarkerWithGh('o/r', markerGh(crowded, { 400: markerText('2026-11-01', '2026-10-20') }), NOW), found('2026-11-01', '2026-10-20'));
+});
+
+test('a backup marker that cannot be read is unreadable, never none and never a marker without a missing day', async () => {
+  const gh = new FakeGitHub();
+  gh.artifact('state-backup', gh.run(400, 'state-backup.yml', NOW - 6 * HOUR_MS));
+  const read = (text?: string): Promise<BackupMarkerRead> => readBackupMarkerWithGh('o/r', markerGh(gh, text === undefined ? {} : { 400: text }), NOW);
+  const reason = async (p: Promise<BackupMarkerRead>): Promise<string> => {
+    const r = await p;
+    return r.status === 'unreadable' ? r.message : r.status;
+  };
+  assert.equal(await reason(read()), 'the marker of run 400: HTTP 502');
+  assert.match(await reason(read('{')), /^the marker of run 400: /);
+  assert.equal(await reason(read('null')), 'the marker of run 400: it is not a JSON object');
+  assert.equal(await reason(read(markerText('2026-12-19', 'soon'))), 'the marker of run 400: its first_missing is not a day');
+  assert.equal(await reason(read(markerText('2026-13-40'))), 'the marker of run 400: its newest is not a day');
+  assert.deepEqual(await read(markerText(null)), found(null), 'a marker may name no day (the store off)');
+  gh.fail = /\/actions\/runs\/400$/;
+  assert.match(await reason(read(markerText('2026-12-19'))), /^the run of state-backup artifact 1: HTTP 500/);
+  gh.fail = /\/actions\/artifacts\?/;
+  assert.match(await reason(read(markerText('2026-12-19'))), /^listing state-backup: HTTP 500/);
+});
+
+test('backup: with the previous marker unreadable, a day missing for 40 days is still copied before a marker says that nothing is missing, and GC deletes nothing meanwhile', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'state-backup-unread-'));
+  const work = mkdtempSync(join(tmpdir(), 'state-backup-unread-w-'));
+  try {
+    const be = new FsBackend(dir, () => NOW);
+    const gens = new Map<string, Generation>();
+    for (let i = 0; i <= 60; i++) {
+      const d = dayKey(NOW - i * DAY_MS);
+      const x = blob(`state of ${d}`);
+      await be.put(x.hex, x.bytes);
+      gens.set(d, genWith({ [d]: x }));
+    }
+    const { src } = history(gens, gens.get(dayKey(NOW))!, null);
+    const { io, rel } = releases(src);
+    // Every day is in its Release but the one 40 days back, which the previous marker names.
+    const missing = dayKey(NOW - 40 * DAY_MS);
+    await runBackup(io, be, { nowMs: NOW, workDir: work, previous: NONE });
+    rel.get(`state-${missing.slice(0, 7)}`)!.assets.delete(`state-${missing}.tar.zst`);
+    const gh = new FakeGitHub();
+    gh.artifact('state-backup', gh.run(400, 'state-backup.yml', NOW - DAY_MS));
+    gh.fail = /\/actions\/artifacts\?/;
+    const previous = await readBackupMarkerWithGh('o/r', markerGh(gh, { 400: markerText(dayKey(NOW - DAY_MS), missing) }), NOW);
+    assert.equal(previous.status, 'unreadable');
+    const plan = await planKeep({ ...src, backupMarker: async () => previous }, NOW);
+    assert.match(plan.holdReason!, /could not be read/);
+    const r = await runBackup(io, be, { nowMs: NOW, workDir: work, previous });
+    assert.deepEqual([r.from, r.uploaded, r.failed, r.firstMissing], [dayKey(NOW - GC_MAX_WINDOW_DAYS * DAY_MS), [missing], [], null]);
+    // And when that day cannot be copied, the run names it as missing (and writes no marker: a failed day).
+    rel.get(`state-${missing.slice(0, 7)}`)!.assets.delete(`state-${missing}.tar.zst`);
+    rmSync(join(dir, ...casKey(gens.get(missing)!.days[missing]!.blob).split('/')));
+    const stuck = await runBackup(io, be, { nowMs: NOW, workDir: work, previous });
+    assert.deepEqual([stuck.failed.map((f) => f.day), stuck.firstMissing], [[missing], missing]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('workflows: state-backup.yml keeps its marker as long as the search for it looks back', () => {
+  const yml = readFileSync(fileURLToPath(new URL('../.github/workflows/state-backup.yml', import.meta.url)), 'utf8');
+  assert.match(yml, new RegExp(`name: ${BACKUP_MARKER_ARTIFACT}\\n(?: {10}.*\\n)*? {10}retention-days: ${BACKUP_MARKER_RETENTION_DAYS}\\n`));
 });

@@ -18,7 +18,9 @@
 //     the watchdog must not read as broken publishing (2026-07-25: the queue stalled 1 h 54 min);
 //   - with GH_TOKEN and GITHUB_REPOSITORY (GitHub's own API only): this run's created_at (the queue time), the
 //     repository's size, the data branch's tree (every file's size) and the newest walk-blocked-<workflow> artifact of
-//     each maintenance walk (history, first-solutions, backfill, archive, remerge, stats), whose zip holds the walk's blocked marker.
+//     each maintenance walk (history, first-solutions, backfill, archive, remerge, stats), whose zip holds the walk's
+//     blocked marker: only of a scheduled or dispatched run of that walk's own workflow file on main
+//     (scripts/lib/trusted-runs.mjs).
 //     A read that fails leaves its keys unjudged and is the finding watcher:feed-github (platform board, P3 after 2
 //     runs, never red), so a read that keeps failing does not freeze those rows unseen; without GH_TOKEN in Actions
 //     every read fails, in a local run none is made;
@@ -51,6 +53,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { annotation, fetchJson } from './alerts-watchdog.mjs';
 import { ageText, findingsDocument, makeFinding, oneLine, RULES, utcText } from './lib/findings.mjs';
+import { findTrustedArtifacts, trustedArtifact, trustedRun } from './lib/trusted-runs.mjs';
 import { describe as describeQueue, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
 
 export const FEED_BASE = 'https://earthquakes-feed.theshelter.app';
@@ -68,6 +71,8 @@ export const STATS_CONFIG_PATH = fileURLToPath(new URL('../providers/stats.json'
 export const ZIP_MAX_ENTRIES = 10;
 export const ZIP_MAX_ENTRY_BYTES = 1_000_000;
 const ZIP_MAX_DOWNLOAD_BYTES = 12_000_000;
+/** What is read of a walk's marker (capMarker). */
+export const MARKER_MAX_CHARS = 2_000;
 
 const SEC = 1_000;
 const MIN = 60 * SEC;
@@ -534,27 +539,22 @@ export function parseMarker(text, ids) {
 }
 
 /**
- * The newest walk-blocked-<workflow> artifact of an artifacts listing (GET /repos/{repo}/actions/artifacts?name=…):
- * not expired, by created_at; null when there is none.
+ * A walk marker's text up to MARKER_MAX_CHARS, cut at the end of a line where there is one. `cut`: something was left
+ * out, so what the marker does not name is not known to be clear.
  */
-export function pickMarkerArtifact(listing, name) {
-  const list = isObject(listing) && Array.isArray(listing.artifacts) ? listing.artifacts : null;
-  if (list === null) throw new Error('no artifacts list in the answer');
-  let best = null;
-  for (const a of list) {
-    if (!isObject(a) || a.name !== name || a.expired === true || !isNum(a.id)) continue;
-    const createdAtMs = typeof a.created_at === 'string' ? Date.parse(a.created_at) : NaN;
-    if (!Number.isFinite(createdAtMs)) continue;
-    if (!best || createdAtMs > best.createdAtMs) best = { id: a.id, createdAtMs, runId: isObject(a.workflow_run) && isNum(a.workflow_run.id) ? a.workflow_run.id : null };
-  }
-  return best;
+export function capMarker(text) {
+  if (text.length <= MARKER_MAX_CHARS) return { text, cut: false };
+  const head = text.slice(0, MARKER_MAX_CHARS);
+  const end = head.lastIndexOf('\n');
+  return { text: end > 0 ? head.slice(0, end) : head, cut: true };
 }
 
 /**
  * walks:<workflow>:<source> (P3, class maintenance: never red) for each line of the newest marker younger than 26 h;
  * the lines of one key merge into one finding. Only the newest marker counts: a newer marker without a blocked line
- * (a walk's run with nothing blocked) supersedes an older blocked one at once. A read that failed (listing or zip):
- * `walks:<workflow>:*` unjudged.
+ * (a walk's run with nothing blocked) supersedes an older blocked one at once. A read that failed or was cut short by
+ * its bounds (listing, run or zip): `walks:<workflow>:*` unjudged. A marker over MARKER_MAX_CHARS is judged as far as it
+ * was read, the rest of `walks:<workflow>:*` unjudged.
  */
 export function evaluateWalks(reads, nowMs, ids) {
   const { markerHoldMs } = RULES.walks.limits;
@@ -574,6 +574,10 @@ export function evaluateWalks(reads, nowMs, ids) {
       continue;
     }
     const lines = parseMarker(m.text, ids);
+    if (m.cut) {
+      unjudged.push(`walks:${r.workflow}:*`);
+      notes.push(`walks: ${r.workflow}: the marker of ${utcText(m.createdAtMs)} is over ${MARKER_MAX_CHARS} characters: the rest was not read`);
+    }
     if (lines.length === 0) {
       notes.push(`walks: ${r.workflow}: the marker of ${utcText(m.createdAtMs)} names nothing blocked`);
       continue;
@@ -665,29 +669,12 @@ export function pickArtifacts(listing, name, n) {
   if (list === null) throw new Error('no artifacts list in the answer');
   const out = [];
   for (const a of list) {
-    if (!isObject(a) || a.name !== name || a.expired === true || !isNum(a.id)) continue;
-    const wr = a.workflow_run;
-    if (!isObject(wr) || wr.head_branch !== 'main' || !isNum(wr.repository_id) || wr.head_repository_id !== wr.repository_id) continue;
+    if (!isObject(a) || a.name !== name || a.expired === true || !isNum(a.id) || !trustedArtifact(a)) continue;
     const createdAtMs = typeof a.created_at === 'string' ? Date.parse(a.created_at) : NaN;
     if (!Number.isFinite(createdAtMs)) continue;
-    out.push({ id: a.id, createdAtMs, runId: isObject(a.workflow_run) && isNum(a.workflow_run.id) ? a.workflow_run.id : null });
+    out.push({ id: a.id, createdAtMs, runId: a.workflow_run.id });
   }
   return out.sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, n);
-}
-
-/** The events that can only come from this repository itself: a fork or a pull request can trigger neither. */
-const TRUSTED_EVENTS = new Set(['schedule', 'workflow_dispatch']);
-
-/**
- * Whether a workflow run (GET /repos/…/actions/runs/{id}) may vouch for a state marker: one of `workflows` (file names
- * under .github/workflows/), on `main` of this repository (not a fork's head), started by a schedule or a dispatch (a
- * pull_request run executes the PR's own workflow files, so its path proves nothing).
- */
-export function trustedRun(run, workflows) {
-  if (!isObject(run)) return false;
-  if (run.head_branch !== 'main' || !TRUSTED_EVENTS.has(run.event)) return false;
-  if (!isObject(run.repository) || !isObject(run.head_repository) || !isNum(run.repository.id) || run.head_repository.id !== run.repository.id) return false;
-  return typeof run.path === 'string' && workflows.some((w) => run.path === `.github/workflows/${w}`);
 }
 
 /** The state-step files of one marker artifact: `hydrate`, `persist`, and any other file whose JSON names one of those
@@ -1154,25 +1141,26 @@ async function fetchBytes(url, { headers, fetchImpl, sleep, attempts = 3, timeou
   return { ok: false, message: `${last} after ${attempts} attempt(s)` };
 }
 
-/** One walk's newest marker: the listing, then (when it is younger than the hold) the artifact's zip. */
+/** One walk's newest marker, of a trusted run of its own workflow file (scripts/lib/trusted-runs.mjs), then (when it is
+ *  younger than the hold) the artifact's zip. A search that did not settle whether there is one is a failed read. */
 async function readWalk(workflow, { gh, token, repo, fetchImpl, sleep, nowMs }) {
   const { artifactPrefix, markerHoldMs } = RULES.walks.limits;
   const name = `${artifactPrefix}${workflow}`;
-  const listed = await gh(`/repos/${repo}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=10`);
-  if (!listed.ok) return { workflow, ok: false, message: `listing ${name}: ${failText(listed)}` };
-  let art;
-  try {
-    art = pickMarkerArtifact(listed.json, name);
-  } catch (e) {
-    return { workflow, ok: false, message: `listing ${name}: ${errMsg(e)}` };
-  }
+  const get = async (path) => {
+    const r = await gh(path);
+    if (!r.ok) throw new Error(failText(r));
+    return r.json;
+  };
+  const search = await findTrustedArtifacts({ get, repo, name, workflows: [`${workflow}.yml`], sinceMs: nowMs - markerHoldMs });
+  const [art] = search.artifacts;
+  if (!search.ok || (!art && !search.complete)) return { workflow, ok: false, message: search.message };
   if (!art) return { workflow, ok: true, marker: null };
   if (nowMs - art.createdAtMs >= markerHoldMs) return { workflow, ok: true, marker: { createdAtMs: art.createdAtMs, runId: art.runId, artifactId: art.id, text: '' } };
   const zip = await fetchBytes(`${GITHUB_API}/repos/${repo}/actions/artifacts/${art.id}/zip`, { headers: ghHeaders(token), fetchImpl, sleep });
   if (!zip.ok) return { workflow, ok: false, message: `artifact ${art.id} of ${name}: ${zip.message}` };
   try {
     const text = readZipEntries(zip.bytes).filter((e) => !e.name.endsWith('/')).map((e) => e.data.toString('utf8')).join('\n');
-    return { workflow, ok: true, marker: { createdAtMs: art.createdAtMs, runId: art.runId, artifactId: art.id, text } };
+    return { workflow, ok: true, marker: { createdAtMs: art.createdAtMs, runId: art.runId, artifactId: art.id, ...capMarker(text) } };
   } catch (e) {
     return { workflow, ok: false, message: `artifact ${art.id} of ${name}: not a readable zip (${errMsg(e)})` };
   }

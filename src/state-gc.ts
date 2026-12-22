@@ -1,9 +1,11 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { findTrustedArtifacts } from '../scripts/lib/trusted-runs.mjs';
 import { REPO } from './config.js';
 import { parseGeneration, type Generation } from './event-map-store.js';
+import { ghApiJson, ghRetryNet } from './gh.js';
 import { BATCH_MAX, GC_MAX_KEEP, backendFromEnv, type GcPage, type StateBackend } from './state-store.js';
 
 /**
@@ -16,10 +18,10 @@ import { BATCH_MAX, GC_MAX_KEEP, backendFromEnv, type GcPage, type StateBackend 
  * - the generation at the last data commit before each of the last GC_DAILY_DAYS UTC midnights (one restorable state
  *   a day for a month; state-backup.yml copies the same daily generations to Releases, for ever);
  * - every daily generation since the first day state-backup has not yet copied (its marker, the artifact state-backup):
- *   a stalled backup never loses its sources. Without a readable marker, or with one that names no backed-up day (no
- *   generation yet, or the store off at its run), nothing is deleted (a dry run). Only a marker of a scheduled or
- *   dispatched state-backup.yml run on this repository's main counts (readBackupMarkerWithGh): the repository is public,
- *   and a pull request's run can upload an artifact of any name.
+ *   a stalled backup never loses its sources. Without a marker, with one that could not be read (BackupMarkerRead keeps
+ *   the two apart), or with one that names no backed-up day (no generation yet, or the store off at its run), nothing is
+ *   deleted (a dry run). Only a marker of a scheduled or dispatched state-backup.yml run on this repository's main
+ *   counts (scripts/lib/trusted-runs.mjs).
  *
  * The Worker deletes only blobs older than minAgeDays (GC_MIN_AGE_DAYS: 30 days of intra-day versions stay
  * restorable), at most maxDeletes a listing page, and refuses (409) unless the current generation's blobs are in `keep`
@@ -64,13 +66,17 @@ export interface BackupMarker {
   first_missing: string | null;
 }
 
+/** What a look for that marker came to: found; settled that there is none; or not known (a failed read, or a search cut
+ *  short by its bounds). `unreadable` is never taken for `none`, nor for a marker without a missing day. */
+export type BackupMarkerRead = { status: 'found'; marker: BackupMarker } | { status: 'none' } | { status: 'unreadable'; message: string };
+
 export interface GcSources {
   /** The last `data` commit before `iso` (exclusive), or null when there is none. */
   commitBefore(iso: string): Promise<string | null>;
   /** generation.json at a ref, or null when the ref has none. */
   generationAt(ref: string): Promise<string | null>;
-  /** state-backup's newest marker, or null when none can be read. */
-  backupMarker(): Promise<BackupMarker | null>;
+  /** state-backup's newest marker. */
+  backupMarker(): Promise<BackupMarkerRead>;
 }
 
 export interface KeepPlan {
@@ -95,14 +101,15 @@ export async function planKeep(src: GcSources, nowMs: number): Promise<KeepPlan>
     return { keep: [], current: [], windowFrom: today, boundaries: [], holdReason: `the data branch has no ${GENERATION_PATH} yet (before the first persist): GC is skipped` };
   }
   const current = [...new Set(blobsOf(parseGeneration(currentText)))].sort();
-  const backup = await src.backupMarker();
+  const read = await src.backupMarker();
   let holdReason: string | null = null;
   let windowFrom = addDays(today, -GC_DAILY_DAYS);
-  if (!backup) holdReason = 'no state-backup marker could be read: nothing is deleted until the backup is known';
-  else if (!backup.newest && !backup.first_missing) {
+  if (read.status === 'none') holdReason = 'there is no state-backup marker: nothing is deleted until a backup has completed';
+  else if (read.status === 'unreadable') holdReason = `the state-backup marker could not be read (${read.message}): nothing is deleted until the backup is known`;
+  else if (!read.marker.newest && !read.marker.first_missing) {
     holdReason = 'the newest state-backup marker names no backed-up day (no generation yet, or the store off at its run): nothing is deleted until a backup has copied one';
   } else {
-    const firstUnbacked = backup.first_missing ?? (backup.newest ? addDays(backup.newest, 1) : null);
+    const firstUnbacked = read.marker.first_missing ?? (read.marker.newest ? addDays(read.marker.newest, 1) : null);
     if (firstUnbacked && firstUnbacked < windowFrom) windowFrom = firstUnbacked;
   }
   const oldest = addDays(today, -GC_MAX_WINDOW_DAYS);
@@ -215,60 +222,55 @@ async function ghGet(path: string, token: string, accept: string, fetchImpl: Fet
   throw new Error(`GitHub ${path}: ${last}`);
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-/**
- * The run ids behind the non-expired `name` artifacts of an artifacts listing, newest first, of runs on this
- * repository's `main` only (workflow_run.head_branch main, head_repository_id = repository_id): a fork's pull request
- * can upload an artifact named state-backup into this public repository's listing.
- */
-export function mainArtifactRuns(listing: unknown, name: string): number[] {
-  const list = isObj(listing) && Array.isArray(listing.artifacts) ? listing.artifacts : [];
-  return list
-    .filter((a): a is Record<string, unknown> => isObj(a) && a.name === name && a.expired !== true && typeof a.created_at === 'string')
-    .filter((a) => {
-      const wr = a.workflow_run;
-      return isObj(wr) && typeof wr.id === 'number' && wr.head_branch === 'main' && typeof wr.repository_id === 'number' && wr.head_repository_id === wr.repository_id;
-    })
-    .sort((a, b) => Date.parse(String(b.created_at)) - Date.parse(String(a.created_at)))
-    .map((a) => (a.workflow_run as { id: number }).id);
-}
-
-/** Whether a workflow run (GET actions/runs/{id}) is `file` on this repository's main, by schedule or dispatch (a
- *  pull_request run executes the PR's own workflow files, so its path proves nothing). */
-export function trustedRun(run: unknown, file: string): boolean {
-  if (!isObj(run) || run.head_branch !== 'main' || (run.event !== 'schedule' && run.event !== 'workflow_dispatch')) return false;
-  if (!isObj(run.repository) || !isObj(run.head_repository) || typeof run.repository.id !== 'number' || run.head_repository.id !== run.repository.id) return false;
-  return run.path === `.github/workflows/${file}`;
-}
+/** state-backup.yml: the artifact its marker is, and the days GitHub keeps it. */
+export const BACKUP_MARKER_ARTIFACT = 'state-backup';
+export const BACKUP_MARKER_RETENTION_DAYS = 90;
 
 export interface MarkerGh {
-  /** gh api <path>, parsed. */
-  json(path: string): unknown;
-  /** The marker file of the run's state-backup artifact (gh run download). */
+  /** GitHub's parsed JSON for an API path; throws when it cannot be read. */
+  json(path: string): Promise<unknown>;
+  /** The marker file of the run's state-backup artifact. */
   download(runId: number): string;
 }
 
 const ghMarker = (repo: string): MarkerGh => ({
-  json: (path) => JSON.parse(execFileSync('gh', ['api', path], { encoding: 'utf8', maxBuffer: 1 << 24 })) as unknown,
-  download: (runId) =>
-    execFileSync('bash', ['-c', `d=$(mktemp -d) && gh run download "$1" -R "$2" -n state-backup -D "$d" >/dev/null && cat "$d/state-backup.json"; s=$?; rm -rf "$d"; exit $s`, '_', String(runId), repo], { encoding: 'utf8' }),
+  json: ghApiJson,
+  download: (runId) => {
+    const dir = mkdtempSync(join(tmpdir(), 'state-backup-marker-'));
+    try {
+      ghRetryNet(['run', 'download', String(runId), '-R', repo, '-n', BACKUP_MARKER_ARTIFACT, '-D', dir]);
+      return readFileSync(join(dir, 'state-backup.json'), 'utf8');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
 });
 
-/** The newest state-backup marker of a trusted run (mainArtifactRuns, then trustedRun on the newest few), or null
- *  when none can be read. */
-export function readBackupMarkerWithGh(repo: string = REPO, io: MarkerGh = ghMarker(repo)): BackupMarker | null {
+/** A day of the marker, or null where it names none. A value that is no day makes the marker unreadable. */
+function markerDay(marker: object, key: keyof BackupMarker): string | null {
+  const v = (marker as Partial<Record<keyof BackupMarker, unknown>>)[key] ?? null;
+  if (v !== null && (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v)))) throw new Error(`its ${key} is not a day`);
+  return v;
+}
+
+/** The newest state-backup marker of a trusted run (scripts/lib/trusted-runs.mjs). Never throws: whatever stops the
+ *  read, a search its bounds cut short included, is `unreadable`, and `none` is only a search that settled it. */
+export async function readBackupMarkerWithGh(repo: string = REPO, io: MarkerGh = ghMarker(repo), nowMs: number = Date.now()): Promise<BackupMarkerRead> {
+  const search = await findTrustedArtifacts({
+    get: (path) => io.json(path),
+    repo,
+    name: BACKUP_MARKER_ARTIFACT,
+    workflows: ['state-backup.yml'],
+    sinceMs: nowMs - BACKUP_MARKER_RETENTION_DAYS * DAY_MS,
+  });
+  const [newest] = search.artifacts;
+  if (!newest) return search.complete ? { status: 'none' } : { status: 'unreadable', message: search.message };
   try {
-    const runs = mainArtifactRuns(io.json(`repos/${repo}/actions/artifacts?name=state-backup&per_page=30`), 'state-backup');
-    for (const id of runs.slice(0, 5)) {
-      if (!trustedRun(io.json(`repos/${repo}/actions/runs/${id}`), 'state-backup.yml')) continue;
-      const m = JSON.parse(io.download(id)) as Partial<BackupMarker>;
-      const day = (v: unknown): string | null => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
-      return { newest: day(m.newest), first_missing: day(m.first_missing) };
-    }
-    return null;
-  } catch {
-    return null;
+    const m = JSON.parse(io.download(newest.runId)) as unknown;
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new Error('it is not a JSON object');
+    return { status: 'found', marker: { newest: markerDay(m, 'newest'), first_missing: markerDay(m, 'first_missing') } };
+  } catch (e) {
+    return { status: 'unreadable', message: `the marker of run ${newest.runId}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` };
   }
 }
 

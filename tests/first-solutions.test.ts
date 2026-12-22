@@ -7,6 +7,9 @@ import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { FirstObservationIndex, earliestReport } from '../src/first-observations.js';
 import {
+  ADOPTED_FILE_CAPS,
+  ADOPT_RETENTION_DAYS,
+  type AdoptIo,
   type DeepEdition,
   EMPTY_DAY_RETRIES,
   GONE_STREAK_LIMIT,
@@ -17,6 +20,7 @@ import {
   TOO_LARGE_RETRIES,
   PartitionReader,
   type RunOutput,
+  adoptEarlierRun,
   adoptable,
   buildChunks,
   deepHistory,
@@ -27,6 +31,7 @@ import {
   reopenChangedDeepMonths,
   runLane,
   unfrozenFromEventMap,
+  validateAdoptedOutput,
 } from '../src/first-solutions-collect.js';
 import {
   LOG_START_DAY,
@@ -58,6 +63,7 @@ import { AnswerTooLargeError } from '../src/fetch-body.js';
 import { loadRegistry } from '../src/providers.js';
 import type { Observation } from '../src/types.js';
 import { parseXml, textAt } from '../src/xml.js';
+import { FakeGitHub } from './fixtures/github-runs.js';
 
 const fixture = (name: string): string => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 const COLLECTED = '2026-10-01T16:00:00.000Z';
@@ -484,31 +490,218 @@ test('lane: a day source stops before a further event month once its records cov
   assert.equal(nextDay(cur, plan()), null);
 });
 
+const sha256 = (t: string | null): string | null => (t == null ? null : createHash('sha256').update(t).digest('hex'));
+/** A chunk line of 2026-07 as an uploading run writes it. */
+const chunkLine = (run: string, over: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    source: 'usgs',
+    month: '2026-07',
+    tag: 'first-solutions-2026-07',
+    asset: `fs-usgs-2026-07-${run}.ndjson.gz`,
+    records: 3,
+    bytes: 100,
+    sha256: 'a'.repeat(64),
+    days: ['2026-07-05', '2026-07-05'],
+    run,
+    collected: COLLECTED,
+    ...over,
+  }) + '\n';
+
 test('adoption: a run whose commit never landed is taken over only when it was uploaded and built on what data holds now', () => {
-  const sha = (t: string | null): string | null => (t == null ? null : createHash('sha256').update(t).digest('hex'));
-  const line = (asset: string, tag: string | null = 'first-solutions-2026-07'): string =>
-    JSON.stringify({ source: 'usgs', month: '2026-07', tag, asset, records: 3, bytes: 100, sha256: 'x', days: ['2026-07-05', '2026-07-05'], run: 'r1-1', collected: COLLECTED }) + '\n';
-  const now = { cursorText: '{"schema":1,"sources":{}}\n', chunksText: line('a.gz') };
+  const now = { cursorText: '{"schema":1,"sources":{}}\n', chunksText: chunkLine('r1-1') };
   const prev = (over: Partial<RunOutput> = {}): RunOutput => ({
     cursorText: '{"schema":1,"sources":{"usgs":{"done":[["2026-07-05","2026-07-05"]],"failures":0,"requests":3,"records":3}}}\n',
-    chunksText: now.chunksText + line('b.gz') + line('c.gz'),
-    base: { cursor_sha256: sha(now.cursorText), chunks_sha256: sha(now.chunksText) },
+    chunksText: now.chunksText + chunkLine('r2-1') + chunkLine('r3-1'),
+    base: { cursor_sha256: sha256(now.cursorText), chunks_sha256: sha256(now.chunksText) },
     summary: { run: 'r2-1', uploaded: true },
     ...over,
   });
   const ok = adoptable(prev(), now);
   assert.ok('added' in ok);
-  assert.deepEqual(ok.added.map((l) => l.asset), ['b.gz', 'c.gz']);
+  assert.deepEqual(ok.added.map((l) => l.asset), ['fs-usgs-2026-07-r2-1.ndjson.gz', 'fs-usgs-2026-07-r3-1.ndjson.gz']);
   // The very first run: data holds neither file yet.
-  const first = adoptable(prev({ chunksText: line('b.gz'), base: { cursor_sha256: null, chunks_sha256: null } }), { cursorText: null, chunksText: null });
+  const first = adoptable(prev({ chunksText: chunkLine('r2-1'), base: { cursor_sha256: null, chunks_sha256: null } }), { cursorText: null, chunksText: null });
   assert.ok('added' in first && first.added.length === 1);
   const reason = (r: ReturnType<typeof adoptable>): string => ('reason' in r ? r.reason : 'adopted');
   assert.match(reason(adoptable(prev({ summary: { run: 'local', uploaded: false } }), now)), /uploaded nothing/);
   assert.match(reason(adoptable(prev(), { cursorText: prev().cursorText, chunksText: prev().chunksText })), /built on another cursor or chunk list/, 'its commit landed');
-  assert.match(reason(adoptable(prev({ chunksText: line('z.gz') + line('b.gz') }), now)), /does not extend/);
+  assert.match(reason(adoptable(prev({ chunksText: chunkLine('r9-1') + chunkLine('r2-1') }), now)), /does not extend/);
   assert.match(reason(adoptable(prev({ cursorText: now.cursorText, chunksText: now.chunksText }), now)), /changed nothing/);
-  assert.match(reason(adoptable(prev({ chunksText: now.chunksText + line('b.gz', null) }), now)), /names no Release asset/);
+  assert.match(reason(adoptable(prev({ chunksText: now.chunksText + chunkLine('r2-1', { tag: null }) }), now)), /names no Release asset/);
   assert.match(reason(adoptable(prev({ cursorText: '{' }), now)), /does not parse/);
+});
+
+test('adoption: the cursor and the added chunk lines have the shape the collector writes', () => {
+  const NOW_MS = Date.parse('2026-12-22T12:00:00Z');
+  // The cursor on `data` on 2026-12-22 (the months of `deep` cut to three a source).
+  const real = fixture('first-solutions-cursor-2026-12-22.json');
+  assert.deepEqual(validateAdoptedOutput(real, '', NOW_MS), { added: [] });
+  assert.deepEqual(Object.keys((JSON.parse(real) as { sources: object }).sources).sort(), HISTORY_SOURCES.map((s) => s.provider).sort(), 'every source');
+  // Every field a source's cursor can have.
+  const full: Required<SourceCursor> = {
+    done: [['2000-01-01', '2026-07-04'], ['2026-07-06', '2026-12-11']],
+    pending: { day: '2026-07-05', offset: 0, empty: 1, tooLarge: 2, tooLargeId: 'us7000st0n' },
+    contentDay: '2026-12-11',
+    failures: 3,
+    lastError: 'HTTP 503',
+    failingSince: '2026-12-22T01:19:43.125Z',
+    deep: { '2023-06': '', '2023-05': 'raw-usgs-2023-05.g2.ndjson.zst,raw-usgs-2023-05.ndjson.zst' },
+    requests: 1,
+    records: 1,
+    lastRun: '2026-12-22T01:19:43.125Z',
+  };
+  const cursorOf = (usgs: unknown, over: Record<string, unknown> = {}): string => JSON.stringify({ schema: 1, sources: { usgs }, ...over });
+  assert.deepEqual(validateAdoptedOutput(cursorOf(full), '', NOW_MS), { added: [] });
+  assert.deepEqual(validateAdoptedOutput(cursorOf(newSourceCursor()), '', NOW_MS), { added: [] });
+  // What the collector itself records (a cut error text, a pending day, a failing streak).
+  const failing = newSourceCursor();
+  recordFailure(failing, `HTTP 503 ${'x'.repeat(1_000)}`, '2026-12-22T01:19:43.125Z');
+  markDone(failing, '2026-07-05');
+  assert.deepEqual(validateAdoptedOutput(cursorOf(failing), '', NOW_MS), { added: [] });
+
+  const why = (cursorText: string, added = ''): string => {
+    const r = validateAdoptedOutput(cursorText, added, NOW_MS);
+    assert.ok('reason' in r && r.invalid, 'refused, as something this collector does not write');
+    return r.reason;
+  };
+  assert.match(why('{'), /does not parse/);
+  assert.match(why('[]'), /its cursor is not valid: not an object/);
+  assert.match(why(cursorOf(full, { schema: 2 })), /its cursor is not valid: schema/);
+  assert.match(why(cursorOf(full, { note: 'x' })), /its cursor is not valid: note/);
+  assert.match(why(JSON.stringify({ schema: 1, sources: { nowhere: full } })), /names an unknown source: nowhere/);
+  assert.match(why(cursorOf(null)), /its cursor of usgs is not valid: not an object/);
+  const { done: _done, ...noDone } = full;
+  assert.match(why(cursorOf(noDone)), /usgs is not valid: done/);
+  for (const [field, value] of [
+    ['done', [['2000-01-01', '9999-12-31']]],
+    ['done', [['2026-07-06', '2026-07-05']]],
+    ['done', [['2026-07-01', '2026-07-05'], ['2026-07-05', '2026-07-06']]],
+    ['done', [['2026-02-30', '2026-03-05']]],
+    ['done', [['2026-07-01']]],
+    ['done', 'all'],
+    ['pending', { day: '2026-12-23', offset: 0 }],
+    ['pending', { day: '2026-07-05' }],
+    ['pending', { day: '2026-07-05', offset: -1 }],
+    ['pending', { day: '2026-07-05', offset: 0, more: 1 }],
+    ['contentDay', '2027-01-01'],
+    ['failures', 1.5],
+    ['failures', '1000'],
+    ['lastError', 'x'.repeat(301)],
+    ['failingSince', 'yesterday'],
+    ['deep', { '2023-13': 'x' }],
+    ['deep', { '2023-06': 'x'.repeat(2_001) }],
+    ['requests', null],
+    ['records', -1],
+    ['lastRun', '2026-12-22'],
+    ['extra', 1],
+  ] as const) {
+    assert.match(why(cursorOf({ ...full, [field]: value })), new RegExp(`its cursor of usgs is not valid: ${field}$`), `${field}: ${JSON.stringify(value).slice(0, 60)}`);
+  }
+
+  const ok = validateAdoptedOutput(real, chunkLine('r50975180556-1') + chunkLine('local-20261222T084400'), NOW_MS);
+  assert.ok('added' in ok && ok.added.length === 2);
+  assert.match(why(real, 'x\n'), /does not parse/);
+  assert.match(why(real, '[]\n'), /a chunk line is not valid: not an object/);
+  for (const [field, value] of [
+    ['source', 'nowhere'],
+    ['month', '2026-7'],
+    ['records', '3'],
+    ['bytes', -1],
+    ['sha256', 'x'],
+    ['days', ['2026-07-05']],
+    ['days', ['2026-07-05', '2027-07-05']],
+    ['run', 'r2'],
+    ['collected', 'now'],
+    ['asset', 'x'.repeat(121)],
+    ['note', 'x'],
+  ] as const) {
+    assert.match(why(real, chunkLine('r2-1', { [field]: value })), new RegExp(`a chunk line is not valid: ${field}$`), `${field}: ${JSON.stringify(value).slice(0, 60)}`);
+  }
+  assert.match(why(real, chunkLine('r2-1', { sha256: undefined })), /a chunk line is not valid: sha256$/);
+  assert.match(why(real, chunkLine('r2-1', { tag: 'first-solutions-2026-08' })), /names no Release asset/);
+  assert.match(why(real, chunkLine('r2-1', { asset: 'fs-usgs-2026-07-r1-1.ndjson.gz' })), /does not match its asset/);
+  assert.match(why(real, chunkLine('r2-1', { days: ['2026-06-30', '2026-07-05'] })), /does not match its asset/);
+});
+
+test('adoption: only the output of a first-solutions.yml run on main is taken over; a read that fails takes over nothing', async () => {
+  const NOW_MS = Date.parse('2026-12-22T12:00:00Z');
+  const HOUR = 3_600_000;
+  const NAME = 'first-solutions-out';
+  const FILE = 'first-solutions.yml';
+  const now = { cursorText: '{"schema":1,"sources":{}}\n', chunksText: chunkLine('r1-1') };
+  const output = (run: string): Record<string, string> => ({
+    'cursor.json': JSON.stringify({ schema: 1, sources: { usgs: { ...newSourceCursor(), done: [['2026-07-05', '2026-07-05']] } } }),
+    'chunks.ndjson': now.chunksText + chunkLine(run),
+    'base.json': JSON.stringify({ cursor_sha256: sha256(now.cursorText), chunks_sha256: sha256(now.chunksText) }),
+    'summary.json': JSON.stringify({ run, uploaded: true }),
+  });
+  /** GitHub with the output of the trusted run 1000 (its commit never landed); every other run left a valid one too. */
+  const github = (over: { files?: (id: number) => Record<string, string>; bytes?: number } = {}) => {
+    const gh = new FakeGitHub();
+    const downloads: number[] = [];
+    const io: AdoptIo = {
+      json: gh.get,
+      download(id, dir) {
+        downloads.push(id);
+        for (const [f, text] of Object.entries((over.files ?? ((n) => output(`r${n}-1`)))(id))) writeFileSync(join(dir, f), text);
+      },
+      assets: () => [{ name: 'fs-usgs-2026-07-r1000-1.ndjson.gz', size: over.bytes ?? 100, state: 'uploaded' }],
+    };
+    gh.artifact(NAME, gh.run(1000, FILE, NOW_MS - 30 * HOUR));
+    return { gh, io, downloads };
+  };
+  const log = console.log;
+  const lines: string[] = [];
+  console.log = (l: string) => void lines.push(l);
+  try {
+    const cases: Array<[string, (gh: FakeGitHub) => void]> = [
+      ['no other run', () => {}],
+      ['a fork', (gh) => gh.crowd(NAME, FILE, 1, NOW_MS - HOUR)],
+      ['a pull request of this repository', (gh) => void gh.artifact(NAME, gh.run(2000, FILE, NOW_MS - HOUR, { event: 'pull_request' }))],
+      ['another branch', (gh) => void gh.artifact(NAME, gh.run(2000, FILE, NOW_MS - HOUR, { head_branch: 'feature' }))],
+      ['another workflow', (gh) => void gh.artifact(NAME, gh.run(2000, 'validate.yml', NOW_MS - HOUR))],
+      ['100 others', (gh) => gh.crowd(NAME, FILE, 100, NOW_MS - 20 * HOUR)],
+      ['more others than the listing is read for', (gh) => gh.crowd(NAME, FILE, 1_001, NOW_MS - 20 * HOUR)],
+    ];
+    for (const [what, add] of cases) {
+      const g = github();
+      add(g.gh);
+      const r = await adoptEarlierRun(now, g.io, NOW_MS);
+      assert.deepEqual([r?.run, r?.added.map((l) => l.run), g.downloads], ['r1000-1', ['r1000-1'], [1000]], what);
+    }
+    const nothing = async (g: ReturnType<typeof github>, message: RegExp): Promise<void> => {
+      lines.length = 0;
+      assert.equal(await adoptEarlierRun(now, g.io, NOW_MS), null);
+      assert.match(lines.join('\n'), message);
+    };
+    // Only others' artifacts: a settled answer.
+    const none = github();
+    none.gh.artifacts.length = 0;
+    none.gh.crowd(NAME, FILE, 1, NOW_MS - HOUR);
+    await nothing(none, /^first-solutions: no earlier run left an output to take over$/);
+    assert.deepEqual(none.downloads, []);
+    // Reads that fail: the listing, the run, the download.
+    for (const fail of [/\/actions\/artifacts\?/, /\/runs\/1000$/]) {
+      const g = github();
+      g.gh.fail = fail;
+      await nothing(g, /^::warning::first-solutions: could not look for an earlier run to take over: .*HTTP 500/);
+      assert.deepEqual(g.downloads, []);
+    }
+    await nothing(github({ files: () => { throw new Error('no artifact'); } }), /could not look for an earlier run to take over: no artifact/);
+    // An output that is not what the collector writes, a file over its cap, a chunk that is not in its Release.
+    const future = { ...output('r1000-1'), 'cursor.json': JSON.stringify({ schema: 1, sources: { usgs: { ...newSourceCursor(), done: [['2000-01-01', '9999-12-31']] } } }) };
+    await nothing(github({ files: () => future }), /^::warning::first-solutions: nothing to take over from run r1000-1: its cursor of usgs is not valid: done$/);
+    const large = { ...output('r1000-1'), 'summary.json': ' '.repeat(ADOPTED_FILE_CAPS['summary.json'] + 1) };
+    await nothing(github({ files: () => large }), /summary\.json of run 1000 has 1048577 bytes, over 1048576/);
+    await nothing(github({ bytes: 99 }), /is not in its Release with 100 bytes/);
+  } finally {
+    console.log = log;
+  }
+});
+
+test('adoption: first-solutions.yml keeps its output as long as the search for it looks back', () => {
+  const yml = readFileSync(join(import.meta.dirname, '..', '.github', 'workflows', 'first-solutions.yml'), 'utf8');
+  assert.match(yml, new RegExp(`name: first-solutions-out\\n(?: {10,}.*\\n)*? {10}retention-days: ${ADOPT_RETENTION_DAYS}\\n`));
 });
 
 // --- chunks and the merged answer --------------------------------------------------------------------------------------

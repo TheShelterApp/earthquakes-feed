@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 
-export const gh = (args: string[]): string => execFileSync('gh', args, { encoding: 'utf8' });
+/** 64 MiB of output: a page of 100 workflow runs is over Node's default of 1 MiB. */
+export const gh = (args: string[]): string => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
 
 /** Block synchronously for `ms` (this whole pipeline is sync execFileSync). */
 export const sleepMs = (ms: number): void => {
@@ -61,6 +62,9 @@ export function ghRetry(args: string[], attempts = 5): string {
 export function ghRetryNet(args: string[], attempts = 5): string {
   return ghRetryWith(args, attempts, isTransientNetGhError);
 }
+
+/** The parsed answer of a GitHub API path (`/repos/…`), for scripts/lib/trusted-runs.mjs; throws when it cannot be read. */
+export const ghApiJson = async (path: string): Promise<unknown> => JSON.parse(ghRetryNet(['api', path])) as unknown;
 
 /**
  * Is `next` an acceptable event count to replace an archived month's `prev`? Equal-or-greater

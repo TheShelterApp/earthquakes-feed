@@ -35,7 +35,8 @@ export interface OnboardResult {
   /** What the ingest screen kept out of this chunk (the live path's door) — reported, never
    *  silent. */
   screened?: { bad_coords: number; coordinateless: number };
-  /** Rows of this chunk the fetch layer dropped for an unusable origin time (admit.ts); absent when none was. */
+  /** Rows of this chunk the fetch layer dropped for an unusable origin time (admit.ts) or an adapter left out for
+   *  their size (custom.ts); absent when none was. */
   rows_rejected?: number;
 }
 

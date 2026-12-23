@@ -33,6 +33,7 @@ const value = (name: string): any => {
 const BUDGET_FIELDS: Record<string, string> = {
   doRequests: 'doRequestsPerDay',
   d1Reads: 'd1ReadsPerDay',
+  d1RowsWritten: 'd1WritesPerDay',
   doRowsRead: 'doRowsReadPerDay',
   doRowsWritten: 'doRowsWrittenPerDay',
   doGbSec: 'doGbSecPerDay',

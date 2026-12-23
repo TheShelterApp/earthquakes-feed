@@ -188,7 +188,7 @@ test('RULES: the alert-pipeline thresholds (section 3a as adjusted)', () => {
   assert.deepEqual({ ...RULES['alerts:latency'].ratio }, { min: 4, of: 8, severity: 'P4' });
   const budget = limits('alerts:budget');
   assert.deepEqual([budget['enterShare'], budget['resolveShare'], budget['projectFromMs'], RULES['alerts:budget'].check], [0.75, 0.65, 2 * HOUR, 'gh-capacity']);
-  assert.deepEqual(budget['caps'], { doRequests: 100_000, d1Reads: 5_000_000, doRowsRead: 5_000_000, doRowsWritten: 100_000, doGbSec: 13_000 });
+  assert.deepEqual(budget['caps'], { doRequests: 90_000, d1Reads: 3_000_000, d1RowsWritten: 20_000, doRowsRead: 4_900_000, doRowsWritten: 90_000, doGbSec: 12_500 });
   for (const id of ['alerts:degraded', 'alerts:policy', 'alerts:apns'] as const) assert.deepEqual([RULES[id].severity, RULES[id].check], ['P1', 'gh-deliver'], id);
   const canary = limits('alerts:canary');
   assert.deepEqual([canary['minEventAgeMs'], canary['maxEventAgeMs'], RULES['alerts:canary'].severity], [10 * MIN, 60 * MIN, 'P4']);
@@ -387,6 +387,7 @@ test('alerts:budget caps match the alerts-gateway FREE_TIER', { skip: existsSync
   assert.deepEqual(limits('alerts:budget')['caps'], {
     doRequests: n('doRequestsPerDay'),
     d1Reads: n('d1ReadsPerDay'),
+    d1RowsWritten: n('d1WritesPerDay'),
     doRowsRead: n('doRowsReadPerDay'),
     doRowsWritten: n('doRowsWrittenPerDay'),
     doGbSec: n('doGbSecPerDay'),

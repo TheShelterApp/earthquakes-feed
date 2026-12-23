@@ -147,7 +147,7 @@ test('healthy fixture (live prod capture): no finding; the canary unread is the 
   const v = evaluateStatus(HEALTHY, { nowMs: NOW });
   assert.deepEqual(v.findings, []);
   assert.deepEqual(v.unjudged, ['alerts:canary']);
-  assert.match(v.summary, /^age=15s providers=usgs:ok,feed:ok,emsc:ok,gfz:ok policy=signed\/v19 degraded=none budget=doRowsWritten:10%\/day apns=configured fanout=n\/a$/);
+  assert.match(v.summary, /^age=15s providers=usgs:ok,feed:ok,emsc:ok,gfz:ok policy=signed\/v19 degraded=none budget=doRowsWritten:11%\/day apns=configured fanout=n\/a$/);
   // With a clear canary every key is judged.
   const clear = evaluateStatus(HEALTHY, { nowMs: NOW, canary: usgsSummary() });
   assert.deepEqual([clear.findings, clear.unjudged], [[], []]);
@@ -624,7 +624,7 @@ test('shadow: the canary fires when USGS lists a 10-60 min old event newer than 
 
 // --- the free-tier budget, projected to the end of the UTC day ---
 
-test('budget at 12:00Z: doRowsWritten 40,000 P2, 33,000 a P4, 32,000 none; none at 01:59Z or on another day', () => {
+test('budget at 12:00Z: doRowsWritten 40,000 P2, 30,000 a P4, 29,000 none; none at 01:59Z or on another day', () => {
   const busy = statusFixture('budget-projected');
   const ref = busy.generatedAtMs as number;
   assert.equal(ref, T('2026-10-21T12:00:00Z'));
@@ -632,18 +632,18 @@ test('budget at 12:00Z: doRowsWritten 40,000 P2, 33,000 a P4, 32,000 none; none 
   assert.deepEqual(sev(v), ['alerts:budget P2']);
   const f = v.findings[0]!;
   assert.deepEqual([f.rule, f.class, f.check, f.members, f.sinceMs], ['alerts:budget', 'capacity', 'gh-capacity', ['doRowsWritten'], null]);
-  assert.equal(f.text, "the gateway's tightest daily free-tier budget, doRowsWritten, is at 40.0 % of its cap by 12:00 UTC, projected 80.0 % by the end of the UTC day (line 75.0 %; the gateway's own estimate, not Cloudflare billing)");
-  assert.match(v.summary, /budget=doRowsWritten:80%\/day/);
+  assert.equal(f.text, "the gateway's tightest daily free-tier budget, doRowsWritten, is at 44.4 % of its cap by 12:00 UTC, projected 88.9 % by the end of the UTC day (line 75.0 %; the gateway's own estimate, not Cloudflare billing)");
+  assert.match(v.summary, /budget=doRowsWritten:89%\/day/);
   assert.equal(plainExitCode(v.findings), 1);
   const withRows = (n: number, at = ref) => {
     const d = shifted(busy, at);
     d.budget.doRowsWritten = n;
     return budgetFinding(d, at);
   };
-  assert.equal(withRows(33_000)!.severity, 'P4');
-  assert.equal(withRows(32_000), null);
+  assert.equal(withRows(30_000)!.severity, 'P4');
+  assert.equal(withRows(29_000), null);
   assert.equal(withRows(40_000, T('2026-10-21T01:59:00Z')), null);
-  assert.equal(withRows(9_000, T('2026-10-21T02:00:00Z'))!.severity, 'P2'); // 9 % by 02:00 projects to 108 %
+  assert.equal(withRows(9_000, T('2026-10-21T02:00:00Z'))!.severity, 'P2'); // 10 % by 02:00 projects to 120 %
   const yesterday = structuredClone(busy);
   yesterday.budget.day = '2026-10-20';
   assert.equal(budgetFinding(yesterday, ref), null);
@@ -653,7 +653,11 @@ test('budget at 12:00Z: doRowsWritten 40,000 P2, 33,000 a P4, 32,000 none; none 
   Object.assign(several.budget, { doRowsRead: 3_500_000, doGbSec: 'lots', doRequests: -5 });
   const s = budgetFinding(several, ref)!;
   assert.deepEqual([s.severity, s.members], ['P2', ['doRowsRead', 'doRowsWritten']]);
-  assert.match(s.text, /doRowsRead, is at 70\.0 % of its cap by 12:00 UTC, projected 140\.0 %.*; also past 65\.0 %: doRowsWritten 80\.0 %$/);
+  assert.match(s.text, /doRowsRead, is at 71\.4 % of its cap by 12:00 UTC, projected 142\.9 %.*; also past 65\.0 %: doRowsWritten 88\.9 %$/);
+  // D1 rows written have a cap of their own; a document without the counter is judged by the others.
+  const writes = structuredClone(busy);
+  Object.assign(writes.budget, { doRowsWritten: 0, d1RowsWritten: 8_000 });
+  assert.deepEqual([budgetFinding(writes, ref)!.severity, budgetFinding(writes, ref)!.members], ['P2', ['d1RowsWritten']]);
 });
 
 test('budget: the headroom rule and the feed/config ages are gone; the low-headroom fixture is judged by its projection', () => {
@@ -663,10 +667,10 @@ test('budget: the headroom rule and the feed/config ages are gone; the low-headr
   const ages = structuredClone(HEALTHY);
   Object.assign(ages, { feed_manifest_generated_ms: NOW - 3 * HOUR, feed_manifest_age_s: 10_800, config_bundle_generated_ms: NOW - 20 * DAY, config_bundle_age_s: 20 * 86_400, config_policy_age_s: null });
   assert.deepEqual(evaluateStatus(ages, { nowMs: NOW }).findings, []);
-  // 88,000 rows written by 19:47Z project to 107 % of the cap: the budget rule, not the headroom.
+  // 88,000 rows written by 19:47Z project to 119 % of the cap: the budget rule, not the headroom.
   const low = evaluateStatus(statusFixture('low-headroom'), { nowMs: NOW });
   assert.deepEqual(sev(low), ['alerts:budget P2']);
-  assert.match(low.findings[0]!.text, /doRowsWritten, is at 88\.0 % of its cap by 19:47 UTC, projected 106\.7 %/);
+  assert.match(low.findings[0]!.text, /doRowsWritten, is at 97\.8 % of its cap by 19:47 UTC, projected 118\.6 %/);
   // No budget block at all: the key is not judged.
   const absent = structuredClone(HEALTHY);
   delete absent.budget;

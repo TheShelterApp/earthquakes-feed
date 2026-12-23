@@ -314,16 +314,17 @@ export const RULES = Object.freeze({
   }),
   'alerts:budget': rule('alerts:budget', {
     title: 'free-tier budget projected over the line',
-    // The tightest of the gateway's five daily ratios (its own estimates, not Cloudflare billing), projected to the
-    // end of the UTC day (ratio / fraction of the day passed), only from 02:00 UTC: P2 at 0.75; P4 from 0.65 (the
-    // band that keeps an open entry open); absent below 0.65 or on a new UTC day.
+    // The tightest of the gateway's six daily ratios (its own estimates against the caps it stops at, which leave room
+    // for the account's other Workers; not Cloudflare billing), projected to the end of the UTC day (ratio / fraction of
+    // the day passed), only from 02:00 UTC: P2 at 0.75; P4 from 0.65 (the band that keeps an open entry open); absent
+    // below 0.65 or on a new UTC day.
     board: 'alerts', class: 'capacity', severity: 'P2', key: 'alerts:budget', check: 'gh-capacity',
     limits: {
       enterShare: 0.75,
       resolveShare: 0.65,
       projectFromMs: 2 * HOUR,
       // alerts-gateway src/status/budget.ts FREE_TIER, by status.json budget field.
-      caps: { doRequests: 100_000, d1Reads: 5_000_000, doRowsRead: 5_000_000, doRowsWritten: 100_000, doGbSec: 13_000 },
+      caps: { doRequests: 90_000, d1Reads: 3_000_000, d1RowsWritten: 20_000, doRowsRead: 4_900_000, doRowsWritten: 90_000, doGbSec: 12_500 },
     },
   }),
   'alerts:degraded': rule('alerts:degraded', {

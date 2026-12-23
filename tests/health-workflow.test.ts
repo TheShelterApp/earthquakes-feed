@@ -269,3 +269,20 @@ test('walks: a blocked marker is a warning on a green run and the artifact walk-
   // first-solutions' collect writes its marker under FIRST_SOLUTIONS_OUT, which the workflow sets to fs-out.
   assert.match(read('.github/workflows/first-solutions.yml'), /\n {10}FIRST_SOLUTIONS_OUT: fs-out\n/);
 });
+
+// The Pages token's expiry marker: aggregate.yml writes it with the token, health's feed job reads it.
+test('aggregate.yml checks the Pages token and uploads the marker health reads; neither step can fail the run', () => {
+  const aggregate = job(read('.github/workflows/aggregate.yml'), 'aggregate');
+  const { limits } = RULES['platform:cf-token-expiry'];
+  const check = stepWith(aggregate, 'run: node scripts/token-expiry-check.mjs');
+  assert.ok(check.includes('\n          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}\n'));
+  assert.ok(check.includes('\n          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}\n'));
+  assert.ok(check.includes('--marker "$RUNNER_TEMP/cf-token-expiry/cf-token-expiry.json"'));
+  const upload = stepWith(aggregate, `name: ${String(limits.artifact)}\n`);
+  assert.ok(upload.includes('path: ${{ runner.temp }}/cf-token-expiry/cf-token-expiry.json\n'));
+  assert.ok(upload.includes('retention-days: 2\n') && upload.includes('if-no-files-found: ignore\n'));
+  for (const step of [check, upload]) assert.ok(step.includes('continue-on-error: true\n'), step);
+  // Before `npm ci`: the script is dependency-free, and a run that fails later still reported.
+  assert.ok(aggregate.indexOf('run: node scripts/token-expiry-check.mjs') < aggregate.indexOf('- run: npm ci'));
+  assert.deepEqual(limits.workflows, ['aggregate.yml']);
+});

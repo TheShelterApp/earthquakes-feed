@@ -894,9 +894,17 @@ export function reconcile(prevState, findings, nowMs, silences = [], context = {
         byRatio = true;
       }
       e.pending = pending;
+      // A rule that lists its P4 (platform:cf-token-expiry) keeps a row below its line. An open row that crosses that
+      // line, either way, starts a new episode: its next P1/P2 is announced and gets its own red first hour.
+      if (r.listsP4 && e.open && pending === null && notifiable(e.severity) !== notifiable(eff)) {
+        e.open = false;
+        logEvent(e, 'resolve');
+        if (e.mentioned) resolvedMentioned.push({ ...e });
+        e.firstSeenMs = nowMs; // the new episode is dated from this run
+      }
       // A shadow rule whose own severity is P4 (the canary, the latency rule) enters at P4: its line is the presence
-      // itself (the canary) or its ratio (latency). Every other entry needs P1-P3.
-      const enters = notifiable(eff) || (r.shadow && r.severity === 'P4' && pending === null && (r.ratio ? byRatio : true));
+      // itself (the canary) or its ratio (latency). Every other entry needs P1-P3, or a rule that lists its P4.
+      const enters = notifiable(eff) || (r.listsP4 && pending === null) || (r.shadow && r.severity === 'P4' && pending === null && (r.ratio ? byRatio : true));
       if (enters && !e.open) {
         e.open = true;
         e.openedMs = nowMs;
@@ -1192,7 +1200,7 @@ function gapText(gap) {
 function buildAnnotations(entries, selftestFinding, ctx, gap) {
   const out = [];
   for (const e of [...entries].filter((x) => x.open).sort(byWorst)) {
-    const level = e.shadow ? 'notice' : redSeverity(e.severity) ? 'error' : 'warning';
+    const level = e.shadow || e.severity === 'P4' ? 'notice' : redSeverity(e.severity) ? 'error' : 'warning';
     const flags = [e.shadow ? 'shadow rule: log only' : null, e.muted ? `muted: ${e.muted.note}` : null, e.frozen, heldBelowRed(e) ? BELOW_LINE_NOTE : null].filter(Boolean);
     out.push(annotation(level, `${e.severity} ${e.key}`, `${e.text}${flags.length > 0 ? ` (${flags.join('; ')})` : ''}`));
   }

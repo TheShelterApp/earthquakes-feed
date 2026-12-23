@@ -2185,3 +2185,71 @@ test('the copies on every board: the last applied document is the max per evalua
   assert.equal(r.state.feed!.evaluators.platform, now - 25 * MIN);
   assert.ok(!r.annotations.some((a) => a.includes('Health liveness')), 'the newest board was written 15 min ago: no gap');
 });
+
+// ---------------------------------------------------------------------------------------------------------
+// The feed's own Cloudflare tokens (platform:cf-token-expiry:<token>), a rule that lists its P4
+
+const tokenRow = (severity: Severity, text: string): Finding => f('platform:cf-token-expiry', { id: 'api', severity, sinceMs: null, text });
+const TOKEN_KEY = 'platform:cf-token-expiry:api';
+
+test('token expiry: no expiry set is a P4 row without a comment; a P2 and a P1 are announced, and a P4 after them is quiet', () => {
+  const w = new World();
+  const unset = tokenRow('P4', 'CF_API_TOKEN (the Pages deploy): no expiry set');
+  for (const iso of every15('2026-10-21T08:07:00Z', '2026-10-21T08:37:00Z')) {
+    const r = w.run(iso, { feed: [unset] }, ME);
+    assert.deepEqual([w.entry(TOKEN_KEY)!.open, w.entry(TOKEN_KEY)!.severity, r.exitCode, r.comments.length], [true, 'P4', 0, 0], iso);
+    assert.deepEqual(r.labels.platform, ['health-board', 'health:ok'], iso);
+    assert.ok(r.annotations.every((a) => !/^::(error|warning)/.test(a)), r.annotations.join('\n'));
+  }
+  assert.match(w.bodies.platform!, /platform:cf-token-expiry:api/);
+  assert.match(w.bodies.platform!, /no expiry set/);
+
+  const due = tokenRow('P2', 'CF_API_TOKEN (the Pages deploy) expires in 21 day(s)');
+  const first = w.run('2026-10-21T08:52:00Z', { feed: [due] }, ME);
+  assert.equal(mentioning(first).length, 1);
+  assert.match(first.comments[0]!.body, /\*\*P2 · `platform:cf-token-expiry:api`\*\* Cloudflare token expiring — .*expires in 21 day\(s\)/);
+  assert.equal(first.exitCode, 1, 'a new P2 is red for its first hour');
+  assert.deepEqual(first.labels.platform, ['health-board', 'health:p2']);
+  assert.equal(w.run('2026-10-21T09:07:00Z', { feed: [due] }, ME).comments.length, 0);
+  assert.equal(w.run('2026-10-21T10:07:00Z', { feed: [due] }, ME).exitCode, 0, 'green after the first hour');
+
+  const urgent = w.run('2026-10-21T11:07:00Z', { feed: [tokenRow('P1', 'CF_API_TOKEN (the Pages deploy) expires in 7 day(s)')] }, ME);
+  assert.deepEqual([urgent.exitCode, mentioning(urgent).length], [1, 1]);
+  assert.equal(w.entry(TOKEN_KEY)!.episodeSinceMs, T('2026-10-21T08:52:00Z'), 'the episode starts where the row crossed the line');
+
+  // A token without an expiry in its place: the row is listed again and the run is green.
+  const replaced = w.run('2026-10-21T11:22:00Z', { feed: [unset] }, ME);
+  assert.deepEqual([w.entry(TOKEN_KEY)!.open, w.entry(TOKEN_KEY)!.severity, replaced.exitCode, mentioning(replaced).length], [true, 'P4', 0, 0]);
+  assert.deepEqual(replaced.labels.platform, ['health-board', 'health:ok']);
+  assert.match(replaced.comments[0]!.body, /^\*\*Resolved · `platform:cf-token-expiry:api`\*\* .*the P1 is over/);
+  assert.equal(w.entry(TOKEN_KEY)!.episodeSinceMs, T('2026-10-21T11:22:00Z'));
+  assert.equal(w.run('2026-10-21T11:37:00Z', { feed: [unset] }, ME).comments.length, 0);
+});
+
+test('token expiry: a row that cannot be judged stays; a token that is in order again resolves it', () => {
+  const w = new World();
+  w.run('2026-10-21T08:07:00Z', { feed: [tokenRow('P4', 'no expiry set')] });
+  for (const iso of every15('2026-10-21T08:22:00Z', '2026-10-21T09:22:00Z')) w.run(iso, {}, { unjudged: { feed: [TOKEN_KEY] } });
+  assert.equal(w.entry(TOKEN_KEY)!.open, true);
+  for (const iso of every15('2026-10-21T09:37:00Z', '2026-10-21T10:37:00Z')) w.run(iso, {});
+  assert.notEqual(w.entry(TOKEN_KEY)?.open, true);
+  assert.equal(w.comments.length, 0);
+});
+
+test('token expiry marker: with none on record it is held 24 h from the first run that saw it; an older one is a row on the second run', () => {
+  const none = f('watcher:cf-token-marker', { sinceMs: null, text: 'no expiry marker of CF_API_TOKEN on record' });
+  const w = new World();
+  for (const iso of ['2026-10-20T08:07:00Z', '2026-10-20T08:22:00Z', '2026-10-21T07:52:00Z']) {
+    const r = w.run(iso, { feed: [none] });
+    assert.deepEqual([w.entry('watcher:cf-token-marker')?.open ?? false, r.comments.length, r.exitCode], [false, 0, 0], iso);
+  }
+  const late = w.run('2026-10-21T08:22:00Z', { feed: [none] });
+  assert.deepEqual([w.entry('watcher:cf-token-marker')!.open, late.comments.length, late.exitCode], [true, 1, 0]);
+
+  const stale = new World();
+  const old = f('watcher:cf-token-marker', { sinceMs: T('2026-10-21T08:00:00Z'), text: 'the newest expiry marker of CF_API_TOKEN is 25 h old' });
+  stale.run('2026-10-21T09:07:00Z', { feed: [old] });
+  assert.equal(stale.entry('watcher:cf-token-marker')?.open ?? false, false, 'one run confirms nothing');
+  const second = stale.run('2026-10-21T09:22:00Z', { feed: [old] });
+  assert.deepEqual([stale.entry('watcher:cf-token-marker')!.open, second.comments.length, second.exitCode], [true, 1, 0]);
+});

@@ -81,6 +81,26 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      # The Pages token's expiry (scripts/token-expiry-check.mjs): only a job that holds a token can ask Cloudflare for
+      # its date. Four times a day (the script decides when) it writes a marker with the secret's name, status and days
+      # left, never its value, which health's feed job reads (platform:cf-token-expiry:api). Dependency-free, before
+      # `npm ci`; neither step can fail the run.
+      - name: Check the Pages token's expiry
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: node scripts/token-expiry-check.mjs --marker "$RUNNER_TEMP/cf-token-expiry/cf-token-expiry.json"
+      - name: Upload the token expiry marker
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cf-token-expiry
+          path: ${{ runner.temp }}/cf-token-expiry/cf-token-expiry.json
+          if-no-files-found: ignore
+          retention-days: 2
+          overwrite: true
       - run: npm ci
       - name: State hydrate
         # Storage phase 3b (APIs.md "Repository size", src/event-map-store.ts hydrate): the state store holds the only

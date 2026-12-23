@@ -117,6 +117,10 @@ function failingFor(spec: Record<string, number | null | [number | null, Record<
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
+/** tokens/verify of TOKEN_ENV's account, and its answer for a token of this expiry (none: no expiry set). */
+const VERIFY_URL = 'https://api.cloudflare.com/client/v4/accounts/acct123/tokens/verify';
+const verified = (expiresOn?: string, status = 'active') => ({ success: true, errors: [], result: { id: 'f0', status, ...(expiresOn === undefined ? {} : { expires_on: expiresOn }) } });
+
 /** A fake fetch that answers from a queue per URL and records every call. */
 function fakeFetch(routes: Record<string, Array<Response | Error>>) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -925,7 +929,8 @@ interface RunOptions {
 async function run(opts: RunOptions) {
   const lines: string[] = [];
   const written: Record<string, string> = {};
-  const f = fakeFetch(opts.routes ?? {});
+  // The analytics token's own expiry is asked whenever the token and the account id are set.
+  const f = fakeFetch({ [VERIFY_URL]: [jsonResponse(verified('2027-12-01T00:00:00Z'))], ...(opts.routes ?? {}) });
   const code = await main({
     argv: opts.argv ?? [],
     env: opts.env ?? {},
@@ -1058,9 +1063,9 @@ test('main plain mode: the usage half fails at 80 % and sends the token only to 
   assert.equal(ok.code, 0);
   assert.match(ok.out, /account usage today \(UTC\): Workers requests 16150\/100000/);
   assert.doesNotMatch(ok.out, /shelter-api-prod|00000000-0000/, 'no Worker or database names in the public run log');
-  assert.deepEqual(ok.calls.map((c) => c.url).sort(), [CANARY_URL, GRAPHQL_URL, STATUS_URL].sort());
+  assert.deepEqual(ok.calls.map((c) => c.url).sort(), [CANARY_URL, GRAPHQL_URL, STATUS_URL, VERIFY_URL].sort());
   for (const c of ok.calls) {
-    assert.equal(new Headers(c.init?.headers).get('authorization'), c.url === GRAPHQL_URL ? 'Bearer test-token' : null, c.url);
+    assert.equal(new Headers(c.init?.headers).get('authorization'), c.url === GRAPHQL_URL || c.url === VERIFY_URL ? 'Bearer test-token' : null, c.url);
   }
   const gql = ok.calls.find((c) => c.url === GRAPHQL_URL)!;
   assert.equal(gql.init?.method, 'POST');
@@ -1122,7 +1127,7 @@ test('main: a bad argument is watcher:alerts-watchdog with --findings (exit 0), 
   const d = bad.doc(OUT);
   assert.deepEqual(d.findings.map((f) => [f.key, f.rule, f.severity, f.board]), [['watcher:alerts-watchdog', 'watcher', 'P3', 'platform']]);
   assert.match(d.findings[0]!.text, /cannot run: unknown argument "--max-age-sec"/);
-  assert.deepEqual(d.unjudged, ['alerts:*', 'platform:cf-usage']);
+  assert.deepEqual(d.unjudged, ['alerts:*', 'platform:cf-usage', 'platform:cf-token-expiry:analytics']);
   assert.doesNotMatch(bad.out, /::error/);
 
   const plainBad = await run({ argv: ['--bogus'] });
@@ -1272,4 +1277,43 @@ test('every emitted finding validates against its rule, and the rules used are t
   }
   for (const r of rules) assert.equal(RULES[r as keyof typeof RULES].phase, 1, r);
   assert.ok(![...rules].some((r) => r === 'alerts:dispatch' || r === 'alerts:fanout'));
+});
+
+// --- the analytics token's own expiry (scripts/lib/cf-token.mjs) ---
+
+test('main --findings: the analytics token is P2 at 21 days, P1 at 7, P4 without an expiry, nothing further out', async () => {
+  const routes = (verify: Response) => ({ [STATUS_URL]: [jsonResponse(HEALTHY)], [GRAPHQL_URL]: [jsonResponse(cfFixture('usage-ok'))], [VERIFY_URL]: [verify] });
+  const at = (days: number) => jsonResponse(verified(new Date(NOW + days * 86_400_000).toISOString()));
+  const judged = async (verify: Response) => {
+    const r = await run({ routes: routes(verify), argv: ['--findings', OUT, '--no-canary'], env: TOKEN_ENV });
+    assert.equal(r.code, 0);
+    assert.doesNotMatch([r.out, ...Object.values(r.written)].join('\n'), /test-token/);
+    return { r, rows: r.doc(OUT).findings.map((f) => `${f.key} ${f.severity}`), unjudged: r.doc(OUT).unjudged };
+  };
+  assert.deepEqual((await judged(at(22))).rows, []);
+  assert.deepEqual((await judged(at(21))).rows, ['platform:cf-token-expiry:analytics P2']);
+  assert.deepEqual((await judged(at(8))).rows, ['platform:cf-token-expiry:analytics P2']);
+  assert.deepEqual((await judged(at(7))).rows, ['platform:cf-token-expiry:analytics P1']);
+  const unset = await judged(jsonResponse(verified()));
+  assert.deepEqual(unset.rows, ['platform:cf-token-expiry:analytics P4']);
+  assert.match(unset.r.doc(OUT).findings[0]!.text, /^CF_ANALYTICS_TOKEN \(the account usage checks\): no expiry set/);
+  assert.match(unset.r.out, /token expiry: CF_ANALYTICS_TOKEN active, no expiry set/);
+
+  // Cloudflare does not say: unjudged, never a pass, and a watcher finding.
+  const refused = await judged(jsonResponse({ success: false, errors: [{ message: 'bad token test-token' }] }, 500));
+  assert.deepEqual([refused.rows, refused.unjudged], [['watcher:cf-token-expiry-analytics P3'], ['alerts:canary', 'platform:cf-token-expiry:analytics']]);
+  assert.match(refused.r.doc(OUT).findings[0]!.text, /could not be checked \(tokens\/verify answered HTTP 500\)/);
+});
+
+test('main: the token expiry row has its own annotation title; without the account id it stays unjudged', async () => {
+  const due = await run({
+    routes: { [STATUS_URL]: [jsonResponse(HEALTHY)], [GRAPHQL_URL]: [jsonResponse(cfFixture('usage-ok'))], [VERIFY_URL]: [jsonResponse(verified(new Date(NOW + 86_400_000 * 3).toISOString()))] },
+    argv: ['--no-canary'],
+    env: TOKEN_ENV,
+  });
+  assert.equal(due.code, 1);
+  assert.match(due.out, /^::error title=Cloudflare token expiring::platform:cf-token-expiry:analytics: CF_ANALYTICS_TOKEN .* expires in 3 day\(s\)/m);
+  const noAccount = await run({ routes: { [STATUS_URL]: [jsonResponse(HEALTHY)] }, argv: ['--findings', OUT, '--no-canary'], env: { CF_ANALYTICS_TOKEN: 'test-token' } });
+  assert.deepEqual(noAccount.doc(OUT).unjudged.filter((k) => k.startsWith('platform:cf-token-expiry')), ['platform:cf-token-expiry:analytics']);
+  assert.deepEqual(noAccount.calls.map((c) => c.url), [STATUS_URL]);
 });

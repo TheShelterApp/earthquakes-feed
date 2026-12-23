@@ -361,7 +361,9 @@ variable.
 
 1. **Bootstrap the data branch:** `bash scripts/bootstrap-data-branch.sh && git push -u origin data`
 2. **Cloudflare Pages** (for the live surface): create a Direct-Upload Pages project,
-   point your domain at it, and add repo secrets `CF_API_TOKEN` + `CF_ACCOUNT_ID`.
+   point your domain at it, and add repo secrets `CF_API_TOKEN` + `CF_ACCOUNT_ID`. Give the API token an expiry date:
+   four times a day `aggregate` asks Cloudflare how long it has left and uploads a marker (the secret's name, its status
+   and the days left, never the value), which the health boards count down (`platform:cf-token-expiry:api`).
 3. **Enable Actions.** `aggregate` (with its derive steps) runs on a cron. Because GitHub throttles low-activity
    schedules, an external 5-minute heartbeat (`workflow_dispatch`) is recommended for tight freshness.
 4. **The state store** (storage phase 3, required since phase 3b: it holds the event map, and the feed's state steps
@@ -445,13 +447,15 @@ minutes (one that was cancelled or skipped does not count). One health run runs 
   writes one findings document (the artifact `findings-<evaluator>`) and stays green whatever it judged; only a crash,
   or a findings file it cannot write, turns its job red.
   - `feed` ([`scripts/feed-health.mjs`](scripts/feed-health.mjs)): the live `v1` and `v2` manifests, `v1/status.json`,
-    the files on `data`, the repository size, the walks' blocked markers and the writer queue (a GitHub read that fails
+    the files on `data`, the repository size, the walks' blocked markers, the writer queue and the Pages token's expiry
+    marker (`cf-token-expiry`, from the aggregate runs) (a GitHub read that fails
     is `watcher:feed-github`; a truncated listing of the `data` tree is a warning, and leaves `feed:size` as it was when
     it shows no file over the line).
   - `alerts` ([`scripts/alerts-watchdog.mjs`](scripts/alerts-watchdog.mjs)): The Shelter's alert pipeline, from the
     alerts-gateway's public `https://data.theshelter.app/alerts/status.json`, the USGS `4.5_hour` canary and, with the
     `CF_ANALYTICS_TOKEN` secret, the account's daily usage (only account totals are logged, and an API error is
-    redacted of the token and the account id: the run logs are public). The gateway constants it mirrors (polling,
+    redacted of the token and the account id: the run logs are public) and how long that token itself has left
+    (`platform:cf-token-expiry:analytics`). The gateway constants it mirrors (polling,
     backoff, providers, free-tier caps) are checked against `tests/fixtures/platform-constants.json`: when the gateway
     changes one, update the mirror and that snapshot (`tests/platform-constants.test.ts` compares the snapshot with a
     platform checkout when one is at hand).
@@ -496,7 +500,7 @@ minutes (one that was cancelled or skipped does not count). One health run runs 
 | P1 page | Alerts are not reaching users, or will stop within hours or days | Red on every run while it holds | With `HEALTH_MENTION`: a comment that mentions the owner when it opens, rises or escalates, one without a mention when it resolves; else a silent row |
 | P2 urgent | Redundancy lost, or a symptom a fallback still covers | Red during its first hour, then green with `::error::` | As P1 |
 | P3 ticket | Act within days, or one external source has been out long enough to matter | Green with `::warning::` | One comment when it enters, one when it escalates |
-| P4 info | Normal churn, or a condition below its line | Green | The job summary only |
+| P4 info | Normal churn, or a condition below its line | Green | The job summary only; `platform:cf-token-expiry:*` also keeps a row ("no expiry set"), without a comment |
 
 Red only on evidence: a P1 or P2 entry held open only by its resolve count, or by a P4 sample below its line (two
 providers still down after all three were), is not red. A single external source, a maintenance walk and the watcher
@@ -583,7 +587,9 @@ hundred, the board is not written at all: exit 3). The label `health:p1` … `he
 | `config:bundle` | P3 / P2 / P1 | The older of the config bundle's data copy and the signed policy over 5 / 10 / 25 days (the bundle expires at 30); or the copy's version behind `/healthz` for 24 h (a partial publish) | Rerun the config bundle's refresh, then check the copy reaches the host's version |
 | `config:bundle:staging`, `config:bundle:dev` | P3 | That environment's bundle, by the `expiresAt` its config Worker's `/healthz` serves: under 25 days left (no refresh for over 5 of its 30), or expired; a host without `expiresAt` is not judged | Rerun the config refresh for that environment (the config repo's `publish.yml`, which refreshes every environment twice a week) |
 | `platform:cf-usage` | P2 / P1 | Only with `CF_ANALYTICS_TOKEN`: Workers requests or D1 rows written at 80 % (or a projected 100 %) / 95 % of the free daily caps | What spends them; the caps reset at 00:00 UTC |
-| `watcher:<name>` | P3 (2nd run) | The monitoring itself: an evaluator without findings, a refused token, a usage query that failed, a GitHub read of the feed job (`feed-github`), the state Worker's budget unreadable (`feed-state`), board comments `reconcile` could not post (`reconcile`), no selftest for 35 days (`selftest-overdue`), a `HEALTH_MENTION` that is set but names no user, so no push goes out (`mention`) | The job's log; the frozen rows wait for it; `selftest-overdue`: run the selftest; `mention`: set `HEALTH_MENTION` to the owner's user login |
+| `platform:cf-token-expiry:<token>` | P4 / P2 / P1 | One of the feed's own Cloudflare tokens (`api`: `CF_API_TOKEN`, from the newest aggregate marker; `analytics`: `CF_ANALYTICS_TOKEN`, asked by the `alerts` job): P2 at 21 days or less, P1 at 7 or less or when Cloudflare reports it as not active; P4 "no expiry set" for a token without a date, listed on the board without a comment | Create a new token (with an expiry), verify it, put it into the repository secret, then delete the old one |
+| `watcher:cf-token-marker` | P3 (2nd run) | No marker of `CF_API_TOKEN` younger than 24 h (with none on record at all, 24 h after the first run that saw that); `platform:cf-token-expiry:api` is not judged meanwhile | The "Check the Pages token's expiry" step of the aggregate runs: it warns when the secret is unset or Cloudflare does not answer |
+| `watcher:<name>` | P3 (2nd run) | The monitoring itself: an evaluator without findings, a refused token, a usage query that failed, the analytics token's expiry not answered (`cf-token-expiry-analytics`), a GitHub read of the feed job (`feed-github`), the state Worker's budget unreadable (`feed-state`), board comments `reconcile` could not post (`reconcile`), no selftest for 35 days (`selftest-overdue`), a `HEALTH_MENTION` that is set but names no user, so no push goes out (`mention`) | The job's log; the frozen rows wait for it; `selftest-overdue`: run the selftest; `mention`: set `HEALTH_MENTION` to the owner's user login |
 
 **Silences.** The repository variable `HEALTH_SILENCES` mutes a key's comments and mentions until a date, with no commit:
 `key=until,reason;…`, where `key` is exact or a prefix ending in `*` and `until` is `YYYY-MM-DD` (the end of that UTC day)

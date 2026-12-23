@@ -35,6 +35,9 @@
 //     newest repo-size-samples artifact this job keeps (feed:repo-growth; `--samples` writes the next one). Only
 //     artifacts of scheduled or dispatched runs of the expected workflow on main count, and a search that cannot settle
 //     which is the newest is a failed read: its key is unjudged, and no new sample series is written;
+//   - with GH_TOKEN, the newest cf-token-expiry marker of the aggregate runs (scripts/token-expiry-check.mjs):
+//     platform:cf-token-expiry:api, the days CF_API_TOKEN has left (scripts/lib/cf-token.mjs). No marker younger than
+//     24 h leaves it unjudged (watcher:cf-token-marker);
 //   - with the job's OIDC token (permissions: id-token: write), the state Worker's GET /v1/budget (feed:state-budget);
 //     the token goes to that host only. A read that fails is the finding watcher:feed-state.
 //
@@ -54,6 +57,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { annotation, fetchJson } from './alerts-watchdog.mjs';
+import { describeToken, judgeToken, MARKER_NAME, readMarker, tokenKey, TOKENS } from './lib/cf-token.mjs';
 import { ageText, findingsDocument, makeFinding, oneLine, RULES, utcText } from './lib/findings.mjs';
 import { findTrustedArtifacts } from './lib/trusted-runs.mjs';
 import { describe as describeQueue, describeForeign, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
@@ -877,6 +881,35 @@ export function evaluateRepoGrowth(samples, nowMs, kb) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// The Pages token's expiry: platform:cf-token-expiry:api
+
+/**
+ * platform:cf-token-expiry:api from the newest cf-token-expiry marker younger than maxAgeMs. An older one or none at all
+ * leaves it unjudged, never passed, and is watcher:cf-token-marker (from the age line when the marker's age is known).
+ * A failed read leaves both unjudged, and evaluateFeed names it in watcher:feed-github.
+ */
+export function evaluateCfToken(read, nowMs) {
+  const { maxAgeMs } = RULES['platform:cf-token-expiry'].limits;
+  const key = tokenKey('api');
+  const { secret } = TOKENS.api;
+  if (!read || !read.ok) return { findings: [], unjudged: [key, 'watcher:cf-token-marker'], notes: [`token expiry: marker unreadable (${oneLine(read ? read.message : 'not read', 200)})`] };
+  const m = read.marker;
+  if (!m || !m.token || nowMs - m.createdAtMs >= maxAgeMs) {
+    const what = m ? `the newest expiry marker of ${secret} is ${ageText(nowMs - m.createdAtMs)} old (run ${m.runId ?? '?'})` : `no expiry marker of ${secret} on record`;
+    return {
+      findings: [makeFinding('watcher:cf-token-marker', {
+        sinceMs: m ? m.createdAtMs + maxAgeMs : null,
+        text: `${what}, over ${ageText(maxAgeMs)}: ${key} is not judged; see the "Check the Pages token's expiry" step of the aggregate runs`,
+      })],
+      unjudged: [key],
+      notes: [],
+    };
+  }
+  const finding = judgeToken('api', m.token);
+  return { findings: finding ? [finding] : [], unjudged: [], notes: [`token expiry: ${secret} ${describeToken(m.token)} (marker of ${utcText(m.createdAtMs)}, run ${m.runId ?? '?'})`] };
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // The whole document
 
 /** The source ids of providers/registry.json ({providers: [{id}]}, or a bare array of {id}). */
@@ -1040,6 +1073,8 @@ export function evaluateFeed(inputs) {
   // Before the writer queue's part, which stays last.
   if (inputs.stateShadow) parts.splice(parts.length - 1, 0, `state=${inputs.stateShadow.ok ? `${inputs.stateShadow.markers.length} report(s)` : 'unread'}`);
 
+  if (inputs.cfToken) add(evaluateCfToken(inputs.cfToken, nowMs));
+
   // The GitHub reads (not in a local run): one that failed froze its keys above; watcher:feed-github says so on the
   // platform board, or a read that keeps failing (a lost `actions: read`, an API outage) would freeze them unseen.
   if (!inputs.githubSkipped) {
@@ -1051,10 +1086,10 @@ export function evaluateFeed(inputs) {
     for (const r of inputs.walks ?? []) if (!r.ok) failed.push([`walks:${r.workflow}`, `the ${r.workflow} walk's marker`, r.message]);
     if (!wq || !wq.ok) failed.push(['writer-queue', 'the writer queue', wq ? wq.message : 'not read']);
     else if (unjudged.includes('feed:writer-queue')) failed.push(['writer-queue', 'the writer queue', 'more open runs than were read']);
-    for (const [member, what, r] of [['state-shadow', 'the state-shadow markers', inputs.stateShadow], ['state-gc', 'the state-gc marker', inputs.stateGc], ['state-backup', 'the state-backup marker', inputs.stateBackup], ['repo-size-samples', 'the repository-size samples', inputs.repoSamples]]) {
+    for (const [member, what, r] of [['state-shadow', 'the state-shadow markers', inputs.stateShadow], ['state-gc', 'the state-gc marker', inputs.stateGc], ['state-backup', 'the state-backup marker', inputs.stateBackup], ['repo-size-samples', 'the repository-size samples', inputs.repoSamples], [MARKER_NAME, "the Pages token's expiry marker", inputs.cfToken]]) {
       if (r && !r.ok) failed.push([member, what, r.message]);
     }
-    const ghKeys = new Set(['feed:repo-size', 'feed:size', 'feed:writer-queue', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth']);
+    const ghKeys = new Set(['feed:repo-size', 'feed:size', 'feed:writer-queue', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', tokenKey('api')]);
     const frozen = [...new Set(unjudged)].filter((k) => ghKeys.has(k) || k.startsWith('walks:') || (k === 'feed:state-shadow' && inputs.stateShadow && !inputs.stateShadow.ok));
     if (failed.length > 0) findings.push(githubWatcher(failed, frozen));
   }
@@ -1165,6 +1200,7 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
       stateGc: Promise.resolve({ ok: false, message }),
       stateBackup: Promise.resolve({ ok: false, message }),
       repoSamples: Promise.resolve({ ok: false, message }),
+      cfToken: Promise.resolve({ ok: false, message }),
       notes: [`GitHub parts not judged: ${message}`],
       skipped: local ? message : null,
     };
@@ -1244,11 +1280,24 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
       return { ok: true, json: (await jsonFiles(a))['repo-size'] ?? null };
     })(),
   );
+  // A few aggregate runs a day upload the Pages token's marker: only the listing is searched for it.
+  const expiry = RULES['platform:cf-token-expiry'].limits;
+  const cfToken = settle(
+    (async () => {
+      const [a] = await trusted(expiry, { listingOnly: true });
+      if (!a) return { ok: true, marker: null };
+      const marker = { createdAtMs: a.createdAtMs, runId: a.runId, token: null };
+      if (now() - a.createdAtMs >= expiry.maxAgeMs) return { ok: true, marker };
+      const token = readMarker((await jsonFiles(a))[MARKER_NAME]);
+      if (!token) throw new Error(`artifact ${a.id}: not a token expiry marker`);
+      return { ok: true, marker: { ...marker, token } };
+    })(),
+  );
   const writerQueue = readQueue({ repo, token, nowMs: now(), fetchImpl, sleep }).then(
     (q) => ({ ok: true, ...q }),
     (e) => ({ ok: false, message: errMsg(e) }),
   );
-  return { queue, repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, notes, skipped: null };
+  return { queue, repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, cfToken, notes, skipped: null };
 }
 
 /**
@@ -1349,7 +1398,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
   }
   const stats = { config: statsConfig, pointer, index: statsIndex };
 
-  const [repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, stateBudget] = await Promise.all([
+  const [repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, cfToken, stateBudget] = await Promise.all([
     gh.repoSize,
     gh.tree,
     gh.walks,
@@ -1358,6 +1407,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
     gh.stateGc,
     gh.stateBackup,
     gh.repoSamples,
+    gh.cfToken,
     stateOff ? null : readStateBudget({ env, fetchImpl, sleep }),
   ]);
   return {
@@ -1378,6 +1428,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
     stateGc: stateOff ? null : stateGc,
     stateBackup: stateOff ? null : stateBackup,
     repoSamples,
+    cfToken,
     stateBudget,
     stateOff,
     ids,

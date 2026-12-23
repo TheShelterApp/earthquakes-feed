@@ -1,6 +1,7 @@
 // Types for scripts/feed-health.mjs (dependency-free JavaScript, so the health workflow runs it without `npm ci`). Only
 // the tests import it from TypeScript.
 
+import type { TokenState } from './lib/cf-token.mjs';
 import type { Finding } from './lib/findings.mjs';
 import type { ForeignRun, QueueEntry } from './writer-queue.mjs';
 
@@ -113,6 +114,8 @@ export interface FeedInputs {
   stateOff?: boolean;
   /** The newest repo-size-samples document ({samples: [{atMs, kb}]}), null when there is none yet. */
   repoSamples?: { ok: true; json: unknown } | { ok: false; message: string };
+  /** The newest cf-token-expiry marker of a trusted aggregate run; `token` null when it is too old to be read. */
+  cfToken?: CfTokenRead;
   notes: string[];
 }
 
@@ -132,6 +135,11 @@ export function stateSteps(steps: unknown): Array<[string, Record<string, unknow
  *  `newestFailed`: the newest marker has a step not ok (feed:freshness then names the store). */
 export function evaluateStateShadow(read: StateShadowRead | undefined, nowMs: number): Judged & { newestFailed?: boolean };
 /** feed:state-gc (P2): no completed state GC run in 3 days, or none on record. */
+/** The Pages token's expiry marker as read. */
+export type CfTokenRead = { ok: true; marker: { createdAtMs: number; runId: number | null; token: TokenState | null } | null } | { ok: false; message: string };
+/** platform:cf-token-expiry:api; no marker younger than 24 h: unjudged and watcher:cf-token-marker. */
+export function evaluateCfToken(read: CfTokenRead | undefined, nowMs: number): Judged;
+
 export function evaluateStateGc(read: FeedInputs['stateGc'], nowMs: number): Judged;
 /** feed:state-backup: the newest daily state over 36 h old (P2) or 7 days (P1); no backup on record: P2. */
 export function evaluateStateBackup(read: FeedInputs['stateBackup'], nowMs: number): Judged;

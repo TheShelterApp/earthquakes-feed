@@ -96,8 +96,8 @@ jobs:
     permissions:
       contents: read
       # This run's created_at (its queue time), the walks' walk-blocked-<workflow> marker artifacts, the state jobs'
-      # markers (state-shadow, state-gc, state-backup), the repository-size samples and the writer queue (the
-      # unfinished runs and their jobs, scripts/writer-queue.mjs).
+      # markers (state-shadow, state-gc, state-backup), the repository-size samples, the Pages token's expiry marker
+      # (cf-token-expiry) and the writer queue (the unfinished runs and their jobs, scripts/writer-queue.mjs).
       actions: read
       # An OIDC token for the state store's GET /v1/budget (feed:state-budget): health.yml is one of its readers.
       id-token: write
@@ -145,7 +145,8 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-24.04
     # status.json: 3 tries x 15 s + 7 s backoff; the canary one 15 s try; the optional usage query the same as
-    # status.json. 5 min leaves room for checkout + setup-node.
+    # status.json, and the analytics token's expiry 2 tries x 10 s on each of 2 endpoints. 5 min leaves room for
+    # checkout + setup-node.
     timeout-minutes: 5
     permissions:
       contents: read
@@ -162,7 +163,8 @@ jobs:
           # Optional (owner): a read-only Cloudflare token with Account Analytics: Read. Unset -> the usage half
           # (platform:cf-usage) is skipped. The account queried is the CF_ANALYTICS_ACCOUNT_ID variable when set, else
           # the repo's CF_ACCOUNT_ID secret (the one the Pages deploy uses); a token without an account, or one that
-          # cannot see it, is the finding watcher:cf-usage.
+          # cannot see it, is the finding watcher:cf-usage. The same token is asked for its own expiry
+          # (platform:cf-token-expiry:analytics).
           CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
           CF_ACCOUNT_ID: ${{ vars.CF_ANALYTICS_ACCOUNT_ID || secrets.CF_ACCOUNT_ID }}
           # '1' on a selftest run (the dispatch input, or the monthly cron): the finding alerts:selftest (P1).

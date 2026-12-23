@@ -41,6 +41,9 @@
 // 95 % of a Workers Free daily cap, P2 at 80 % or a projected 100 % (from 02:00 UTC), P4 from 70 %. A token without
 // CF_ACCOUNT_ID, a refused token or an unavailable API is watcher:cf-usage; the API's error text is redacted of the
 // token and the account id before it reaches a finding or a log line. Without the token that half is skipped.
+// With the token and the account id, its own expiry is asked too (scripts/lib/cf-token.mjs):
+// platform:cf-token-expiry:analytics, P2 at 21 days or less, P1 at 7 or less, P4 'no expiry set'; an answer it cannot
+// get is watcher:cf-token-expiry-analytics.
 //
 // Two modes:
 //   --findings <path>  writes the findings document (evaluator `alerts`) for scripts/reconcile.mjs and exits 0 whatever
@@ -63,6 +66,7 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { checkToken, tokenKey } from './lib/cf-token.mjs';
 import { RULES, ageText, findingsDocument, makeFinding, oneLine, utcText } from './lib/findings.mjs';
 
 export const STATUS_URL = 'https://data.theshelter.app/alerts/status.json';
@@ -1018,7 +1022,7 @@ function findingAnnotation(f, tag) {
   if (f.key.startsWith(RULES.watcher.keyPrefix)) return annotation('error', 'Alert watchdog misconfigured', f.text);
   if (f.key === RULES['alerts:status:unreadable'].key) return annotation('error', 'Alert watchdog could not read status.json', f.text);
   const level = f.severity === 'P3' ? 'warning' : 'error';
-  const title = f.board === 'platform' ? 'Cloudflare free-tier usage high' : level === 'error' ? `${tag}Alert pipeline unhealthy` : 'Alert pipeline';
+  const title = f.rule === 'platform:cf-token-expiry' ? 'Cloudflare token expiring' : f.board === 'platform' ? 'Cloudflare free-tier usage high' : level === 'error' ? `${tag}Alert pipeline unhealthy` : 'Alert pipeline';
   return annotation(level, title, `${f.key}: ${f.text}`);
 }
 
@@ -1088,7 +1092,7 @@ export async function main({
       evaluator: 'alerts',
       generatedAtMs: now(),
       findings: [makeFinding('watcher', { id: 'alerts-watchdog', text: `the alert-pipeline watchdog cannot run: ${errMsg(e)}` })],
-      unjudged: ['alerts:*', 'platform:cf-usage'],
+      unjudged: ['alerts:*', 'platform:cf-usage', tokenKey('analytics')],
     });
     return finish(writeDocument(path, doc));
   }
@@ -1165,15 +1169,23 @@ export async function main({
     usage = usageFindings(await fetchUsage({ token, accountTag: env.CF_ACCOUNT_ID, nowMs, fetchImpl, sleep }), nowMs);
   }
 
-  const findings = [...status.findings, ...usage.findings];
-  const unjudged = [...new Set([...status.unjudged, ...usage.unjudged])];
-  notes.push(...status.notes, ...usage.notes);
+  // --- the analytics token's own expiry (without the account id, already watcher:cf-usage above, it stays unjudged) ---
+  let expiry = { findings: [], unjudged: token ? [tokenKey('analytics')] : [], notes: [], summary: '' };
+  if (token && env.CF_ACCOUNT_ID) {
+    expiry = await checkToken('analytics', { token: token.trim(), accountId: env.CF_ACCOUNT_ID.trim(), nowMs, fetchJson, fetchImpl, sleep });
+  }
+
+  const findings = [...status.findings, ...usage.findings, ...expiry.findings];
+  const unjudged = [...new Set([...status.unjudged, ...usage.unjudged, ...expiry.unjudged])];
+  notes.push(...status.notes, ...usage.notes, ...expiry.notes);
 
   log(`alerts status: ${status.summary}`);
   if (usage.summary !== '') log(`account usage today (UTC): ${usage.summary}`);
+  if (expiry.summary !== '') log(`token expiry: ${expiry.summary}`);
   for (const n of notes) log(`note: ${n}`);
   summaryLines.push(`- status.json: ${statusVerdict(status.findings)} · \`${status.summary}\``);
   if (usage.summary !== '') summaryLines.push(`- account usage: ${md(usage.summary)}`);
+  if (expiry.summary !== '') summaryLines.push(`- token expiry: ${md(expiry.summary)}`);
   for (const f of findings) {
     summaryLines.push(`- ${f.shadow ? 'shadow (would notify) ' : ''}**${f.severity}** \`${f.key}\` (${f.rule}): ${md(f.text)}`);
   }

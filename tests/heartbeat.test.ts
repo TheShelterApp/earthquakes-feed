@@ -168,6 +168,13 @@ test('heartbeat: the Worker has no HTTP surface', async () => {
   assert.match(toml, /^crons = \["\* \* \* \* \*"\]$/m);
 });
 
+test('heartbeat and state: Workers Logs are on with full sampling', () => {
+  const on = (section: string): RegExp => new RegExp(`^\\[${section.replaceAll('.', '\\.')}\\]\\nenabled = true\\nhead_sampling_rate = 1$`, 'm');
+  assert.match(readFileSync(here('../heartbeat/wrangler.toml'), 'utf8'), on('observability'));
+  const state = readFileSync(here('../state/wrangler.toml'), 'utf8');
+  for (const s of ['observability', 'env.staging.observability']) assert.match(state, on(s));
+});
+
 // --- The dispatch ledger: exactly one dispatch per (workflow, intended UTC minute) -----------------------------------
 
 /** A node:sqlite database behind the Durable Object's `ctx.storage.sql.exec` shape, with the ledger's schema. */

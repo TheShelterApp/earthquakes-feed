@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "generated": 1797983821951,
-  "generated_iso": "2026-12-22T23:57:01.951Z",
-  "head_seq": 411630,
-  "event_count": 49879,
+  "generated": 1797984133397,
+  "generated_iso": "2026-12-23T00:02:13.397Z",
+  "head_seq": 411635,
+  "event_count": 48925,
   "freshness": {
     "expected_interval_seconds": 300,
     "stale_after_seconds": 1800
@@ -15,12 +15,12 @@
     "all_hour": {
       "path": "v1/all_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_hour.geojson",
-      "count": 56
+      "count": 57
     },
     "1.0_hour": {
       "path": "v1/1.0_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_hour.geojson",
-      "count": 47
+      "count": 48
     },
     "2.5_hour": {
       "path": "v1/2.5_hour.geojson",
@@ -40,17 +40,17 @@
     "all_day": {
       "path": "v1/all_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_day.geojson",
-      "count": 1061
+      "count": 1060
     },
     "1.0_day": {
       "path": "v1/1.0_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_day.geojson",
-      "count": 902
+      "count": 900
     },
     "2.5_day": {
       "path": "v1/2.5_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/2.5_day.geojson",
-      "count": 262
+      "count": 261
     },
     "4.5_day": {
       "path": "v1/4.5_day.geojson",
@@ -65,12 +65,12 @@
     "all_week": {
       "path": "v1/all_week.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_week.geojson",
-      "count": 7846
+      "count": 7848
     },
     "1.0_week": {
       "path": "v1/1.0_week.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_week.geojson",
-      "count": 6519
+      "count": 6521
     },
     "2.5_week": {
       "path": "v1/2.5_week.geojson",
@@ -1098,7 +1098,6 @@
       "date": "2026-11-07",
       "path": "events/2026/11/07.ndjson",
       "url": "https://cdn.jsdelivr.net/gh/TheShelterApp/earthquakes-feed@data/events/2026/11/07.ndjson",
-      "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-11-07.geojson",
       "count": 974,
       "bytes": 2113989,
       "min_mag": -0.91,
@@ -1471,7 +1470,7 @@
     {
       "date": "2026-12-11",
       "path": "events/2026/12/11.ndjson",
-      "url": "https://earthquakes-feed.theshelter.app/events/2026/12/11.ndjson",
+      "url": "https://cdn.jsdelivr.net/gh/TheShelterApp/earthquakes-feed@data/events/2026/12/11.ndjson",
       "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-12-11.geojson",
       "count": 1092,
       "bytes": 2409921,
@@ -1488,7 +1487,7 @@
       "bytes": 2230499,
       "min_mag": -0.91432,
       "max_mag": 5.5,
-      "frozen": false
+      "frozen": true
     },
     {
       "date": "2026-12-13",
@@ -1594,8 +1593,8 @@
       "path": "events/2026/12/22.ndjson",
       "url": "https://earthquakes-feed.theshelter.app/events/2026/12/22.ndjson",
       "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-12-22.geojson",
-      "count": 1064,
-      "bytes": 2150167,
+      "count": 1068,
+      "bytes": 2156809,
       "min_mag": -0.77345,
       "max_mag": 5.4,
       "frozen": false
@@ -7422,26 +7421,26 @@
   "live": {
     "path": "v1/live/index.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/live/index.json",
-    "head_seq": 411630,
+    "head_seq": 411635,
     "window_days": 8
   },
   "event_detail": {
     "path_template": "v1/detail/{hour}.geojson",
     "url_template": "https://earthquakes-feed.theshelter.app/v1/detail/{hour}.geojson",
-    "first_hour": "2026-11-07T00",
+    "first_hour": "2026-11-08T00",
     "last_hour": "2026-12-23T00"
   },
   "live_month": {
     "path": "v1/live/month.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/live/month.json",
-    "head_seq": 411630,
+    "head_seq": 411635,
     "min_mag": 2.5,
     "window_days": 30
   },
   "stats": {
     "path": "v1/stats/index.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/stats/index.json",
-    "head_seq": 411630,
+    "head_seq": 411635,
     "format": 1
   }
 }

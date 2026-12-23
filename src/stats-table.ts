@@ -1,7 +1,10 @@
+import { DEPTH_KM_RANGE } from './admit.js';
 import { outsideAuthority } from './authority.js';
+import { NUMBER_KINDS } from './canonical.js';
 import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { reviewStatusOfRow } from './review-status.js';
 import type { Extra } from './types.js';
+import { TIME_MAX_MS, TIME_MIN_MS } from './util.js';
 
 /**
  * Statistics tables (format 1, APIs.md "Statistics"): the columnar event tables the app's Statistics screen reads
@@ -122,7 +125,17 @@ export type StatsRow = { kind: 'filtered'; timeMs: number } | { kind: 'skip' } |
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const scaled = (v: unknown, k: number): number | null => (finite(v) ? Math.round(v * k) : null);
+/** `v` when it is a number within [min, max], else null. */
+const within = (v: unknown, { min, max }: { min: number; max: number }): number | null => (finite(v) && v >= min && v <= max ? v : null);
+/** A column value on its integer scale, null outside the column's range. */
+const scaled = (v: unknown, k: number, range: { min: number; max: number }): number | null => {
+  const n = within(v, range);
+  return n == null ? null : Math.round(n * k);
+};
+const DEPTH_KM = { min: DEPTH_KM_RANGE[0], max: DEPTH_KM_RANGE[1] };
+/** Seconds from origin to first ingest: a report may be up to 10 minutes ahead of its origin, and an origin may be as
+ *  old as the time window (util.ts). */
+const DELAY_S = { min: -86_400, max: (TIME_MAX_MS - TIME_MIN_MS) / 1000 };
 const text = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 
 /**
@@ -163,7 +176,7 @@ export function statsEventOf(feature: unknown): StatsRow | null {
     : reviewStatusOfRow({ provider, status: typeof p['status'] === 'string' ? p['status'] : null, fields: {} });
   const updated = p['updated'];
   const firstIngest = typeof feed['first_ingest_time'] === 'string' ? Date.parse(feed['first_ingest_time']) : NaN;
-  const intensity = finite(p['mmi']) ? p['mmi'] : finite(p['cdi']) ? p['cdi'] : null;
+  const intensity = within(p['mmi'], NUMBER_KINDS.mmi) ?? within(p['cdi'], NUMBER_KINDS.cdi);
   return {
     kind: 'event',
     ev: {
@@ -172,18 +185,18 @@ export function statsEventOf(feature: unknown): StatsRow | null {
       latE4: Math.round(lat * 1e4),
       lonE4: Math.round(lon * 1e4),
       magE2: Math.round(mag * 100),
-      depthE2: scaled(coords[2], 100),
+      depthE2: scaled(coords[2], 100, DEPTH_KM),
       place: text(p['place']),
       provider,
-      felt: scaled(p['felt'], 1),
-      intensityE1: scaled(intensity, 10),
+      felt: scaled(p['felt'], 1, NUMBER_KINDS.felt),
+      intensityE1: scaled(intensity, 10, NUMBER_KINDS.mmi),
       alert: text(p['alert']),
       tsunami: finite(Number(p['tsunami'])) && Number(p['tsunami']) > 0 ? 1 : 0,
       status: rs === 'reviewed' ? 1 : rs === 'automatic' ? 0 : null,
       upd: finite(updated) ? (updated - timeMs > REVISION_DELAY_MS ? 1 : 0) : null,
-      nst: scaled(p['nst'], 1),
-      rmsE3: scaled(p['rms'], 1000),
-      delay: Number.isFinite(firstIngest) ? Math.round((firstIngest - timeMs) / 1000) : null,
+      nst: scaled(p['nst'], 1, NUMBER_KINDS.nst),
+      rmsE3: scaled(p['rms'], 1000, NUMBER_KINDS.rms),
+      delay: scaled((firstIngest - timeMs) / 1000, 1, DELAY_S),
       sources: [...new Set(prov.map((r) => String(r['provider'] ?? '')).filter(Boolean))].sort(),
     },
   };

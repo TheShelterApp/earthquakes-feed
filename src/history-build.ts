@@ -230,7 +230,9 @@ export function buildEdition(input: BuildInput): { dayFiles: Map<string, string>
   // The epoch the month is merged to (config REMERGE_EPOCH, or a dry run's HISTORY_REMERGE_EPOCH): its ingest rules too
   // (an ISC copy attaches at first sight from epoch 2), so a dry run builds what raising the epoch would build.
   const epoch = input.remergeEpoch ?? REMERGE_EPOCH;
-  const resolver = new Resolver(transient, priorityMap(registry), configMap(registry), period.endMs, { hotFloorMs: 0, merge: false, rules: liveIdentityRules(epoch) });
+  // The period's end is not the time the rows were collected: update stamps are judged at the newest fetch.
+  const stampNowMs = Math.max(...era.sources.map((s) => Date.parse(bySource.get(s)!.header.fetched_at)));
+  const resolver = new Resolver(transient, priorityMap(registry), configMap(registry), period.endMs, { hotFloorMs: 0, merge: false, rules: liveIdentityRules(epoch), stampNowMs });
 
   const tally = emptyTally();
   const queue: { raw: RawObs; ingestTime: string }[] = [];
@@ -330,7 +332,7 @@ export function buildEdition(input: BuildInput): { dayFiles: Map<string, string>
   for (const d of [...byDay.keys()].sort()) {
     // The day partitions' order and bytes (partitions.ts writeDayPartition).
     const sorted = byDay.get(d)!.sort((a, b) => a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : 1));
-    dayFiles.set(d, sorted.map((n) => JSON.stringify(merge ? nodeToFeature(n, REMERGED_FEATURE_OPTS) : nodeToFeature(n))).join('\n') + '\n');
+    dayFiles.set(d, sorted.map((n) => JSON.stringify(nodeToFeature(n, merge ? { ...REMERGED_FEATURE_OPTS, stampNowMs } : { stampNowMs }))).join('\n') + '\n');
   }
 
   const meta: EditionMeta = {

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
-import { rejectedField } from './admit.js';
+import { admissionFields } from './admit.js';
 import {
   DELETE_SWEEP_PROVIDERS,
   FETCH_LIMIT,
@@ -189,6 +189,7 @@ export async function runSweep(spec: SweepSpec, cursor: SweepCursor | undefined,
   const byId = new Map<string, RawObs>();
   let pages = 0;
   let rejected = 0;
+  let fieldsDropped = 0;
   let offset = 1;
   let httpStatus: number | undefined;
   let error: string | undefined;
@@ -206,6 +207,7 @@ export async function runSweep(spec: SweepSpec, cursor: SweepCursor | undefined,
     const page = await fetchSweepPage(spec.provider, { kind: spec.kind, updatedAfterMs: win.sinceMs, startMs: opts.originFloorMs, offset }, leftMs, fetcher, opts.nowMs);
     pages++;
     rejected += page.status.rows_rejected ?? 0;
+    fieldsDropped += page.status.fields_dropped ?? 0;
     if (page.status.http_status != null) httpStatus = page.status.http_status;
     if (!page.status.ok) {
       error = pages > 1 ? `page ${pages}: ${page.status.error ?? 'failed'}` : (page.status.error ?? 'failed');
@@ -228,7 +230,7 @@ export async function runSweep(spec: SweepSpec, cursor: SweepCursor | undefined,
     ...(httpStatus != null ? { http_status: httpStatus } : {}),
     latency_ms: Math.round(clock() - startedMs),
     events_returned: byId.size,
-    ...rejectedField(rejected),
+    ...admissionFields(rejected, fieldsDropped),
     ...(error ? { error } : {}),
     since: isoFromMs(win.sinceMs),
     through: next?.through ?? null,

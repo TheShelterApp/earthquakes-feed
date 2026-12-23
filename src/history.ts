@@ -796,7 +796,7 @@ export function remergePeriods(ctx: Ctx): void {
       }
       const tag = historyTag(p.key);
       const edition = nextEdition(assetNames(ctx, tag), p.key, prevEntry.edition + 1);
-      const dayFiles = remergedDayFiles(own, res.dayOf);
+      const dayFiles = remergedDayFiles(own, res);
       const live = own.filter((n) => n.state === 'live').length;
       const meta: EditionMeta = {
         ...prev.meta,

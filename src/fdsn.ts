@@ -1,6 +1,6 @@
 import { AnswerTooLargeError, MAX_ANSWER_ROWS } from './fetch-body.js';
 import type { Extra, RawObs } from './types.js';
-import { flattenScalars, knownAliasIdsOf, num, parseUtcMs } from './util.js';
+import { flattenScalars, idText, isRecord, knownAliasIdsOf, num, parseUtcMs, str } from './util.js';
 
 /**
  * An FDSN answer that means "no events match" (FEED-3). The FDSN web-service spec answers 204 by default and 404 only
@@ -116,6 +116,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
   if (stats) stats.rows = features.length;
   const out: RawObs[] = [];
   for (const f of features) {
+    if (!isRecord(f)) continue;
     const feat = f as { id?: unknown; properties?: Record<string, unknown>; geometry?: { coordinates?: unknown[] } };
     const p = feat.properties ?? {};
     const coords = Array.isArray(feat.geometry?.coordinates) ? feat.geometry!.coordinates! : [];
@@ -124,7 +125,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
     if (lat == null || lon == null) continue;
     const eventTimeMs = parseUtcMs((p['time'] ?? p['origintime']) as string | number | null);
     if (eventTimeMs == null) continue;
-    const providerEventId = String(feat.id ?? p['unid'] ?? p['source_id'] ?? p['eventid'] ?? '').trim();
+    const providerEventId = idText(feat.id ?? p['unid'] ?? p['source_id'] ?? p['eventid']).trim();
     if (!providerEventId) continue;
     // USGS lists every contributing catalog id in `ids` — same-provider aliases (see knownAliasIdsOf).
     const knownAliasIds = knownAliasIdsOf(provider, providerEventId, p);
@@ -133,13 +134,13 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
       providerEventId,
       eventTimeMs,
       providerUpdatedMs: parseUtcMs((p['updated'] ?? p['lastupdate']) as string | number | null),
-      status: (p['status'] as string) ?? null,
+      status: str(p['status']),
       lat,
       lon,
       depth: num(p['depth']) ?? num(coords[2]),
       mag: num(p['mag']) ?? num(p['magnitude']),
-      magType: (p['magType'] as string) ?? (p['magtype'] as string) ?? null,
-      place: (p['place'] as string) ?? (p['flynn_region'] as string) ?? (p['region'] as string) ?? null,
+      magType: str(p['magType']) ?? str(p['magtype']),
+      place: str(p['place']) ?? str(p['flynn_region']) ?? str(p['region']),
       knownAliasIds,
       // Capture the provider's ENTIRE property vocabulary, not a fixed allowlist.
       fields: flattenScalars(p),

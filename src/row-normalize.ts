@@ -1,3 +1,4 @@
+import { latestIngestMs } from './admit.js';
 import { eventDayKey } from './bitemporal.js';
 import { AFAD_PROVIDER, afadLegacyRow } from './correction.js';
 import { Resolver } from './dedup.js';
@@ -101,7 +102,7 @@ export function normalizeRows(nodes: readonly EventNode[], registry: ProviderCon
   if (copies.size) {
     // A throwaway Resolver over the copies only: rederive reads the provider order and the rows' own fields.
     const map = new Map([...copies].map(([id, c]) => [id, c.copy]));
-    const r = new Resolver(map, priorityMap(registry), configMap(registry), 0, { hotFloorMs: 0, merge: false });
+    const r = new Resolver(map, priorityMap(registry), configMap(registry), 0, { hotFloorMs: 0, merge: false, stampNowMs: latestIngestMs(nodes) });
     for (const { copy, beforeMs } of copies.values()) {
       r.rederive(copy);
       counts.events_changed++;

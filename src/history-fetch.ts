@@ -1,4 +1,4 @@
-import { guardRows } from './admit.js';
+import { admitRows } from './admit.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
 import { AnswerTooLargeError, BODY_CAPS, HISTORY_MAX_ANSWER_ROWS, fetchTextBounded } from './fetch-body.js';
 import type { ProviderConfig, RawObs } from './types.js';
@@ -239,8 +239,8 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
     const stats: ParseStats = { rows: 0 };
     if (a.status === 200) {
       try {
-        // The counts below are the parser's (stats.rows), so the time check does not change them.
-        obs = guardRows(p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS) : parseFdsnText(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS), Date.now()).rows;
+        // The counts below are the parser's (stats.rows), so admission does not change them.
+        obs = admitRows(p.parse === 'geojson' ? parseGeoJSON(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS) : parseFdsnText(a.body, p.id, stats, HISTORY_MAX_ANSWER_ROWS), Date.now()).rows;
       } catch (e) {
         if (e instanceof AnswerTooLargeError) return { kind: 'split', why: e.message };
         return { kind: 'fail', error: `${span}: unreadable answer (${e instanceof Error ? e.message : String(e)})` };

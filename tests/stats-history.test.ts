@@ -389,6 +389,25 @@ test('in-memory re-merge: an unmerged archive month counts one M6 quake once (re
   }
 });
 
+test('in-memory re-merge: the `upd` column judges stored update stamps at the merge\'s time, not the clock\'s', () => {
+  const june = splitM6(Date.parse('2024-06-11T05:00:00Z'));
+  // Every stored report carries a stamp far after the newest ingest time of the month.
+  for (const f of june) for (const r of (f['properties'] as { feed: { provenance: F[] } }).feed.provenance) r['provider_updated'] = '2099-12-31T00:00:00.000Z';
+  const { idx, io } = yearOf2024(undefined, june);
+  const lk = inputLookup(idx, 1);
+  const plan = planYear(2024, '2024-12-31', lk, 1);
+  const clock = Date.now;
+  let b: ReturnType<typeof buildYear>;
+  try {
+    Date.now = () => Date.parse('2100-01-02T00:00:00Z');
+    b = buildYear(plan, new InputReader(io), { builder: 1, detailed: true, registry, lookup: lk, through: '2024-12-31' });
+  } finally {
+    Date.now = clock;
+  }
+  assert.equal(b.folds, 2);
+  assert.deepEqual(b.acc.m6.map((e) => e.upd), [0], 'no usable stamp: not revised later');
+});
+
 test('in-memory re-merge: the newer context is pinned (a duplicate across the month boundary is counted once, in the next month)', () => {
   const t = Date.parse('2024-06-30T23:59:58Z');
   const pair = splitM6(t).slice(0, 2); // usgs on 06-30, geofon on 07-01 00:00:00

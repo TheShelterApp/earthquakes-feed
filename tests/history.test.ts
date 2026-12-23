@@ -456,6 +456,40 @@ test('history build: the same raw assets give byte-identical day files (ids seed
   assert.deepEqual([...a.dayFiles.entries()], [...b.dayFiles.entries()]);
 });
 
+test('history build: update stamps are judged at the raws\' fetch time, not at the period\'s end or the wall clock', () => {
+  const afterPeriod = Date.parse('2025-03-04T00:00:00Z');
+  const inp = (remergeEpoch: number): BuildInput =>
+    input({
+      remergeEpoch,
+      raws: [
+        // One quake: ComCat ranks first by priority, so only EMSC's stamp, later than the period, puts EMSC ahead.
+        raw('usgs', [obs('usgs', 'us1')]),
+        raw('emsc', [
+          obs('emsc', 'em1', { eventTimeMs: T0 + 20_000, lat: 38.11, lon: 21.91, providerUpdatedMs: afterPeriod }),
+          obs('emsc', 'emFar', { eventTimeMs: T0 + 7200_000, lat: -20, lon: 170, providerUpdatedMs: Date.UTC(2099, 11, 31) }),
+        ]),
+      ],
+    });
+  const build = (epoch: number, wallClock: number): [string, string][] => {
+    const real = Date.now;
+    Date.now = () => wallClock;
+    try {
+      return [...buildEdition(inp(epoch)).dayFiles.entries()];
+    } finally {
+      Date.now = real;
+    }
+  };
+  // Both ways an edition is written: as built, and re-merged.
+  for (const epoch of [0, 1]) {
+    const files = build(epoch, Date.parse('2026-10-03T00:00:00Z'));
+    assert.deepEqual(build(epoch, Date.UTC(2099, 11, 31)), files);
+    const features = files.flatMap(([, text]) => text.trim().split('\n')).map((l) => JSON.parse(l) as { properties: { time: number; updated: number; feed: { chosen_provider: string; aliases: string[] } } });
+    const of = (alias: string) => features.find((f) => f.properties.feed.aliases.includes(alias))!.properties;
+    assert.deepEqual([of('usgs:us1').feed.chosen_provider, of('usgs:us1').updated], ['emsc', afterPeriod], `epoch ${epoch}`);
+    assert.equal(of('emsc:emFar').updated, of('emsc:emFar').time, `epoch ${epoch}`);
+  }
+});
+
 test('history build: a row that joins the frozen newer neighbour is listed, never written', () => {
   // The neighbour holds a ComCat event at 00:00:05 on the day after the month; EMSC put the same quake at 23:59:58.
   const next = dayMs('2023-01-01');

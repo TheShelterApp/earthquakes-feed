@@ -126,9 +126,10 @@ omits the depth slot (never `null`) when unknown. These top-level values are a
 **fill-only field merge** — the chosen provider's coherent solution leads, gaps fill
 from the other providers, core geometry/magnitude is never mixed across solutions.
 
-**No source field is ever dropped:** each provider's *complete* original vocabulary is
+**No allowlist of source fields:** each provider's *complete* original vocabulary is
 preserved verbatim under `provenance[].fields` (dedup is field-addressable, not a
-lowest-common-denominator subset). Feed-specific data lives under `properties.feed`:
+lowest-common-denominator subset); only size limits remove a member, and each removal is
+counted ([APIs.md](APIs.md), *Row admission*). Top-level values have fixed types and ranges. Feed-specific data lives under `properties.feed`:
 
 ```jsonc
 {

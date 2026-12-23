@@ -760,7 +760,7 @@ export function buildYear(plan: YearPlan, reader: InputReader, o: { builder: num
       throw e;
     }
     folds += res.merges.length;
-    for (const n of own) acc.add(nodeToFeature(n), minMagOf.get(n.feedId) ?? null);
+    for (const n of own) acc.add(nodeToFeature(n, { stampNowMs: res.stampNowMs }), minMagOf.get(n.feedId) ?? null);
     o.log?.(`stats: ${month} re-merged in memory: ${res.live_before} -> ${res.live_after} live, ${res.merges.length} fold(s), ${norm.events_changed} event(s) normalized (AFAD ${norm.afad_retimed}, ISC ${norm.isc_magnitude_dropped}), ${Math.round(performance.now() - t0)} ms`);
   }
   // The statistical reconciliation over the whole year, the day before and the day after it (when frozen) as context:

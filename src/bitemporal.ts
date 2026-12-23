@@ -1,12 +1,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { usableStamp } from './admit.js';
 import { EXTRA_CANON_KEYS, NULLABLE_STD_KEYS, mergeCanonical } from './canonical.js';
 import { reviewStatusOfNode, reviewStatusOfRow } from './review-status.js';
 import { GRID_CELL_DEG, SCHEMA_VERSION, dataPaths } from './config.js';
 import { dayFileName, eventMapFiles, eventMapShardHours, readGeneration } from './event-map-store.js';
 import { gridKey } from './geo.js';
 import type { EventNode, Extra, Head, Observation, ProvenanceRow, State, Watermarks } from './types.js';
-import { inTimeWindow, isoFromMs, isoOrNull, round6 } from './util.js';
+import { isoFromMs, isoOrNull, round6 } from './util.js';
 
 const readJson = <T>(path: string, fallback: T): T =>
   existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as T) : fallback;
@@ -335,9 +336,10 @@ export function saveMeta(root: string, head: Head, watermarks: Watermarks, statu
 
 // --- Feature <-> node (lossless round-trip, P1: enables identity-from-partitions) ---
 
-const maxUpdated = (node: EventNode): number | null => {
+/** The newest update stamp of the event's rows, a stored one after `stampNowMs` left aside (admit.ts usableStamp). */
+const maxUpdated = (node: EventNode, stampNowMs: number = Date.now()): number | null => {
   let m = -Infinity;
-  for (const r of node.provenance) if (r.providerUpdatedMs != null && inTimeWindow(r.providerUpdatedMs)) m = Math.max(m, r.providerUpdatedMs);
+  for (const r of node.provenance) m = Math.max(m, usableStamp(r.providerUpdatedMs, stampNowMs) ?? -Infinity);
   return m === -Infinity ? null : m;
 };
 
@@ -366,8 +368,10 @@ export function canonicalOf(node: EventNode): { canon: Extra; place: string | nu
  *  provenance row, when the source says it. Opt-in: the surfaces derive rebuilds every run (summaries, the live and month
  *  indexes, the detail hours, the Pages day files) always pass it; the day partitions pass it from the day their
  *  PartitionFormat names (partitions.ts), so a frozen day never changes. */
-export function nodeToFeature(node: EventNode, opts?: { compact?: boolean; reviewStatus?: boolean }): unknown {
-  const updated = maxUpdated(node);
+/** `stampNowMs`: the time `updated` judges stored update stamps at, the current time when not given (a history or
+ *  re-merged edition passes a time of its input, so its bytes do not depend on when it is built). */
+export function nodeToFeature(node: EventNode, opts?: { compact?: boolean; reviewStatus?: boolean; stampNowMs?: number }): unknown {
+  const updated = maxUpdated(node, opts?.stampNowMs);
   // 2-element [lon, lat] when depth is unknown — never emit a null Z, so strictly
   // typed consumers (iOS `coordinates: [Double]`) can decode every Feature.
   const coordinates =
@@ -411,8 +415,8 @@ export function nodeToFeature(node: EventNode, opts?: { compact?: boolean; revie
     ...(node.supersededBy ? { superseded_by: node.supersededBy } : {}),
     chosen_provider: node.chosenProvider,
     aliases: node.aliases,
-    // Every provider's COMPLETE original field vocabulary is retained here under `fields` —
-    // nothing a source reported is ever dropped, even fields not surfaced at top level.
+    // Every provider's original field vocabulary is retained here under `fields`, even fields not surfaced at top
+    // level: no allowlist, only admission's size limits remove a member (admit.ts).
     // (Omitted in compact summary features — full detail lives in the day files/partitions.)
     ...(opts?.compact ? {} : { provenance: node.provenance.map((r) => ({
       provider: r.provider,

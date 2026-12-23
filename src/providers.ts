@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { guardRows, rejectedField } from './admit.js';
+import { admissionFields, admitRows } from './admit.js';
 import { BACKFILL_FETCH_TIMEOUT_MS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { CUSTOM_ADAPTERS } from './custom.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
@@ -89,10 +89,10 @@ async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams,
     }
     const stats: ParseStats = { rows: 0 };
     const parsed = p.parse === 'geojson' ? parseGeoJSON(res.body, p.id, stats) : parseFdsnText(res.body, p.id, stats);
-    const { rows: obs, rejected } = guardRows(parsed, nowMs);
+    const { rows: obs, rejected, fieldsDropped } = admitRows(parsed, nowMs);
     return {
       obs,
-      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length, ...rejectedField(rejected) },
+      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length, ...admissionFields(rejected, fieldsDropped) },
       // EMSC's empty array elements (src/fdsn.ts) take places on the page too.
       overflow: !p.noLimit && Math.max(parsed.length, stats.rows + (stats.emptySlots ?? 0)) >= FETCH_LIMIT,
       rows: stats.rows,
@@ -132,8 +132,8 @@ export async function fetchProvider(p: ProviderConfig, nowMs: number, fetcher: F
     const started = performance.now();
     try {
       let skipped = 0;
-      const { rows: obs, rejected } = guardRows(await adapter(p, nowMs, undefined, () => skipped++), nowMs);
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length, ...rejectedField(rejected + skipped) } };
+      const { rows: obs, rejected, fieldsDropped } = admitRows(await adapter(p, nowMs, undefined, () => skipped++), nowMs);
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: obs.length, ...admissionFields(rejected + skipped, fieldsDropped) } };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) } };
     }
@@ -188,14 +188,14 @@ export async function fetchProviderWindow(p: ProviderConfig, startMs: number, en
     if (!adapter) return { provider: p.id, obs: [], status: { ok: false, error: `no custom adapter for '${p.id}'` }, overflow: false };
     const started = performance.now();
     try {
-      // The adapter takes the window's end as its clock; the time check takes the current time.
+      // The adapter takes the window's end as its clock; admission takes the current time.
       let skipped = 0;
-      const { rows: raw, rejected } = guardRows(await adapter(p, endMs, { startMs, endMs }, () => skipped++), Date.now());
+      const { rows: raw, rejected, fieldsDropped } = admitRows(await adapter(p, endMs, { startMs, endMs }, () => skipped++), Date.now());
       const obs = raw.filter(inWindow);
       // AFAD's query caps an answer at 500 rows; a window that held ~490 of them is too wide. Counted on the window's
       // rows: an adapter that returns a whole file or list (most do) holds rows outside it, which say nothing about
       // whether the window fits (FEED-PROV-L6; the count was of every row, so a long file read as an overflow).
-      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...rejectedField(rejected + skipped) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
+      return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), events_returned: raw.length, ...admissionFields(rejected + skipped, fieldsDropped) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
     } catch (err) {
       return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError };
     }

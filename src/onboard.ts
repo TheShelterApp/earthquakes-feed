@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { rejectedField } from './admit.js';
+import { admissionFields } from './admit.js';
 import { FETCH_LIMIT, QUERY_LOOKBACK_MS, dataPaths, envNumber } from './config.js';
 import { backfillCfg } from './backfill-cfg.js';
 import { eventDayKey, loadEventMap, saveEventMap } from './bitemporal.js';
@@ -38,6 +38,8 @@ export interface OnboardResult {
   /** Rows of this chunk the fetch layer dropped for an unusable origin time (admit.ts) or an adapter left out for
    *  their size (custom.ts); absent when none was. */
   rows_rejected?: number;
+  /** Members of `fields` admission removed from this chunk's rows (admit.ts); absent when none was. */
+  fields_dropped?: number;
 }
 
 /**
@@ -173,6 +175,6 @@ export async function onboardStep(
     changed,
     overflow: res.overflow,
     screened: { bad_coords: tally.bad_coords, coordinateless: tally.coordinateless },
-    ...rejectedField(res.status.rows_rejected ?? 0),
+    ...admissionFields(res.status.rows_rejected ?? 0, res.status.fields_dropped ?? 0),
   };
 }

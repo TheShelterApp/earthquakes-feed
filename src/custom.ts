@@ -8,7 +8,7 @@ import { QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { AnswerTooLargeError, BODY_CAPS, bodyTooLarge, fetchBounded, unzipBounded } from './fetch-body.js';
 import { between, blocks, clip, firstBlock, stripTags } from './scan.js';
 import type { ProviderConfig, RawObs } from './types.js';
-import { flattenScalars, knownAliasIdsOf, num, parseUtcMs } from './util.js';
+import { flattenScalars, idText, isRecord, knownAliasIdsOf, num, parseUtcMs, str } from './util.js';
 
 const BROWSER_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -220,16 +220,17 @@ export function parseAfad(list: unknown, providerId: string): RawObs[] {
   const rows = Array.isArray(list) ? list : ((list as { eventList?: unknown[] } | null)?.eventList ?? []);
   const out: RawObs[] = [];
   for (const e of rows as Record<string, unknown>[]) {
+    if (!isRecord(e)) continue;
     const t = parseUtcMs(e['date'] as string | number | null);
     const lat = num(e['latitude']);
     const lon = num(e['longitude']);
     if (t == null || lat == null || lon == null) continue;
     out.push({
-      provider: providerId, providerEventId: String(e['eventID'] ?? ''), eventTimeMs: t,
+      provider: providerId, providerEventId: idText(e['eventID']), eventTimeMs: t,
       providerUpdatedMs: parseUtcMs(e['lastUpdateDate'] as string | number | null),
       status: null, lat, lon, depth: num(e['depth']),
-      mag: num(e['magnitude']), magType: (e['type'] as string) ?? null,
-      place: (e['location'] as string) ?? null, knownAliasIds: [], fields: flattenScalars(e),
+      mag: num(e['magnitude']), magType: str(e['type']),
+      place: str(e['location']), knownAliasIds: [], fields: flattenScalars(e),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -295,9 +296,9 @@ const cenc: CustomAdapter = async (cfg) => {
     const lon = num(e['longitude']);
     if (t == null || lat == null || lon == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: String(e['id'] ?? ''), eventTimeMs: t, providerUpdatedMs: null,
+      provider: cfg.id, providerEventId: idText(e['id']), eventTimeMs: t, providerUpdatedMs: null,
       status: null, lat, lon, depth: num(e['depth']), mag: num(e['magnitude']), magType: null,
-      place: (e['location'] as string) ?? null, knownAliasIds: [], fields: flattenScalars(e),
+      place: str(e['location']), knownAliasIds: [], fields: flattenScalars(e),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -319,16 +320,17 @@ const tmd: CustomAdapter = async (cfg) => {
 export function parseTmd(raw: unknown, providerId: string): RawObs[] {
   const out: RawObs[] = [];
   for (const e of ((raw as { events?: Record<string, unknown>[] }).events ?? [])) {
+    if (!isRecord(e)) continue;
     const t = parseUtcMs(e['otime'] as string);
     const lat = num(e['lat']);
     const lon = num(e['lon']);
     if (t == null || lat == null || lon == null) continue;
-    const given = String(e['eventID'] ?? '').trim();
+    const given = idText(e['eventID']).trim();
     const id = given || `t${new Date(t).toISOString().slice(0, 19).replace(/\D/g, '')}`;
     out.push({
       provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null,
       status: null, lat, lon, depth: num(e['depth']), mag: num(e['mag']), magType: null,
-      place: (e['region'] as string) ?? null, knownAliasIds: [], fields: flattenScalars(e),
+      place: str(e['region']), knownAliasIds: [], fields: flattenScalars(e),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -387,12 +389,12 @@ const kagsr: CustomAdapter = async (cfg, nowMs, window) => {
     const lon = num(p['longitude']) ?? num(coords[0]);
     const t = parseUtcMs(p['time'] as string);
     if (t == null || lat == null || lon == null) continue;
-    const loc = p['nearestLocality'] as { name?: string } | undefined;
+    const loc = p['nearestLocality'] as { name?: unknown } | undefined;
     out.push({
-      provider: cfg.id, providerEventId: String(p['eventId'] ?? p['eventName'] ?? ''), eventTimeMs: t,
+      provider: cfg.id, providerEventId: idText(p['eventId'] ?? p['eventName']), eventTimeMs: t,
       providerUpdatedMs: null, status: null, lat, lon, depth: num(p['depth']),
-      mag: num(p['magnitude']), magType: (p['magnitudeType'] as string) ?? null,
-      place: loc?.name ?? null, knownAliasIds: [], fields: flattenScalars(p),
+      mag: num(p['magnitude']), magType: str(p['magnitudeType']),
+      place: str(loc?.name), knownAliasIds: [], fields: flattenScalars(p),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -410,18 +412,18 @@ const ncs: CustomAdapter = async (cfg) => {
     } catch {
       continue;
     }
-    const t = shiftUtc(String(obj['origin_time'] ?? '').replace(/\s*IST\s*$/i, ''), 5.5);
-    const ll = String(obj['lat_long'] ?? '').split(',');
+    const t = shiftUtc(idText(obj['origin_time']).replace(/\s*IST\s*$/i, ''), 5.5);
+    const ll = idText(obj['lat_long']).split(',');
     const lat = num(ll[0]);
     const lon = num(ll[1]);
-    const md = String(obj['magnitude_depth'] ?? '');
+    const md = idText(obj['magnitude_depth']);
     const mag = num(md.match(/M:\s*([-\d.]+)/)?.[1] ?? null);
     const depth = num(md.match(/D:\s*([-\d.]+)/)?.[1] ?? null);
     if (t == null || lat == null || lon == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: String(obj['event_id'] ?? ''), eventTimeMs: t, providerUpdatedMs: null,
-      status: (obj['event_type'] as string) ?? null, lat, lon, depth, mag, magType: null,
-      place: (String(obj['event_name'] ?? '').replace(/^M:\s*[-\d.]+\s*-\s*/i, '') || null), knownAliasIds: [], fields: flattenScalars(obj),
+      provider: cfg.id, providerEventId: idText(obj['event_id']), eventTimeMs: t, providerUpdatedMs: null,
+      status: str(obj['event_type']), lat, lon, depth, mag, magType: null,
+      place: (idText(obj['event_name']).replace(/^M:\s*[-\d.]+\s*-\s*/i, '') || null), knownAliasIds: [], fields: flattenScalars(obj),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -480,21 +482,22 @@ export function parseJmaCod(cod: string): { lat: number; lon: number; depthKm: n
 export function parseJmaList(list: unknown, providerId: string): RawObs[] {
   const best = new Map<string, Record<string, unknown>>();
   for (const e of Array.isArray(list) ? (list as Record<string, unknown>[]) : []) {
-    const eid = String(e['eid'] ?? '');
-    if (!eid || !parseJmaCod(String(e['cod'] ?? ''))) continue; // skip 震度速報 (empty cod)
+    if (!isRecord(e)) continue;
+    const eid = idText(e['eid']);
+    if (!eid || !parseJmaCod(idText(e['cod']))) continue; // skip 震度速報 (empty cod)
     const cur = best.get(eid);
-    if (!cur || String(e['ctt'] ?? '') > String(cur['ctt'] ?? '')) best.set(eid, e);
+    if (!cur || idText(e['ctt']) > idText(cur['ctt'])) best.set(eid, e);
   }
   const out: RawObs[] = [];
   for (const e of best.values()) {
-    const c = parseJmaCod(String(e['cod'] ?? ''))!;
+    const c = parseJmaCod(idText(e['cod']))!;
     const t = parseUtcMs((e['at'] as string) ?? (e['rdt'] as string));
     if (t == null) continue;
     out.push({
-      provider: providerId, providerEventId: String(e['eid']), eventTimeMs: t,
+      provider: providerId, providerEventId: idText(e['eid']), eventTimeMs: t,
       providerUpdatedMs: parseUtcMs(e['rdt'] as string), status: null, lat: c.lat, lon: c.lon,
       depth: c.depthKm, mag: num(e['mag']), magType: 'Mj',
-      place: (e['en_anm'] as string) || (e['anm'] as string) || null, knownAliasIds: [], fields: flattenScalars(e),
+      place: str(e['en_anm']) || str(e['anm']) || null, knownAliasIds: [], fields: flattenScalars(e),
     });
   }
   return out;
@@ -570,10 +573,10 @@ const ipma: CustomAdapter = async (cfg) => {
       if (lat == null || lon == null || t == null) continue;
       const mag = num(e['magnitud']);
       out.push({
-        provider: cfg.id, providerEventId: String(e['sismoId'] || `${e['time']}_${lat}_${lon}`), eventTimeMs: t,
+        provider: cfg.id, providerEventId: idText(e['sismoId'] || `${str(e['time'])}_${lat}_${lon}`), eventTimeMs: t,
         providerUpdatedMs: parseUtcMs(e['dataUpdate'] as string), status: null, lat, lon, depth: num(e['depth']),
-        mag: mag != null && mag > -90 ? mag : null, magType: (e['magType'] as string) || null,
-        place: (e['obsRegion'] as string) || null, knownAliasIds: [], fields: flattenScalars(e),
+        mag: mag != null && mag > -90 ? mag : null, magType: str(e['magType']) || null,
+        place: str(e['obsRegion']) || null, knownAliasIds: [], fields: flattenScalars(e),
       });
     }
   }
@@ -607,16 +610,16 @@ const igp: CustomAdapter = async (cfg, nowMs, window) => {
     for (const e of list) {
       const lat = num(e['latitud']);
       const lon = num(e['longitud']);
-      const dstr = String(e['fecha_utc'] ?? '').slice(0, 10);
-      const tstr = String(e['hora_utc'] ?? '').slice(11, 19);
+      const dstr = idText(e['fecha_utc']).slice(0, 10);
+      const tstr = idText(e['hora_utc']).slice(11, 19);
       const t = dstr ? parseUtcMs(`${dstr}T${tstr || '00:00:00'}Z`) : null;
       if (lat == null || lon == null || t == null) continue;
       // In a backfill window keep only in-range events, so overflow reflects the window, not the year.
       if (window && (t < startMs - 60_000 || t > endMs + 60_000)) continue;
       out.push({
-        provider: cfg.id, providerEventId: String(e['codigo'] ?? ''), eventTimeMs: t,
+        provider: cfg.id, providerEventId: idText(e['codigo']), eventTimeMs: t,
         providerUpdatedMs: parseUtcMs(e['updatedAt'] as string), status: null, lat, lon, depth: num(e['profundidad']),
-        mag: num(e['magnitud']), magType: (e['tipomagnitud'] as string) || null, place: (e['referencia'] as string) || null,
+        mag: num(e['magnitud']), magType: str(e['tipomagnitud']) || null, place: str(e['referencia']) || null,
         knownAliasIds: [], fields: flattenScalars(e),
       });
     }
@@ -739,9 +742,9 @@ const ign: CustomAdapter = async (cfg) => {
     const t = parseUtcMs(p['fecha'] as string);
     if (lat == null || lon == null || t == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: String(p['evid'] ?? ''), eventTimeMs: t, providerUpdatedMs: null,
-      status: null, lat, lon, depth: num(p['depth']), mag: num(p['mag']), magType: (p['magtype'] as string) || null,
-      place: (p['loc'] as string)?.trim() || null, knownAliasIds: [], fields: flattenScalars(p),
+      provider: cfg.id, providerEventId: idText(p['evid']), eventTimeMs: t, providerUpdatedMs: null,
+      status: null, lat, lon, depth: num(p['depth']), mag: num(p['mag']), magType: str(p['magtype']) || null,
+      place: str(p['loc'])?.trim() || null, knownAliasIds: [], fields: flattenScalars(p),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -769,10 +772,10 @@ const imo: CustomAdapter = async (cfg, nowMs, window) => {
     const t = parseUtcMs(p['time'] as string);
     if (lat == null || lon == null || t == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: String(p['event_id'] ?? ''), eventTimeMs: t,
+      provider: cfg.id, providerEventId: idText(p['event_id']), eventTimeMs: t,
       providerUpdatedMs: parseUtcMs(p['updated_time'] as string),
       status: p['evaluation_mode'] === 'manual' ? 'reviewed' : 'automatic', lat, lon, depth: num(p['depth']),
-      mag: num(p['magnitude']), magType: (p['magnitude_type'] as string) || null, place: (p['region'] as string) || null,
+      mag: num(p['magnitude']), magType: str(p['magnitude_type']) || null, place: str(p['region']) || null,
       knownAliasIds: [], fields: flattenScalars(p),
     });
   }
@@ -800,7 +803,7 @@ const bmkg: CustomAdapter = async (cfg) => {
     }
     for (const e of list) {
       const t = parseUtcMs(e['DateTime'] as string);
-      const ll = String(e['Coordinates'] ?? '').split(',');
+      const ll = idText(e['Coordinates']).split(',');
       const lat = num(ll[0]);
       const lon = num(ll[1]);
       if (t == null || lat == null || lon == null) continue;
@@ -810,8 +813,8 @@ const bmkg: CustomAdapter = async (cfg) => {
       seen.add(id);
       out.push({
         provider: cfg.id, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
-        lat, lon, depth: num(String(e['Kedalaman'] ?? '').replace(/[^\d.]/g, '')), mag: num(e['Magnitude']),
-        magType: null, place: (e['Wilayah'] as string) || null, knownAliasIds: [], fields: flattenScalars(e),
+        lat, lon, depth: num(idText(e['Kedalaman']).replace(/[^\d.]/g, '')), mag: num(e['Magnitude']),
+        magType: null, place: str(e['Wilayah']) || null, knownAliasIds: [], fields: flattenScalars(e),
       });
     }
   }
@@ -1033,17 +1036,17 @@ export function parseGeosphere(list: unknown, providerId: string): RawObs[] {
   const arr = Array.isArray(list) ? (list as Record<string, unknown>[]) : [];
   const out: RawObs[] = [];
   for (const e of arr) {
-    if (String(e['author'] ?? '') !== 'GeoSphere Austria') continue;
-    const t = parseUtcMs(`${e['datetime_utc']}Z`);
+    if (!isRecord(e) || e['author'] !== 'GeoSphere Austria') continue;
+    const t = parseUtcMs(`${str(e['datetime_utc'])}Z`);
     const lat = num(e['lat']);
     const lon = num(e['lon']);
     if (t == null || lat == null || lon == null) continue;
     const refMag = Array.isArray(e['reference_magnitude']) ? (e['reference_magnitude'] as unknown[]) : [];
     out.push({
-      provider: providerId, providerEventId: String(e['event_id'] ?? ''), eventTimeMs: t,
+      provider: providerId, providerEventId: idText(e['event_id']), eventTimeMs: t,
       providerUpdatedMs: null, status: e['is_verified'] === true ? 'reviewed' : 'automatic',
-      lat, lon, depth: num(e['depth']), mag: num(refMag[0]), magType: (refMag[1] as string) || null,
-      place: (e['region'] as string) || (e['epicenter'] as string) || null, knownAliasIds: [], fields: flattenScalars(e),
+      lat, lon, depth: num(e['depth']), mag: num(refMag[0]), magType: str(refMag[1]) || null,
+      place: str(e['region']) || str(e['epicenter']) || null, knownAliasIds: [], fields: flattenScalars(e),
     });
   }
   return out.filter((o) => o.providerEventId);
@@ -1166,7 +1169,7 @@ export function parseAec(list: unknown, providerId: string): RawObs[] {
     const e = (row as { event?: unknown } | null)?.event;
     if (!e || typeof e !== 'object') continue;
     const ev = e as Record<string, unknown>;
-    const id = String(ev['event_name'] ?? '').trim();
+    const id = idText(ev['event_name']).trim();
     const epoch = num(ev['event_time_epoch']); // UTC seconds with µs ("1790792249.93303")
     const lat = num(ev['lat']);
     const lon = num(ev['lng']);
@@ -1189,7 +1192,7 @@ export function parseAec(list: unknown, providerId: string): RawObs[] {
       depth: num(ev['depth_km']),
       mag: num(ev['magnitude']),
       magType,
-      place: (ev['place_km'] as string) || null,
+      place: str(ev['place_km']) || null,
       knownAliasIds: knownAliasIdsOf(providerId, id, fields),
       fields,
     });

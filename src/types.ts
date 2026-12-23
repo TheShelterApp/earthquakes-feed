@@ -18,7 +18,7 @@ export interface RawObs {
   magType: string | null;
   place: string | null;
   knownAliasIds: string[];
-  /** The provider's COMPLETE original field vocabulary (nothing dropped). */
+  /** The provider's COMPLETE original field vocabulary: no allowlist, only the size limits of admit.ts. */
   fields: Extra;
 }
 
@@ -177,9 +177,12 @@ export interface ProviderStatus {
   latency_ms?: number;
   events_returned?: number;
   error?: string;
-  /** Rows of the answer dropped for an origin time the feed cannot use (admit.ts guardTimes) or for being over a
-   *  parser's size limit (custom.ts); absent when none was. */
+  /** Rows of the answer not admitted for an unusable id or origin time (admit.ts admitRow) or left out for being over
+   *  a parser's size limit (custom.ts); absent when none was. */
   rows_rejected?: number;
+  /** Members removed from the admitted rows' `fields` for being over a limit (admit.ts ROW_LIMITS); absent when none
+   *  was. */
+  fields_dropped?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */
   via?: string;
   /** ISO time of the newest origin the answer listed (aggregate, FEED-3 frozen check); absent with no rows. */

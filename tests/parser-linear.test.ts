@@ -262,17 +262,26 @@ const items = (inner: string): string => many(`<item>${many(inner, 15_000)}</ite
 test('ENSN: unclosed markup and long fields are read within two seconds', () => {
   const item = (desc: string, title = 't'): string => `<item><title>${title}</title><link>https://x/en/events/7/summary</link><description><![CDATA[${desc}]]></description></item>`;
   const th = (label: string, v: string): string => `<th>${label}:</th><td>${v}</td>`;
+  // The links of a table are searched only in an item with a time and a position: here the title gives them.
+  const event = (desc: string): string => item(desc, '2026-10-05 21:35:29; 27.7223°N, 34.5987°E; 2.16 Ml');
+  const href = 'href="/origins/1/event" ';
   const cells: [string, string][] = [];
   for (const [kind, v] of LONG(3_600)) {
     cells.push([`cells of ${kind}`, many(item(th('Time', `${v}x`) + th('Position', v) + th('Depth', v) + th('Magnitude', v)))]);
     cells.push([`a title of ${kind}`, many(item('', `${v};${v};${v}`))]);
   }
+  const links: [string, string][] = [
+    ['link openers in a table', many(event(many('<a ', 15_000)))],
+    ['links without a closing ">"', many(event(many(`<a ${href}`, 15_000)))],
+    ['link openers, then link targets, without a ">"', many(event(`${many('<a ', 7_500)}${many(href, 7_500)}`))],
+    ['link openers, then link targets, without a "</a>"', many(event(`${many('<a ', 7_500)}${many(href, 7_500)}>`))],
+  ];
+  for (const [name, body] of links) assert.ok(parseEnsnRss(body, 'egypt').length > 0, `${name}: the items are read`);
   each('ENSN', (b) => parseEnsnRss(b, 'egypt'), [
+    ...links,
     ...OPENERS,
     ['description openers in an item', items('<description>')],
     ['cell openers in an item', many(item(many('<th>Time:</th><td>', 15_000)))],
-    ['link openers in a table', many(item(many('<a ', 15_000)))],
-    ['links without a closing ">"', many(item(many('<a href="/origins/1/event" ', 15_000)))],
     ['a position of digits and spaces', many(item(th('Position', `1${' '.repeat(15_000)}`)))],
     ['a time of spaces', many(item(th('Time', `1${' '.repeat(15_000)}x`)))],
     ...cells,
@@ -295,6 +304,21 @@ test('BGS, INPRES, GA: unclosed markup and long fields are read within two secon
     ['a title of a number and spaces', many(ga(`Magnitude 5${' '.repeat(15_000)};`))],
     ...fields,
   ]);
+});
+
+test('every reader of items, rows and event pages: "<item>" and "<tr>" openers without a closer are read within two seconds', () => {
+  const bodies: [string, string][] = [['"<item>" openers', many('<item>')], ['"<tr>" openers', many('<tr>')]];
+  const readers: [string, (body: string) => unknown][] = [
+    ['ENSN', (b) => parseEnsnRss(b, 'egypt')],
+    ['BGS', (b) => parseBgsRss(b, 'bgs')],
+    ['INPRES', (b) => parseInpres(b, 'inpres')],
+    ['GA', (b) => parseGaRss(b, 'ga')],
+    ['IG-EPN', (b) => parseIgepn(b, 'igepn')],
+    ['CSN', (b) => parseCsnDay(b, 'csn')],
+    ['CWA', (b) => parseCwaXml(b, 'cwa')],
+    ['TMD', (b) => tmdEventPageRow(b, '1')],
+  ];
+  for (const [name, read] of readers) each(name, read, bodies);
 });
 
 /** A full IG-EPN row, its latitude and longitude cells as given. */
@@ -502,7 +526,8 @@ test('a row left out for its length reaches status.json rows_rejected', async ()
 
 test('xml: a long start tag is refused at once, those near the limit are read quickly', () => {
   const letters = 'x'.repeat(2 * 1024 * 1024);
-  for (const doc of [`<event ${letters}>`, `<event ${letters}`, `<a></a ${letters}>`, `<event ${'x'.repeat(4 * 1024 * 1024)}/>`]) {
+  const attributes = `<event ${'a="1" '.repeat(Math.ceil(MiB / 6))}/>`;
+  for (const doc of [`<event ${letters}>`, `<event ${letters}`, `<a></a ${letters}>`, `<event ${'x'.repeat(4 * 1024 * 1024)}/>`, attributes]) {
     within2s('a long tag', () => parseXml(doc));
     assert.throws(() => parseXml(doc), /^Error: xml: a tag over 65536 characters$/);
   }

@@ -364,7 +364,15 @@ test('TMD event page: unclosed markup and long cells are read within two seconds
   const page = (over: { time?: string; epi?: string; other?: string }): string =>
     `(Origin Time)</b></td><td>${over.time ?? '2026-10-10 01:23:35 UTC'}</td>(Epicenter)</b></td><td>${over.epi ?? '1°N, 2°E'}</td>` +
     ['Region', 'Depth', 'Magnitude'].map((l) => `(${l})</b></td><td>${over.other ?? '1'}</td>`).join('');
-  const cells: [string, string][] = LONG(PAGE / 8).map(([kind, v]) => [`cells of ${kind}`, page({ time: v, epi: v, other: v })]);
+  // The short page is a whole event, so with a readable time the cells after it are read too.
+  const row = tmdEventPageRow(page({}), '1')!;
+  assert.deepEqual([row['otime'], row['lat'], row['lon'], row['mag']], ['2026-10-10 01:23:35', 1, 2, 1]);
+  const cells: [string, string][] = LONG(PAGE / 8).flatMap(([kind, v]): [string, string][] => [
+    [`a time of ${kind}`, page({ time: v })],
+    [`an epicentre of ${kind}`, page({ epi: v })],
+    [`a longitude of ${kind}`, page({ epi: `1°N, ${v}` })],
+    [`a region, depth and magnitude of ${kind}`, page({ other: v })],
+  ]);
   each('TMD', (b) => tmdEventPageRow(b, '1'), [
     ['label openers', many('(Origin Time)')],
     ['cell openers', many('(Origin Time)<td>')],

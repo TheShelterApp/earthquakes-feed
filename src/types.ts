@@ -182,8 +182,9 @@ export interface ProviderStatus {
   /** Rows of the answer not admitted for an unusable id or origin time (admit.ts admitRow) or left out for being over
    *  a parser's size limit (custom.ts); absent when none was. */
   rows_rejected?: number;
-  /** Members removed from the admitted rows' `fields` for being over a limit (admit.ts ROW_LIMITS); absent when none
-   *  was. */
+  /** Members of `fields` left out for a limit: removed from admitted rows (admit.ts ROW_LIMITS) and, for `parse: geojson`
+   *  sources, not taken while a record was flattened (util.ts FLATTEN_LIMITS; also counted for a report that admission
+   *  then rejects). Absent when none was. */
   fields_dropped?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */
   via?: string;

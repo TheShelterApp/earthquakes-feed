@@ -761,7 +761,8 @@ removal counts in `fields_dropped`. The same report is admitted to the same byte
 A source record is bounded while it is flattened into `fields` (`flattenScalars`, [`src/util.ts`](src/util.ts)): a
 dotted name of at most 96 characters (checked before the name is built), nesting to a depth of 8, at most 512 members
 (`ids`, `auth`, `Author`, `unid` and `source_id` are kept over that count), and no non-finite numbers. What is left out
-counts in `fields_dropped` for GeoJSON answers, a nested object left out counting once.
+counts in `fields_dropped` for the sources read by the shared GeoJSON parser (`parse: geojson` in the registry), a
+nested object left out counting once; for a custom source it is left out without a count.
 
 **Timestamps.** A source's times must lie between 1800-01-01 and 2100-01-01 UTC. A report whose origin time cannot be
 read, or lies outside that window, does not enter the feed. Most are left out while the answer is read; one that a parser

@@ -66,8 +66,14 @@ test('one record gives at most 512 members, the identity members over that count
   assert.equal(dropped, 90, '89 numbered members and the last one');
   assert.deepEqual([...IDENTITY_FIELDS], Object.keys(identity));
 
-  // An identity name below the top level is an ordinary member.
-  assert.deepEqual(Object.keys(flatten({ ...members(512), more: { ids: 'x' }, ids: 'y' }).out).slice(512), ['ids']);
+  // An identity name below the top level is an ordinary member: it counts towards the limit and is left out past it.
+  const below = flatten(Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`o${i}`, { ids: i }])));
+  assert.equal(Object.keys(below.out).length, 512);
+  assert.equal(below.dropped, 88);
+  // So is one inside an object that has an identity name itself, while the top-level identity member is kept.
+  const inside = flatten({ ...members(512), ids: { auth: 'x' }, auth: 'y' });
+  assert.deepEqual(Object.keys(inside.out).slice(512), ['auth']);
+  assert.equal(inside.dropped, 1);
   // Members of nested objects count one by one towards the limit.
   const nested = flatten({ a: members(600), auth: 'x' });
   assert.equal(Object.keys(nested.out).length, 513);

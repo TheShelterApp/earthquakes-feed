@@ -742,22 +742,26 @@ every day). Feed data is under `properties.feed`:
 
 **Row admission.** Every report passes one check ([`src/admit.ts`](src/admit.ts)) between the parsers and identity
 resolution, on the live path, the sweeps, backfill, onboarding, deep history and recovered reports alike. A report
-needs an id (`providerEventId`) of 1 to 128 characters without control characters and a usable origin time (below), or
-it does not enter the feed and is counted (`rows_rejected`). Every other value over its limit is removed or cut, and
-the report is kept:
+needs an id (`providerEventId`) of 1 to 128 characters of well-formed text without control characters or line
+separators, and a usable origin time (below), or it does not enter the feed and is counted (`rows_rejected`). Every
+other value over its limit is removed or cut, and the report is kept:
 
 | Value | Limit |
 |---|---|
-| `status` / `magType` | a string of at most 64 / 32 characters, else `null`; control characters become a space |
-| `place` | a string, cut at 512 characters, else `null`; control characters become a space |
+| `status` / `magType` | a string of at most 64 / 32 characters, else `null`; each run of control characters and line separators becomes one space |
+| `place` | a string, cut at 512 characters, else `null`; each run of control characters and line separators becomes one space |
 | `mag` / `depth` | -5 to 11 / -15 to 1,000 km, else `null` |
-| other ids the report names | strings of at most 192 characters, at most 64 |
+| other ids the report names | strings of at most 192 characters that follow the id's character rule, at most 64 |
 | `fields` | at most 64 members and 24 KiB as JSON; a name of at most 96 characters; one string of at most 16 KiB (UTF-8) |
 
 A member of `fields` whose name or string is over its limit is removed. While the map still has too many members or
 bytes, its largest member goes (ties by name), and `ids`, `auth`, `Author`, `unid` and `source_id` go last. Every
-removal counts in `fields_dropped`. The same report is admitted to the same bytes every run. A source record is
-flattened into `fields` to a depth of 8, without non-finite numbers.
+removal counts in `fields_dropped`. The same report is admitted to the same bytes every run.
+
+A source record is bounded while it is flattened into `fields` (`flattenScalars`, [`src/util.ts`](src/util.ts)): a
+dotted name of at most 96 characters (checked before the name is built), nesting to a depth of 8, at most 512 members
+(`ids`, `auth`, `Author`, `unid` and `source_id` are kept over that count), and no non-finite numbers. What is left out
+counts in `fields_dropped` for GeoJSON answers, a nested object left out counting once.
 
 **Timestamps.** A source's times must lie between 1800-01-01 and 2100-01-01 UTC. A report whose origin time cannot be
 read, or lies outside that window, does not enter the feed. Most are left out while the answer is read; one that a parser

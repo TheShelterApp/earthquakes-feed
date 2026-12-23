@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import Ajv2020 from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
 import { type RawHeader, RAW_KIND, rawFileText } from '../src/history-build.js';
 import { type HistoryConfig, type HistoryEra, allPeriods, historyTag, rawAssetName } from '../src/history-config.js';
 import type { HttpAnswer } from '../src/history-fetch.js';
@@ -247,6 +249,29 @@ test('fetch: a month that answers is uploaded, read back and indexed, and its fa
   assert.equal(ctx.idx.attempts['usgs:2022-12'], undefined);
   assert.deepEqual(ctx.store.list(historyTag('2022-12')).map((a) => a.name), [r.asset]);
   assert.ok(h.calls.every((u) => u.includes('/count?')), 'an empty month costs its count requests only');
+});
+
+test('fetch + seal: a month with a non-integer nst and a numeric status is fetched, stored and sealed with both as none', { skip: !hasZstd && 'zstd not installed' }, async () => {
+  const t = Date.UTC(2022, 11, 10, 5);
+  const body = JSON.stringify({ features: [{ type: 'Feature', id: 'us1', properties: { time: t, updated: t, mag: 4.5, magType: 'mb', place: 'x', status: 1, nst: 12.5 }, geometry: { type: 'Point', coordinates: [10, 20, 5] } }] });
+  const h = http((url) => ({ status: 200, body: url.includes('/count?') ? '{"count":1}' : body, latencyMs: 1, retryAfterMs: null }));
+  const ctx = ctxOf({ cfg: { ...CFG, eras: [{ ...ERA, from: '2022-12-01' }] }, fetchOptions: h.fetchOptions });
+  await fetchUnits(ctx, 4, () => sealPeriods(ctx));
+  assert.deepEqual(ctx.report.failed, []);
+  assert.deepEqual(ctx.idx.raw.map((r) => [r.period, r.rows]), [['2022-12', 1]]);
+  assert.equal(ctx.report.sealed.length, 1, ctx.report.sealed.join(' '));
+  const edition = ctx.idx.editions[0]!;
+  const dir = mkdtempSync(join(tmpdir(), 'history-edition-'));
+  const file = join(dir, edition.asset);
+  ctx.store.download(edition.tag, edition.asset, file);
+  execFileSync('zstd', ['-d', '-q', file, '-o', join(dir, 'edition.tar')]);
+  execFileSync('tar', ['-xf', join(dir, 'edition.tar'), '-C', dir]);
+  const feature = JSON.parse(readFileSync(join(dir, '10.ndjson'), 'utf8')) as { properties: Record<string, unknown> };
+  assert.deepEqual([feature.properties['nst'], feature.properties['status']], [null, null]);
+  const ajv = new Ajv2020({ strict: false });
+  addFormats.default(ajv);
+  const valid = ajv.compile(JSON.parse(readFileSync(new URL('../schema/feature.schema.json', import.meta.url), 'utf8')) as object);
+  assert.ok(valid(feature), ajv.errorsText(valid.errors));
 });
 
 test('fetch: a dry run limited to some sources (HISTORY_ONLY_SOURCES) asks only those sources', async () => {

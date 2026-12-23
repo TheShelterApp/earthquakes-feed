@@ -76,7 +76,7 @@ TLS verification is never turned off: for a host that serves its leaf certificat
 the intermediate, pin the intermediate in [`providers/tls/`](providers/tls/README.md), name it in
 the entry's `"tlsIntermediates"` and pass `ca: pinnedCa(cfg)`. **Set `fields: flattenScalars(rawRecord)`** so the
 provider's *entire* original vocabulary is preserved (never an allowlist — the feed's
-promise is that no source field is left out by choice). The existing adapters (AFAD/CENC/TMD/KAGSR/
+promise is that no source field is left out by choice; only the size limits of APIs.md *Row admission* apply). The existing adapters (AFAD/CENC/TMD/KAGSR/
 NCS/JMA/IPMA/IGP/mexico/egypt/BGS) are the templates.
 
 ## Ground rules

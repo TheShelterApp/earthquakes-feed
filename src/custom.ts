@@ -204,7 +204,7 @@ async function getBinary(url: string, opts: { timeoutMs?: number; retries?: numb
 const fmt = (ms: number): string => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 /** Parse a naive local timestamp and shift by its UTC offset (hours) to get true UTC ms. */
 const shiftUtc = (local: unknown, offsetHours: number): number | null => {
-  const ms = parseUtcMs(local as string | number | null);
+  const ms = parseUtcMs(local);
   return ms == null ? null : ms - offsetHours * 3_600_000;
 };
 const htmlDecode = (s: string): string =>
@@ -263,13 +263,13 @@ export function parseAfad(list: unknown, providerId: string): RawObs[] {
   const out: RawObs[] = [];
   for (const e of rows as Record<string, unknown>[]) {
     if (!isRecord(e)) continue;
-    const t = parseUtcMs(e['date'] as string | number | null);
+    const t = parseUtcMs(e['date']);
     const lat = num(e['latitude']);
     const lon = num(e['longitude']);
     if (t == null || lat == null || lon == null) continue;
     out.push({
       provider: providerId, providerEventId: idText(e['eventID']), eventTimeMs: t,
-      providerUpdatedMs: parseUtcMs(e['lastUpdateDate'] as string | number | null),
+      providerUpdatedMs: parseUtcMs(e['lastUpdateDate']),
       status: null, lat, lon, depth: num(e['depth']),
       mag: num(e['magnitude']), magType: str(e['type']),
       place: str(e['location']), knownAliasIds: [], fields: flattenScalars(e),
@@ -297,7 +297,7 @@ export function afadStoreFloorMs(list: unknown): number | null {
   if (rows.length < AFAD_STORE_EVENTS) return null;
   let floor: number | null = null;
   for (const e of rows as Record<string, unknown>[]) {
-    const t = parseUtcMs(e?.['date'] as string | number | null);
+    const t = parseUtcMs(e?.['date']);
     if (t != null && (floor == null || t < floor)) floor = t;
   }
   return floor;
@@ -363,7 +363,7 @@ export function parseTmd(raw: unknown, providerId: string): RawObs[] {
   const out: RawObs[] = [];
   for (const e of ((raw as { events?: Record<string, unknown>[] }).events ?? [])) {
     if (!isRecord(e)) continue;
-    const t = parseUtcMs(e['otime'] as string);
+    const t = parseUtcMs(e['otime']);
     const lat = num(e['lat']);
     const lon = num(e['lon']);
     if (t == null || lat == null || lon == null) continue;
@@ -432,7 +432,7 @@ const kagsr: CustomAdapter = async (cfg, nowMs, window) => {
     const coords = f.geometry?.coordinates ?? [];
     const lat = num(p['latitude']) ?? num(coords[1]);
     const lon = num(p['longitude']) ?? num(coords[0]);
-    const t = parseUtcMs(p['time'] as string);
+    const t = parseUtcMs(p['time']);
     if (t == null || lat == null || lon == null) continue;
     const loc = p['nearestLocality'] as { name?: unknown } | undefined;
     out.push({
@@ -546,11 +546,11 @@ export function parseJmaList(list: unknown, providerId: string): RawObs[] {
   const out: RawObs[] = [];
   for (const e of best.values()) {
     const c = parseJmaCod(idText(e['cod']))!;
-    const t = parseUtcMs((e['at'] as string) ?? (e['rdt'] as string));
+    const t = parseUtcMs(e['at'] ?? e['rdt']);
     if (t == null) continue;
     out.push({
       provider: providerId, providerEventId: idText(e['eid']), eventTimeMs: t,
-      providerUpdatedMs: parseUtcMs(e['rdt'] as string), status: null, lat: c.lat, lon: c.lon,
+      providerUpdatedMs: parseUtcMs(e['rdt']), status: null, lat: c.lat, lon: c.lon,
       depth: c.depthKm, mag: num(e['mag']), magType: 'Mj',
       place: str(e['en_anm']) || str(e['anm']) || null, knownAliasIds: [], fields: flattenScalars(e),
     });
@@ -624,12 +624,12 @@ const ipma: CustomAdapter = async (cfg) => {
     for (const e of list) {
       const lat = num(e['lat']);
       const lon = num(e['lon']);
-      const t = parseUtcMs(e['time'] as string);
+      const t = parseUtcMs(e['time']);
       if (lat == null || lon == null || t == null) continue;
       const mag = num(e['magnitud']);
       out.push({
         provider: cfg.id, providerEventId: idText(e['sismoId'] || `${str(e['time'])}_${lat}_${lon}`), eventTimeMs: t,
-        providerUpdatedMs: parseUtcMs(e['dataUpdate'] as string), status: null, lat, lon, depth: num(e['depth']),
+        providerUpdatedMs: parseUtcMs(e['dataUpdate']), status: null, lat, lon, depth: num(e['depth']),
         mag: mag != null && mag > -90 ? mag : null, magType: str(e['magType']) || null,
         place: str(e['obsRegion']) || null, knownAliasIds: [], fields: flattenScalars(e),
       });
@@ -673,7 +673,7 @@ const igp: CustomAdapter = async (cfg, nowMs, window) => {
       if (window && (t < startMs - 60_000 || t > endMs + 60_000)) continue;
       out.push({
         provider: cfg.id, providerEventId: idText(e['codigo']), eventTimeMs: t,
-        providerUpdatedMs: parseUtcMs(e['updatedAt'] as string), status: null, lat, lon, depth: num(e['profundidad']),
+        providerUpdatedMs: parseUtcMs(e['updatedAt']), status: null, lat, lon, depth: num(e['profundidad']),
         mag: num(e['magnitud']), magType: str(e['tipomagnitud']) || null, place: str(e['referencia']) || null,
         knownAliasIds: [], fields: flattenScalars(e),
       });
@@ -813,7 +813,7 @@ const ign: CustomAdapter = async (cfg) => {
     const c = f.geometry?.coordinates ?? [];
     const lat = num(c[1]);
     const lon = num(c[0]);
-    const t = parseUtcMs(p['fecha'] as string);
+    const t = parseUtcMs(p['fecha']);
     if (lat == null || lon == null || t == null) continue;
     out.push({
       provider: cfg.id, providerEventId: idText(p['evid']), eventTimeMs: t, providerUpdatedMs: null,
@@ -843,11 +843,11 @@ const imo: CustomAdapter = async (cfg, nowMs, window) => {
     const c = f.geometry?.coordinates ?? [];
     const lat = num(c[1]);
     const lon = num(c[0]);
-    const t = parseUtcMs(p['time'] as string);
+    const t = parseUtcMs(p['time']);
     if (lat == null || lon == null || t == null) continue;
     out.push({
       provider: cfg.id, providerEventId: idText(p['event_id']), eventTimeMs: t,
-      providerUpdatedMs: parseUtcMs(p['updated_time'] as string),
+      providerUpdatedMs: parseUtcMs(p['updated_time']),
       status: p['evaluation_mode'] === 'manual' ? 'reviewed' : 'automatic', lat, lon, depth: num(p['depth']),
       mag: num(p['magnitude']), magType: str(p['magnitude_type']) || null, place: str(p['region']) || null,
       knownAliasIds: [], fields: flattenScalars(p),
@@ -876,7 +876,7 @@ const bmkg: CustomAdapter = async (cfg) => {
       continue;
     }
     for (const e of list) {
-      const t = parseUtcMs(e['DateTime'] as string);
+      const t = parseUtcMs(e['DateTime']);
       const ll = idText(e['Coordinates']).split(',');
       const lat = num(ll[0]);
       const lon = num(ll[1]);

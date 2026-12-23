@@ -16,6 +16,8 @@ export interface ParseStats {
   rows: number;
   /** EMSC only: empty elements of the answer's `features` array (see repairEmptyArrayElements), never rows. */
   emptySlots?: number;
+  /** GeoJSON only: members flattenScalars left out of the reports' `fields` (status.json `fields_dropped`). */
+  fieldsDropped?: number;
 }
 
 /**
@@ -115,6 +117,9 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
   if (features.length > maxRows) throw tooManyRecords(maxRows);
   if (stats) stats.rows = features.length;
   const out: RawObs[] = [];
+  const countDropped = (): void => {
+    if (stats) stats.fieldsDropped = (stats.fieldsDropped ?? 0) + 1;
+  };
   for (const f of features) {
     if (!isRecord(f)) continue;
     const feat = f as { id?: unknown; properties?: Record<string, unknown>; geometry?: { coordinates?: unknown[] } };
@@ -123,7 +128,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
     const lon = num(coords[0]) ?? num(p['lon']) ?? num(p['longitude']);
     const lat = num(coords[1]) ?? num(p['lat']) ?? num(p['latitude']);
     if (lat == null || lon == null) continue;
-    const eventTimeMs = parseUtcMs((p['time'] ?? p['origintime']) as string | number | null);
+    const eventTimeMs = parseUtcMs(p['time'] ?? p['origintime']);
     if (eventTimeMs == null) continue;
     const providerEventId = idText(feat.id ?? p['unid'] ?? p['source_id'] ?? p['eventid']).trim();
     if (!providerEventId) continue;
@@ -133,7 +138,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
       provider,
       providerEventId,
       eventTimeMs,
-      providerUpdatedMs: parseUtcMs((p['updated'] ?? p['lastupdate']) as string | number | null),
+      providerUpdatedMs: parseUtcMs(p['updated'] ?? p['lastupdate']),
       status: str(p['status']),
       lat,
       lon,
@@ -143,7 +148,7 @@ export function parseGeoJSON(body: string, provider: string, stats?: ParseStats,
       place: str(p['place']) ?? str(p['flynn_region']) ?? str(p['region']),
       knownAliasIds,
       // Capture the provider's ENTIRE property vocabulary, not a fixed allowlist.
-      fields: flattenScalars(p),
+      fields: flattenScalars(p, countDropped),
     });
   }
   return out;

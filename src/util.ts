@@ -87,30 +87,54 @@ export function num(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** How deep flattenScalars follows nested objects. */
-const FLATTEN_MAX_DEPTH = 8;
+/** What flattenScalars takes from one record: levels of nesting, the characters of one dotted name, and members (the
+ *  identity members of the record's top level are kept over that count). */
+export const FLATTEN_LIMITS = { depth: 8, nameChars: 96, fields: 512 } as const;
+
+/** The members of a field map that identity rules read (knownAliasIdsOf, copyOfProvider) or that name a report: they
+ *  are the last to be removed when a map is over its limits (here and in admit.ts). */
+export const IDENTITY_FIELDS: ReadonlySet<string> = new Set(['ids', 'auth', 'Author', 'unid', 'source_id']);
 
 /**
- * Flatten a source record into a scalar field-map, losslessly capturing its WHOLE
- * vocabulary: nested objects become dotted keys (`nearestLocality.distance`), arrays are
- * JSON-serialized, null/empty are dropped, as are non-finite numbers and objects nested deeper
- * than FLATTEN_MAX_DEPTH. No allowlist — every field a provider emits is kept verbatim under its
- * original name (admit.ts bounds what one report may hold).
+ * Flatten a source record into a scalar field-map, capturing its WHOLE vocabulary: nested
+ * objects become dotted keys (`nearestLocality.distance`), arrays are JSON-serialized and
+ * null/empty values are dropped. No allowlist — every field a provider emits is kept verbatim
+ * under its original name, within FLATTEN_LIMITS (admit.ts bounds what one report may hold).
+ *
+ * Left out, each counted through `onDropped` (a nested object that is left out counts once): a
+ * member whose dotted name is over the limit, an object nested deeper than the limit, a member
+ * past the count, and a number that is not finite. The name's length is checked before the name
+ * is built. The members kept are in the record's own order.
  */
-export function flattenScalars(
-  obj: Record<string, unknown>,
-  prefix = '',
-  out: Record<string, number | string | boolean | null> = {},
-  depth = 1,
-): Record<string, number | string | boolean | null> {
-  for (const [k, v] of Object.entries(obj)) {
-    const key = prefix ? `${prefix}.${k}` : k;
-    if (v == null || v === '') continue;
-    if (Array.isArray(v)) out[key] = JSON.stringify(v);
-    else if (typeof v === 'object') {
-      if (depth < FLATTEN_MAX_DEPTH) flattenScalars(v as Record<string, unknown>, key, out, depth + 1);
-    } else if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[key] = v;
-  }
+export function flattenScalars(obj: Record<string, unknown>, onDropped: () => void = () => {}): Record<string, number | string | boolean | null> {
+  const out: Record<string, number | string | boolean | null> = {};
+  let counted = 0;
+  const walk = (record: Record<string, unknown>, prefix: string, depth: number): void => {
+    for (const [k, v] of Object.entries(record)) {
+      if (v == null || v === '') continue;
+      const identity = !prefix && IDENTITY_FIELDS.has(k);
+      const nameChars = (prefix ? prefix.length + 1 : 0) + k.length;
+      if (nameChars > FLATTEN_LIMITS.nameChars || (!identity && counted >= FLATTEN_LIMITS.fields)) {
+        onDropped();
+        continue;
+      }
+      const key = prefix ? `${prefix}.${k}` : k;
+      let value: number | string | boolean;
+      if (Array.isArray(v)) value = JSON.stringify(v);
+      else if (typeof v === 'object') {
+        if (depth < FLATTEN_LIMITS.depth) walk(v as Record<string, unknown>, key, depth + 1);
+        else onDropped();
+        continue;
+      } else if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) value = v;
+      else {
+        onDropped();
+        continue;
+      }
+      if (!identity && !Object.hasOwn(out, key)) counted++;
+      out[key] = value;
+    }
+  };
+  walk(obj, '', 1);
   return out;
 }
 

@@ -937,7 +937,13 @@ test('markdownText: character references, HTML, links, images, mentions, referen
   const Z = '\u200b';
   assert.equal(markdownText('&#64;user &#x40;user &lt;img&gt; &amp;'), '&amp;#64;user &amp;#x40;user &amp;lt;img&amp;gt; &amp;amp;'.replaceAll('#6', `#${Z}6`));
   assert.equal(markdownText('see gh-12, GH-3 and gh-x'), `see gh-${Z}12, GH-${Z}3 and gh-x`);
-  assert.equal(markdownText('GitHub.com/o/r/pull/1'), `GitHub.com${Z}/o/r/pull/1`);
+  assert.equal(markdownText('GitHub.com/o/r/pull/1'), `GitHub.com${Z}/o/r/pull/${Z}1`);
+  for (const t of ['o/r/issues/1', 'o/r/pull/1', 'o/r/discussions/1', '/issues/38', '/PULL/154', 'github.com/o/r/pull/1', 'https://github.com/o/r/issues/1', '/pull/1/issues/2']) {
+    assert.doesNotMatch(markdownText(t), /\/(issues|pull|discussions)\/\d/i, t);
+  }
+  assert.equal(markdownText('o/r/issues/12 /PULL/3'), `o/r/issues/${Z}12 /PULL/${Z}3`);
+  assert.equal(markdownText('events/2026/12/24.ndjson'), 'events/2026/12/24.ndjson', 'another path with numbers stays as it is');
+  assert.equal(markdownText('GHSA-abcd-2345-wxyz, cve-2026-1234'), `GHSA-${Z}abcd-2345-wxyz, cve-${Z}2026-1234`);
   assert.equal(markdownText('[a](x) ![b](y)'), '&#91;a&#93;(x) !&#91;b&#93;(y)');
   assert.equal(markdownText('\\[a] \\| b'), '&#92;&#91;a&#93; &#92;\\| b', 'a backslash of the text escapes nothing, neither ours');
   // The break stands before the slashes and before the dot, so no host name follows a scheme or a "www.".

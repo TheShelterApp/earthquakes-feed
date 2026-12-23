@@ -1171,6 +1171,26 @@ test('main: the default writer creates the findings directory; the step summary 
   }
 });
 
+test('main: the text of a finding and of a note is plain text in the step summary', async () => {
+  const text = '[x](http://a.b) <img> www.a.example';
+  const plain = '&#91;x&#93;(http:\u200b//a.b) &lt;img&gt; www\u200b.a.example';
+  const dir = mkdtempSync(join(tmpdir(), 'alerts-watchdog-'));
+  try {
+    const summary = join(dir, 'summary.md');
+    // The finding quotes the reason the gateway publishes; the note quotes the error of the canary's source.
+    const status = { ...structuredClone(HEALTHY), degraded: { active: true, level: 'high', reason: text } };
+    const r = await run({ routes: { [STATUS_URL]: [jsonResponse(status)], [CANARY_URL]: [new TypeError(text)] }, argv: ['--findings', OUT], env: { GITHUB_STEP_SUMMARY: summary } });
+    assert.equal(r.code, 0);
+    assert.ok(r.doc(OUT).findings.some((f) => f.key === 'alerts:degraded' && f.text.includes(text)), 'the document keeps the text');
+    const md = readFileSync(summary, 'utf8');
+    assert.ok(md.split('\n').some((l) => l.includes('`alerts:degraded`') && l.includes(plain)), md);
+    assert.ok(md.split('\n').some((l) => l.startsWith('- note: canary: ') && l.includes(plain)), md);
+    assert.doesNotMatch(md, /\]\(|<img|:\/\/|www\./);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- fetchJson: bounded retries, network vs HTTP vs parse ---
 
 test('fetchJson retries a network error twice with backoff, then reports kind=network', async () => {

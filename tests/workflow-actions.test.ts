@@ -100,3 +100,53 @@ test('dependabot: "/" covers every manifest, the workflows and the composite act
     for (const m of yml.matchAll(/uses:\s*(\S+)/g)) assert.ok(m[1]!.startsWith('./'), `${f}: ${m[1]} is outside dependabot's "/"`);
   }
 });
+
+// The repository is public and takes pull requests from forks: a workflow that runs for one gets no repository secret.
+// And nothing here writes to main: the publishing jobs and the maintenance scripts push the data branch only.
+const code = (text: string): string => text.split('\n').filter((l) => !/^\s*(#|\/\/|\/?\*)/.test(l)).join('\n');
+/** A workflow or action and every local action or reusable workflow it uses. */
+const reached = (files: Map<string, string>, start: string): string[] => {
+  const seen = new Set<string>();
+  const queue = [start];
+  for (let f = queue.pop(); f !== undefined; f = queue.pop()) {
+    if (seen.has(f)) continue;
+    seen.add(f);
+    const text = files.get(f);
+    assert.ok(text !== undefined, `${f}: used but not found`);
+    for (const m of code(text).matchAll(/uses:\s*\.\/\.github\/(\S+)/g)) queue.push(m[1]!.endsWith('.yml') ? m[1]! : `${m[1]}/action.yml`);
+  }
+  return [...seen];
+};
+
+test('workflows: one that runs on a pull request references no secret, nor does anything it uses', () => {
+  const files = new Map(sources());
+  const onPullRequest = [...files].filter(([f, yml]) => f.startsWith('workflows') && /^\s+pull_request\b|^on:.*\bpull_request\b/m.test(code(yml))).map(([f]) => f);
+  assert.ok(onPullRequest.includes(join('workflows', 'validate.yml')));
+  for (const [f, yml] of files) assert.doesNotMatch(code(yml), /pull_request_target/, f);
+  for (const start of onPullRequest) {
+    for (const f of reached(files, start)) assert.doesNotMatch(code(files.get(f)!), /\bsecrets\s*[.[]|\bsecrets:\s*inherit\b/, `${f} (reached from ${start})`);
+  }
+});
+
+test('workflows and scripts: every git push is a known one and targets the data branch, never main', () => {
+  const tracked = execFileSync('git', ['ls-files', '-z', '--', '.github', 'scripts', 'src', 'heartbeat', 'state'], { cwd: root, encoding: 'utf8' })
+    .split('\0')
+    .filter((f) => /\.(yml|yaml|sh|mjs|js|ts)$/.test(f));
+  const pushes: string[] = [];
+  for (const f of tracked) {
+    const text = code(readFileSync(join(root, f), 'utf8'));
+    for (const line of text.split('\n')) {
+      // A shell command, or an argument list handed to git.
+      if (/\bgit\b(\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b/.test(line) || /\[\s*['"]push['"]/.test(line)) pushes.push(`${f}: ${line.trim()}`);
+    }
+    assert.doesNotMatch(text, /PUSH_BRANCH\s*[=:](?!-data\}|\s*['"]?data\b)/, `${f}: push-data.sh is not pointed elsewhere`);
+    assert.doesNotMatch(text, /\/git\/refs\b[^\n]*\b(POST|PATCH)\b|\b(POST|PATCH)\b[^\n]*\/git\/refs\b/, `${f}: a ref written through the API`);
+  }
+  assert.deepEqual(pushes.sort(), [
+    'scripts/bootstrap-data-branch.sh: echo "    git push -u origin data"',
+    'scripts/push-data.sh: if git push origin "HEAD:${branch}"; then',
+    'scripts/repo-growth/replay.sh: git -C "$CLIENT" push -q "$SRV" "$c:refs/heads/data" 2>/dev/null',
+    'scripts/reset-data-branch.sh: git push --force "$remote" data',
+  ]);
+  assert.match(readFileSync(join(root, 'scripts/push-data.sh'), 'utf8'), /^branch="\$\{PUSH_BRANCH:-data\}"$/m);
+});

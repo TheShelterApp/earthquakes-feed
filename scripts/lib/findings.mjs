@@ -156,6 +156,7 @@ function rule(id, r) {
     check: r.check ?? null,
     phase: r.phase ?? 1,
     shadow: r.shadow ?? false,
+    listsP4: r.listsP4 ?? false,
     confirmRuns: r.confirmRuns ?? 1,
     holdMs: r.holdMs ?? 0,
     ratio: r.ratio ? Object.freeze({ ...r.ratio }) : null,
@@ -184,6 +185,8 @@ const FOUR_OF_EIGHT = { min: 4, of: 8, severity: 'P3' };
  *   phase          1: evaluated from Phase 1a; 2: needs a gateway field (the plan's star), not emitted yet
  *   shadow         logs "would notify" only: never a comment, a mention or a red run (owner: the canary, watermark-age
  *                  and latency rules; the plan: feed:systemic)
+ *   listsP4        its P4 is a row too: listed on the board, never commented, mentioned or red; a row that crosses the
+ *                  P4 line, either way, starts a new episode (a token with no expiry set stays visible)
  *   confirmRuns    consecutive runs with the finding before it takes its severity (P4 until then); the confirming run
  *                  must come at least 10 min after the first sighting (a rerun or an extra dispatch confirms nothing)
  *   holdMs         continuous presence, by reconcile's own run times, before it takes its severity (P4 until then).
@@ -616,6 +619,27 @@ export const RULES = Object.freeze({
     // that keeps an open entry open); absent below 70 % or on a new UTC day.
     board: 'platform', class: 'capacity', severity: 'P2', key: 'platform:cf-usage', check: { P1: 'gh-deliver', P2: 'gh-capacity' },
     limits: { p1ActualShare: 0.95, p2ActualShare: 0.8, p2ProjectedShare: 1, resolveShare: 0.7, projectFromMs: 2 * HOUR, caps: { workersRequests: 100_000, d1RowsWritten: 100_000 } },
+  }),
+  'platform:cf-token-expiry': rule('platform:cf-token-expiry', {
+    title: 'Cloudflare token expiring',
+    // The feed's own two API tokens, one key each (scripts/lib/cf-token.mjs): `:api` is CF_API_TOKEN (the Pages
+    // deploy), judged by the feed job from the marker that aggregate.yml uploads (artifact cf-token-expiry: the token's
+    // name, status and days left, never its value; checked in the first windowMinutes of every everyHours-th UTC hour,
+    // scripts/token-expiry-check.mjs); `:analytics` is CF_ANALYTICS_TOKEN, asked by the alerts job itself. P2 at
+    // warnDays or less, P1 at urgentDays or less or when Cloudflare reports the token as not active; a token without an
+    // expiry is a P4 row, 'no expiry set'. A marker older than maxAgeMs judges nothing (watcher:cf-token-marker).
+    board: 'platform', class: 'expiry', severity: 'P2', keyPrefix: 'platform:cf-token-expiry:', check: 'gh-platform',
+    listsP4: true,
+    limits: { warnDays: 21, urgentDays: 7, artifact: 'cf-token-expiry', workflows: ['aggregate.yml'], everyHours: 6, windowMinutes: 20, maxAgeMs: DAY },
+  }),
+  'watcher:cf-token-marker': rule('watcher:cf-token-marker', {
+    title: 'token expiry marker missing',
+    // No marker of CF_API_TOKEN younger than 24 h (platform:cf-token-expiry's maxAgeMs). With an older marker on record
+    // the age is known and the row is P3 on the second run; with none at all its start is unknown, so it is held for
+    // lineMs from the first run that saw it. A failed GitHub read of the marker is watcher:feed-github.
+    board: 'platform', class: 'watcher', severity: 'P3', key: 'watcher:cf-token-marker',
+    confirmRuns: 2,
+    limits: { lineMs: DAY },
   }),
   'watcher': rule('watcher', {
     title: 'watcher fault',

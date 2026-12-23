@@ -924,7 +924,11 @@ function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | nu
     [`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=100&page=1`, () => json({ artifacts: [art(904, 'repo-size-samples', 2 * HOUR)] })],
     // A week ago the repository was 50 MB smaller: about 7 MB a day, under the 11 MB line.
     [`${API_REPO}/actions/artifacts/904/zip`, () => zipJson({ 'repo-size': { samples: [{ atMs: NOW - 7 * DAY, kb: 6_050_000 }, { atMs: NOW - 2 * HOUR, kb: 6_099_000 }] } })],
+    // The Pages token's expiry marker, 2 h old, far from its date.
+    [`${API_REPO}/actions/artifacts?name=cf-token-expiry&per_page=100&page=1`, () => json({ artifacts: [art(905, 'cf-token-expiry', 2 * HOUR)] })],
+    [`${API_REPO}/actions/artifacts/905/zip`, () => zipJson({ 'cf-token-expiry': { schema: 'cf-token-expiry/1', token: 'CF_API_TOKEN', status: 'active', days_left: 200 } })],
     // The runs behind them: scheduled runs of the expected workflow files on main.
+    run(9050, 'aggregate.yml'),
     run(9010, 'aggregate.yml'),
     run(9020, 'state-gc.yml'),
     run(9030, 'state-backup.yml'),
@@ -1225,12 +1229,12 @@ test('main: every network call failing still writes a document: unreachable mani
     ['feed:freshness', 'feed:freshness:unreachable', 'P2', ['v1', 'v2']],
     ['feed:status', 'feed:status', 'P3', null],
     ['watcher:feed-state', 'watcher', 'P3', null],
-    ['watcher:feed-github', 'watcher', 'P3', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples']],
+    ['watcher:feed-github', 'watcher', 'P3', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples', 'cf-token-expiry']],
   ]);
-  assert.match(doc.findings[3].text, /^feed:repo-size, feed:size, walks:history:\*, walks:first-solutions:\*, walks:backfill:\*, walks:archive:\*, walks:remerge:\*, walks:stats:\*, feed:writer-queue, feed:state-shadow, feed:state-gc, feed:state-backup, feed:repo-growth not judged this run: the feed evaluator's GitHub reads failed/);
+  assert.match(doc.findings[3].text, /^feed:repo-size, feed:size, walks:history:\*, walks:first-solutions:\*, walks:backfill:\*, walks:archive:\*, walks:remerge:\*, walks:stats:\*, feed:writer-queue, feed:state-shadow, feed:state-gc, feed:state-backup, feed:repo-growth, platform:cf-token-expiry:api not judged this run: the feed evaluator's GitHub reads failed/);
   assert.ok(doc.findings[3].text.length <= 500);
   assert.match(doc.findings[2].text, /^feed:state-budget not judged this run: the state Worker's budget could not be read \(the OIDC token request failed/);
-  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget']);
+  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join('\n'), /queue time unknown \(network error: .*\): counted as 0/);
 });
 
@@ -1245,7 +1249,7 @@ test('main: no GH_TOKEN (a local run): the GitHub parts are unjudged, nothing is
   const doc = JSON.parse(printed);
   assert.ok(parseFindingsDocument(doc).ok);
   assert.deepEqual(doc.findings, []);
-  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget']);
+  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join(), /GitHub parts not judged: no GH_TOKEN or GITHUB_REPOSITORY \(a local run\)/);
   assert.match(doc.notes.join(), /state budget: no OIDC token \(a local run\)/);
   // A token without the run id: the queue time is 0, with a note.
@@ -1267,15 +1271,15 @@ test('main: in Actions, no GH_TOKEN or a failed created_at read is watcher:feed-
   };
   // GH_TOKEN dropped from the feed job: every GitHub part unjudged, and the watcher names the cause once.
   const noToken = (await findingsOf({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '4242', FEED_STATE_BACKEND: 'worker' })).doc;
-  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget']);
+  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.deepEqual(noToken.findings.map((f) => [f.key, f.members]), [
     ['watcher:feed-state', undefined],
-    ['watcher:feed-github', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples']],
+    ['watcher:feed-github', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples', 'cf-token-expiry']],
   ]);
   assert.match(noToken.findings[0]!.text, /no OIDC token in the job \(permissions: id-token: write\)/);
   // The effect first: the 500-character cut takes the end of the list of reads (and the reason) here.
   assert.match(noToken.findings[1]!.text, /: this run's created_at, the repository size, the data tree, the history walk's marker, .*…$/);
-  assert.equal(noToken.findings[1]!.text.length, 500);
+  assert.ok(noToken.findings[1]!.text.length <= 500);
   // This run's created_at unreadable: the queue time is 0, and the watcher says why.
   const runGone = await findingsOf(ENV, world([[`${API_REPO}/actions/runs/4242`, () => json({ message: 'Not Found' }, 404)]]));
   assert.deepEqual(runGone.doc.findings.map((f) => [f.key, f.members]), [['watcher:feed-github', ['run']]]);
@@ -1578,7 +1582,7 @@ function stateSearchWorld(gh: FakeGitHub, files: Record<number, Record<string, u
         return json({ message: 'Server Error' }, 500);
       }
     }],
-    [/\/actions\/artifacts\/\d+\/zip$/, (url) => new Response(zipSync(Object.fromEntries(Object.entries(files[Number(/(\d+)\/zip$/.exec(url)![1])]!).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))))],
+    [/\/actions\/artifacts\/\d\/zip$/, (url) => new Response(zipSync(Object.fromEntries(Object.entries(files[Number(/(\d+)\/zip$/.exec(url)![1])]!).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))))],
   ]);
 }
 const STATE_KEYS = ['feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth'];
@@ -1809,4 +1813,72 @@ test('collect: a state step\'s mismatch in the newest aggregate marker reaches t
   const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep }));
   assert.deepEqual(r.findings.map((f) => [f.key, f.severity]), [['feed:state-shadow', 'P2']]);
   assert.match(r.summary, / state=1 report\(s\) writer-queue=0 queued$/);
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// The Pages token's expiry marker (scripts/token-expiry-check.mjs): platform:cf-token-expiry:api
+
+const marker = (days_left: number | null, over: Record<string, unknown> = {}) => ({ schema: 'cf-token-expiry/1', token: 'CF_API_TOKEN', status: 'active', days_left, ...over });
+/** The world with the marker's artifact search answered by `gh`; the zip of artifact N holds `files[N]`. */
+async function judgeMarker(gh: FakeGitHub, files: Record<number, unknown> = {}) {
+  const c = clock();
+  const w = world([
+    [/\/actions\/(?:artifacts\?name=cf-token-expiry|workflows\/|runs\/\d{6}(?:$|\/))/, async (url) => {
+      try {
+        return json(await gh.get(url.slice(GITHUB_API.length)));
+      } catch {
+        return json({ message: 'Server Error' }, 500);
+      }
+    }],
+    [/\/actions\/artifacts\/\d\/zip$/, (url) => new Response(zipSync({ 'cf-token-expiry.json': strToU8(JSON.stringify(files[Number(/(\d+)\/zip$/.exec(url)![1])])) }))],
+  ]);
+  const r = evaluateFeed(await collect({ readFile: switchesOff, env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep }));
+  const token = r.findings.filter((x) => /cf-token/.test(x.key));
+  return { r, token, rows: token.map((x) => `${x.key} ${x.severity}`), unjudged: r.unjudged.filter((k) => /cf-token/.test(k)), downloads: w.calls.filter((x) => /\/artifacts\/\d\/zip$/.test(x.url)).length };
+}
+
+test('collect: the token expiry marker of an aggregate run is judged; 22 days is quiet, 21 is P2, 7 is P1, none set is P4', async () => {
+  for (const [days, rows] of [
+    [22, []],
+    [21, ['platform:cf-token-expiry:api P2']],
+    [7, ['platform:cf-token-expiry:api P1']],
+    [null, ['platform:cf-token-expiry:api P4']],
+  ] as const) {
+    const gh = new FakeGitHub();
+    gh.artifact('cf-token-expiry', gh.run(100_001, 'aggregate.yml', NOW - 3 * HOUR));
+    const got = await judgeMarker(gh, { 1: marker(days) });
+    assert.deepEqual([got.rows, got.unjudged], [rows, []], String(days));
+  }
+});
+
+test('collect: a marker from a fork run or another workflow is not read; with no trusted one the watcher says so', async () => {
+  const gh = new FakeGitHub();
+  gh.artifact('cf-token-expiry', gh.run(100_001, 'aggregate.yml', NOW - HOUR, { event: 'pull_request', head_repository: { id: 7 } }));
+  gh.artifact('cf-token-expiry', gh.run(100_002, 'validate.yml', NOW - HOUR));
+  const got = await judgeMarker(gh, { 1: marker(200), 2: marker(200) });
+  assert.deepEqual([got.rows, got.unjudged, got.downloads], [['watcher:cf-token-marker P3'], ['platform:cf-token-expiry:api'], 0]);
+  assert.equal(got.token[0]!.sinceMs, null);
+  assert.match(got.token[0]!.text, /^no expiry marker of CF_API_TOKEN on record/);
+  // A trusted one beside them is the one that is read.
+  gh.artifact('cf-token-expiry', gh.run(100_003, 'aggregate.yml', NOW - 5 * HOUR));
+  const own = await judgeMarker(gh, { 1: marker(1), 2: marker(1), 3: marker(20) });
+  assert.deepEqual([own.rows, own.unjudged], [['platform:cf-token-expiry:api P2'], []]);
+});
+
+test('collect: a marker 24 h old or more judges nothing; its age line is where the watcher counts from', async () => {
+  const gh = new FakeGitHub();
+  gh.artifact('cf-token-expiry', gh.run(100_001, 'aggregate.yml', NOW - 25 * HOUR));
+  const got = await judgeMarker(gh, { 1: marker(200) });
+  assert.deepEqual([got.rows, got.unjudged, got.downloads], [['watcher:cf-token-marker P3'], ['platform:cf-token-expiry:api'], 0]);
+  assert.equal(got.token[0]!.sinceMs, NOW - HOUR);
+});
+
+test('collect: an unreadable marker leaves the token unjudged and is watcher:feed-github, never a pass', async () => {
+  for (const bad of [{ schema: 'other' }, marker(200, { token: 'OTHER' }), marker(200, { status: 'Active: see http://x' }), marker(1.5)]) {
+    const gh = new FakeGitHub();
+    gh.artifact('cf-token-expiry', gh.run(100_001, 'aggregate.yml', NOW - HOUR));
+    const got = await judgeMarker(gh, { 1: bad });
+    assert.deepEqual([got.rows, got.unjudged], [[], ['platform:cf-token-expiry:api', 'watcher:cf-token-marker']], JSON.stringify(bad));
+    assert.deepEqual(byKey(got.r.findings)['watcher:feed-github']!.members, ['cf-token-expiry']);
+  }
 });

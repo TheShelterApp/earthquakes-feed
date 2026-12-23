@@ -60,6 +60,8 @@ export type RuleId =
   | 'config:bundle:gap'
   | 'config:bundle:env'
   | 'platform:cf-usage'
+  | 'platform:cf-token-expiry'
+  | 'watcher:cf-token-marker'
   | 'watcher';
 
 /**
@@ -115,6 +117,8 @@ export interface Rule {
   /** 1: evaluated from Phase 1a; 2: needs a gateway field not published yet. */
   phase: 1 | 2;
   shadow: boolean;
+  /** Its P4 is a board row too: listed, never commented, mentioned or red. */
+  listsP4: boolean;
   /** Consecutive runs with the finding before it takes its severity (P4 until then); the confirming run at least 10 min
    *  after the first sighting. */
   confirmRuns: number;

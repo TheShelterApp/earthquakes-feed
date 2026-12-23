@@ -41,6 +41,27 @@ export function between(s: string, open: string, close: string): string | null {
   return end < 0 ? null : s.slice(start, end);
 }
 
+/** What each `<name …>` element of an HTML page holds, from the end of its opening tag to the first `</name>` after it,
+ *  in order. An opening tag with no end ends the text. */
+export function* tagBlocks(html: string, name: string, { maxItems, maxChars, onSkip, ignoreCase }: BlockLimits & { ignoreCase?: boolean }): Generator<string> {
+  const open = new RegExp(`<${name}`, ignoreCase ? 'gi' : 'g');
+  const close = new RegExp(`</${name}>`, ignoreCase ? 'gi' : 'g');
+  let from = 0;
+  for (let n = 1; ; n++) {
+    open.lastIndex = from;
+    if (!open.exec(html)) return;
+    const openEnd = html.indexOf('>', open.lastIndex);
+    if (openEnd < 0) return;
+    close.lastIndex = openEnd + 1;
+    const end = close.exec(html);
+    if (!end) return;
+    if (n > maxItems) throw new AnswerTooLargeError(`answer over ${maxItems} <${name}> elements`);
+    if (end.index - openEnd - 1 > maxChars) onSkip?.();
+    else yield html.slice(openEnd + 1, end.index);
+    from = close.lastIndex;
+  }
+}
+
 /** The text inside the first `<name …>` element of an HTML page, the tag in any case; later ones are not read. Throws
  *  when the page has no whole such element, or when it holds more than `maxChars`. */
 export function firstBlock(html: string, name: string, { maxChars }: { maxChars: number }): string {

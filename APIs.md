@@ -612,7 +612,9 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 (`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable id or origin time,
 see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
 `fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
-source's `providers.<id>` entry or sweep outcome when they are not zero), `coordinateless_dropped`
+source's `providers.<id>` entry or sweep outcome when they are not zero), a custom source's `providers.<id>.parse_ms`
+(the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
+warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
@@ -1401,11 +1403,18 @@ request like any other error; the other sources go on.
 
 - **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
   history (its largest page is 20,000). A text row is read up to 64 columns.
-- **SSN and KOERI**, the plain http sources, are read with scans that only go forward
-  ([`src/scan.ts`](src/scan.ts)). One SSN answer holds at most 1,000 items; an item over 16,384 characters is left out
-  and a title is read up to 512. KOERI's list is the page's first `<pre>`: a page without one fails the source (it is
-  not an empty list), a line over 512 characters is left out, and more than 1,000 data rows fail the request. A row left
-  out for its size counts in `rows_rejected`.
+- **RSS feeds and HTML pages** ([`src/custom.ts`](src/custom.ts)) are read with scans that only go forward
+  ([`src/scan.ts`](src/scan.ts)); a pattern that takes a number or a time reads a short field, most of them cut to 128
+  characters. One answer holds at most 5,000 items or table rows (NCS: events; OVSICORI: map markers) and an item, row
+  or popup over 16,384 characters is left out. PHIVOLCS's page is split at its row openers, so a row needs no closing
+  tag: at most 20,000 parts, each read up to 16,384 characters.
+- **SSN and KOERI**, the plain http sources, have their own limits. One SSN answer holds at most 1,000 items; an item
+  over 16,384 characters is left out and a title is read up to 512. KOERI's list is the page's first `<pre>`: a page
+  without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
+  data rows fail the request.
+- A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
+- **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
+  attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
   up to https); a redirect anywhere else fails the request and is not followed. A source with a pinned certificate
   follows none.

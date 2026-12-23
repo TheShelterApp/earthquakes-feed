@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { dirname, resolve } from 'node:path';
@@ -6,7 +7,7 @@ import { gunzipSync, inflateSync } from 'node:zlib';
 import { strFromU8 } from 'fflate';
 import { QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { AnswerTooLargeError, BODY_CAPS, bodyTooLarge, fetchBounded, unzipBounded } from './fetch-body.js';
-import { between, blocks, clip, firstBlock, stripTags } from './scan.js';
+import { between, blocks, clip, firstBlock, stripTags, tagBlocks } from './scan.js';
 import type { ProviderConfig, RawObs } from './types.js';
 import { flattenScalars, idText, isRecord, knownAliasIdsOf, num, parseUtcMs, str } from './util.js';
 
@@ -162,16 +163,41 @@ async function withRetries<T>(retries: number, timeoutMs: number, deadlineMs: nu
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
+/** The time one adapter's run spends in its requests: what is left of the run is the reading of the answers. */
+const requestClock = new AsyncLocalStorage<{ ms: number }>();
+
+async function asRequest<T>(request: () => Promise<T>): Promise<T> {
+  const clock = requestClock.getStore();
+  const started = performance.now();
+  try {
+    return await request();
+  } finally {
+    if (clock) clock.ms += performance.now() - started;
+  }
+}
+
+/** `run` (one adapter), with `onRead` told the time it spent outside its requests, in milliseconds (status.json
+ *  `parse_ms`). */
+export async function timeReading<T>(run: () => Promise<T>, onRead: (ms: number) => void): Promise<T> {
+  const clock = { ms: 0 };
+  const started = performance.now();
+  try {
+    return await requestClock.run(clock, run);
+  } finally {
+    onRead(Math.max(0, performance.now() - started - clock.ms));
+  }
+}
+
 export async function getText(url: string, opts: GetOpts = {}): Promise<string> {
   // National-agency endpoints commonly UA-gate non-browser clients — default to a browser UA.
   const { timeoutMs = 10_000, retries = 1, ua = BROWSER_UA, ca, deadlineMs = GET_DEADLINE_MS, maxBytes = BODY_CAPS.live } = opts;
-  return withRetries(retries, timeoutMs, deadlineMs, (ms) => once(url, ms, ua, ca, maxBytes));
+  return asRequest(() => withRetries(retries, timeoutMs, deadlineMs, (ms) => once(url, ms, ua, ca, maxBytes)));
 }
 
 /** Fetch a binary body (for zip bundles). S3/CDN endpoints — valid TLS, no UA gating. */
 async function getBinary(url: string, opts: { timeoutMs?: number; retries?: number; maxBytes?: number; deadlineMs?: number } = {}): Promise<Uint8Array> {
   const { timeoutMs = 15_000, retries = 2, maxBytes = BODY_CAPS.zip, deadlineMs = GET_DEADLINE_MS } = opts;
-  return withRetries(retries, timeoutMs, deadlineMs, (ms) => getBytes(url, ms, BROWSER_UA, maxBytes));
+  return asRequest(() => withRetries(retries, timeoutMs, deadlineMs, (ms) => getBytes(url, ms, BROWSER_UA, maxBytes)));
 }
 
 /** "YYYY-MM-DD HH:MM:SS" from epoch-ms (UTC). */
@@ -190,6 +216,22 @@ const htmlDecode = (s: string): string =>
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&');
+
+/** What one RSS or HTML answer may hold: items or table rows, and the characters of one. */
+const MAX_ITEMS = 5_000;
+const MAX_ITEM_CHARS = 16 * 1024;
+/** How far a field is read before a pattern takes a number or a time from it, and before one reads a text. */
+const MAX_FIELD_CHARS = 128;
+const MAX_TEXT_CHARS = 512;
+
+const tooManyItems = (): AnswerTooLargeError => new AnswerTooLargeError(`answer over ${MAX_ITEMS} items`);
+/** The `<item>`s of an RSS or XML list. */
+const rssItems = (xml: string, onSkip?: () => void): Generator<string> =>
+  blocks(xml, '<item>', '</item>', { maxItems: MAX_ITEMS, maxChars: MAX_ITEM_CHARS, onSkip });
+/** The rows of a page's HTML tables, and the cells of one row. */
+const tableRows = (html: string, onSkip?: () => void): Generator<string> =>
+  tagBlocks(html, 'tr', { maxItems: MAX_ITEMS, maxChars: MAX_ITEM_CHARS, onSkip });
+const rowCells = (row: string, ignoreCase = false): string[] => [...tagBlocks(row, 'td', { maxItems: MAX_ITEM_CHARS, maxChars: MAX_ITEM_CHARS, ignoreCase })];
 
 export interface Window {
   startMs: number;
@@ -345,17 +387,20 @@ export function parseTmd(raw: unknown, providerId: string): RawObs[] {
  *  disagree. Used to recover events the file listed while the feed could not read it (src/recover.ts): the file keeps
  *  only its last 20 events, the pages stay. */
 export function tmdEventPageRow(html: string, id: string): Record<string, unknown> | null {
+  // The `<td>` that follows the label.
   const cell = (label: string): string | null => {
-    const m = html.match(new RegExp(`\\(${label}\\)[\\s\\S]*?<td[^>]*>([\\s\\S]*?)</td>`));
-    return m ? m[1]! : null;
+    const at = html.indexOf(`(${label})`);
+    const open = at < 0 ? -1 : html.indexOf('<td', at);
+    const inner = open < 0 ? null : between(html.slice(open), '>', '</td>');
+    return inner == null ? null : clip(inner, MAX_ITEM_CHARS);
   };
-  const text = (s: string): string => htmlDecode(s.replace(/<[^>]*>/g, ' ')).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
-  const timeCell = cell('Origin Time') ?? '';
+  const text = (s: string): string => htmlDecode(stripTags(s, ' ')).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+  const timeCell = clip(cell('Origin Time') ?? '', MAX_TEXT_CHARS);
   const utc = timeCell.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[^<\d]*UTC/)?.[1];
   const tst = timeCell.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[^<\d]*TST/)?.[1];
   const t = utc ? parseUtcMs(utc) : null;
   if (t == null || (tst && parseUtcMs(tst) !== t + 7 * 3_600_000)) return null;
-  const epi = (cell('Epicenter') ?? '').match(/([\d.]+)\s*°\s*([NS])\s*,\s*([\d.]+)\s*°\s*([EW])/);
+  const epi = clip(cell('Epicenter') ?? '', MAX_FIELD_CHARS).match(/^\s*(\d{1,3}(?:\.\d{1,20})?)\s*°\s*([NS])\s*,\s*(\d{1,3}(?:\.\d{1,20})?)\s*°\s*([EW])/);
   const lat = epi ? num(epi[1]) : null;
   const lon = epi ? num(epi[3]) : null;
   if (lat == null || lon == null) return null;
@@ -366,8 +411,8 @@ export function tmdEventPageRow(html: string, id: string): Record<string, unknow
     otime: utc,
     lat: epi![2] === 'S' ? -lat : lat,
     lon: epi![4] === 'W' ? -lon : lon,
-    depth: num(text(cell('Depth') ?? '').match(/^(-?[\d.]+)\s*Km/i)?.[1] ?? null),
-    mag: num(text(cell('Magnitude') ?? '').match(/^(-?[\d.]+)$/)?.[1] ?? null),
+    depth: num(clip(text(cell('Depth') ?? ''), MAX_FIELD_CHARS).match(/^(-?[\d.]+)\s*Km/i)?.[1] ?? null),
+    mag: num(clip(text(cell('Magnitude') ?? ''), MAX_FIELD_CHARS).match(/^(-?[\d.]+)$/)?.[1] ?? null),
     region: region || null,
     path: `EQ${id}`,
   };
@@ -401,33 +446,43 @@ const kagsr: CustomAdapter = async (cfg, nowMs, window) => {
 };
 
 // --- India: NCS/RISEQ — events embedded as data-json attributes (IST UTC+5:30) ---
-const ncs: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 1, ua: BROWSER_UA, maxBytes: BODY_CAPS.page });
-  const matches = [...html.matchAll(/data-json=(?:"([^"]*)"|'([^']*)')/g)];
+export function parseNcs(html: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of matches) {
+  let items = 0;
+  for (const m of html.matchAll(/data-json=(?:"([^"]*)"|'([^']*)')/g)) {
+    if (++items > MAX_ITEMS) throw tooManyItems();
+    const raw = m[1] ?? m[2] ?? '';
+    if (raw.length > MAX_ITEM_CHARS) {
+      onSkip?.();
+      continue;
+    }
     let obj: Record<string, unknown>;
     try {
-      obj = JSON.parse(htmlDecode(m[1] ?? m[2] ?? '')) as Record<string, unknown>;
+      obj = JSON.parse(htmlDecode(raw)) as Record<string, unknown>;
     } catch {
       continue;
     }
-    const t = shiftUtc(idText(obj['origin_time']).replace(/\s*IST\s*$/i, ''), 5.5);
-    const ll = idText(obj['lat_long']).split(',');
+    // "2026-12-23 06:55:19 IST": local time, then its zone's name.
+    const local = clip(idText(obj['origin_time']), MAX_FIELD_CHARS).trimEnd();
+    const t = shiftUtc(/IST$/i.test(local) ? local.slice(0, -3) : local, 5.5);
+    const ll = clip(idText(obj['lat_long']), MAX_FIELD_CHARS).split(',');
     const lat = num(ll[0]);
     const lon = num(ll[1]);
-    const md = idText(obj['magnitude_depth']);
+    const md = clip(idText(obj['magnitude_depth']), MAX_FIELD_CHARS);
     const mag = num(md.match(/M:\s*([-\d.]+)/)?.[1] ?? null);
     const depth = num(md.match(/D:\s*([-\d.]+)/)?.[1] ?? null);
     if (t == null || lat == null || lon == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: idText(obj['event_id']), eventTimeMs: t, providerUpdatedMs: null,
+      provider: providerId, providerEventId: idText(obj['event_id']), eventTimeMs: t, providerUpdatedMs: null,
       status: str(obj['event_type']), lat, lon, depth, mag, magType: null,
       place: (idText(obj['event_name']).replace(/^M:\s*[-\d.]+\s*-\s*/i, '') || null), knownAliasIds: [], fields: flattenScalars(obj),
     });
   }
   return out.filter((o) => o.providerEventId);
-};
+}
+
+const ncs: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseNcs(await getText(cfg.base, { timeoutMs: 15_000, retries: 1, ua: BROWSER_UA, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Japan: JMA official hypocenter/intensity list (times carry +09:00 offset; `cod`
 //     encodes "±lat±lon±depth(m)/" in ISO 6709) ---
@@ -634,70 +689,89 @@ const igp: CustomAdapter = async (cfg, nowMs, window) => {
 // `eventCriterias`, so the source looked healthy with no rows for 67 days (issue #59). The site's own feed is
 // /en/events/feed.rss: the last 30 events (about a week), one <item> per event, the event's Athena id in <link>
 // (/en/events/1355/summary) and its values in a table inside <description> (checked 2026-10-06).
-export function parseEnsnRss(xml: string, providerId: string): RawObs[] {
+export function parseEnsnRss(xml: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-    const it = m[1]!;
-    const link = (/<link>([^<]+)<\/link>/.exec(it)?.[1] ?? '').trim();
+  for (const it of rssItems(xml, onSkip)) {
+    const link = (between(it, '<link>', '<') ?? '').trim();
     const id = /\/events\/(\d+)\b/.exec(link)?.[1] ?? '';
-    const desc = /<description>([\s\S]*?)<\/description>/.exec(it)?.[1] ?? '';
+    const desc = between(it, '<description>', '</description>') ?? '';
     const html = desc.replace(/^\s*<!\[CDATA\[/, '').replace(/\]\]>\s*$/, '');
     const cell = (label: string): string | null => {
-      const v = new RegExp(`<th>\\s*${label}:\\s*</th>\\s*<td>([\\s\\S]*?)</td>`).exec(html)?.[1];
-      return v == null ? null : htmlDecode(v.replace(/&nbsp;/g, ' ').replace(/<[^>]+>/g, '')).trim() || null;
+      const head = new RegExp(`<th>\\s*${label}:\\s*</th>\\s*<td>`).exec(html);
+      const v = head ? between(html.slice(head.index), '<td>', '</td>') : null;
+      return v == null ? null : htmlDecode(stripTags(v.replace(/&nbsp;/g, ' '))).trim() || null;
     };
     const title = htmlDecode((/<title>([^<]*)<\/title>/.exec(it)?.[1] ?? '').trim());
     // The table's cells; the title ("2026-10-05 21:35:29.470; 27.7223°N, 34.5987°E; 2.16 Ml; …") when one is missing.
     const parts = title.split(';').map((x) => x.trim());
-    const time = (cell('Time') ?? parts[0] ?? '').replace(/\s*UTC$/i, '');
-    const pos = cell('Position') ?? parts[1] ?? '';
-    const ll = /([\d.]+)\s*°?\s*([NS])\s*,\s*([\d.]+)\s*°?\s*([EW])/i.exec(pos);
+    const rawTime = clip(cell('Time') ?? parts[0] ?? '', MAX_FIELD_CHARS);
+    const time = /UTC$/i.test(rawTime) ? rawTime.slice(0, -3).trimEnd() : rawTime;
+    const pos = clip(cell('Position') ?? parts[1] ?? '', MAX_FIELD_CHARS);
+    const ll = /^\s*(\d{1,3}(?:\.\d{0,20})?)\s{0,3}°?\s{0,3}([NS])\s{0,3},\s{0,3}(\d{1,3}(?:\.\d{0,20})?)\s{0,3}°?\s{0,3}([EW])/i.exec(pos);
     const t = parseUtcMs(time);
     if (!id || !ll || t == null) continue;
     const lat = Number(ll[1]) * (ll[2]!.toUpperCase() === 'S' ? -1 : 1);
     const lon = Number(ll[3]) * (ll[4]!.toUpperCase() === 'W' ? -1 : 1);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-    const magText = cell('Magnitude') ?? parts[2] ?? '';
+    const magText = clip(cell('Magnitude') ?? parts[2] ?? '', MAX_FIELD_CHARS);
     const mag = /^(-?[\d.]+)\s*([A-Za-z][\w]*)?/.exec(magText);
-    const name = /<a [^>]*href="[^"]*\/origins\/(\d+)\/event"[^>]*>([^<]+)<\/a>/.exec(html);
+    const name = ensnOrigin(html);
     const place = cell('Place');
     const major = cell('Major Place');
+    const depth = cell('Depth');
     out.push({
       provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null, lat, lon,
-      depth: num(/^(-?[\d.]+)/.exec(cell('Depth') ?? '')?.[1]), mag: num(mag?.[1]), magType: mag?.[2] ?? null,
+      depth: num(/^(-?[\d.]+)/.exec(clip(depth ?? '', MAX_FIELD_CHARS))?.[1]), mag: num(mag?.[1]), magType: mag?.[2] ?? null,
       // As before the move: the "km from a major place" line first (the old JSON's nearestMajorPlace), else the place.
       place: major ?? place, knownAliasIds: [],
-      fields: { link, title, event: name?.[2]?.trim() ?? null, origin_id: name?.[1] ?? null, time, position: pos, place, major_place: major, depth: cell('Depth'), magnitude: magText || null },
+      fields: { link, title, event: name?.name ?? null, origin_id: name?.id ?? null, time, position: pos, place, major_place: major, depth, magnitude: magText || null },
     });
   }
   return out;
 }
 
-const egypt: CustomAdapter = async (cfg) => parseEnsnRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
+/** The first link of an ENSN table that leads to an origin (`<a href="/en/origins/2091/event">20261223-1</a>`): the
+ *  origin's id and the event's name. */
+function ensnOrigin(html: string): { id: string; name: string } | null {
+  for (let at = html.indexOf('<a '); at >= 0; ) {
+    const end = html.indexOf('>', at);
+    if (end < 0) break;
+    const id = /href="[^"]*\/origins\/(\d+)\/event"/.exec(clip(html.slice(at, end), MAX_TEXT_CHARS))?.[1];
+    const next = html.indexOf('<', end + 1);
+    if (id && next > end + 1 && html.startsWith('</a>', next)) return { id, name: html.slice(end + 1, next).trim() };
+    at = html.indexOf('<a ', end + 1);
+  }
+  return null;
+}
+
+const egypt: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseEnsnRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- United Kingdom: BGS (RSS; pubDate is RFC822 in GMT/UTC) ---
-const bgs: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
+export function parseBgsRss(xml: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-    const it = m[1]!;
+  for (const it of rssItems(xml, onSkip)) {
     const lat = num(/<geo:lat>([^<]+)</.exec(it)?.[1]);
     const lon = num(/<geo:long>([^<]+)</.exec(it)?.[1]);
     const pub = /<pubDate>([^<]+)</.exec(it)?.[1];
-    const t = pub ? Date.parse(`${pub} GMT`) : NaN;
+    const t = pub ? Date.parse(`${clip(pub, MAX_FIELD_CHARS)} GMT`) : NaN;
     if (lat == null || lon == null || !Number.isFinite(t)) continue;
-    const desc = htmlDecode(/<description>([\s\S]*?)<\/description>/.exec(it)?.[1] ?? '');
+    const desc = htmlDecode(between(it, '<description>', '</description>') ?? '');
+    const text = clip(desc, MAX_TEXT_CHARS);
     const link = /<link>([^<]+)</.exec(it)?.[1] ?? '';
     out.push({
-      provider: cfg.id, providerEventId: /(\d{14})/.exec(link)?.[1] ?? `${t}_${lat}_${lon}`, eventTimeMs: t,
-      providerUpdatedMs: null, status: null, lat, lon, depth: num(/Depth:\s*([\d.]+)/.exec(desc)?.[1]),
-      mag: num(/Magnitude:\s*([\d.]+)/.exec(desc)?.[1]), magType: null,
-      place: (/Location:\s*([^;]+)/.exec(desc)?.[1] ?? '').trim() || null, knownAliasIds: [],
+      provider: providerId, providerEventId: /(\d{14})/.exec(link)?.[1] ?? `${t}_${lat}_${lon}`, eventTimeMs: t,
+      providerUpdatedMs: null, status: null, lat, lon, depth: num(/Depth:\s*([\d.]+)/.exec(text)?.[1]),
+      mag: num(/Magnitude:\s*([\d.]+)/.exec(text)?.[1]), magType: null,
+      place: (/Location:\s*([^;]+)/.exec(text)?.[1] ?? '').trim() || null, knownAliasIds: [],
       fields: { title: htmlDecode(/<title>([^<]+)</.exec(it)?.[1] ?? ''), description: desc.trim() },
     });
   }
   return out;
-};
+}
+
+const bgs: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseBgsRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 /** Extract the first balanced {...} object after a marker (for JS-wrapped JSON, e.g. IGN). */
 function jsonObjectAfter(src: string, marker: string): string | null {
@@ -823,12 +897,10 @@ const bmkg: CustomAdapter = async (cfg) => {
 };
 
 // --- Argentina: INPRES (bespoke <lista><item> XML; `idSismo` is 14-digit UTC YYYYMMDDHHMMSS) ---
-const inpres: CustomAdapter = async (cfg) => {
-  const xml = await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page });
+export function parseInpres(xml: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-    const it = m[1]!;
-    const tag = (n: string): string | null => (new RegExp(`<${n}>([^<]*)<`).exec(it)?.[1] ?? '').trim() || null;
+  for (const it of rssItems(xml, onSkip)) {
+    const tag = (n: string): string | null => (between(it, `<${n}>`, '<') ?? '').trim() || null;
     const id = tag('idSismo') ?? '';
     const lat = num(tag('latitud'));
     const lon = num(tag('longitud'));
@@ -837,13 +909,16 @@ const inpres: CustomAdapter = async (cfg) => {
       : null;
     if (lat == null || lon == null || t == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
+      provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
       lat, lon, depth: num(tag('prof')), mag: num(tag('mg')), magType: null, place: tag('prov'), knownAliasIds: [],
       fields: flattenScalars({ idSismo: id, prof: tag('prof'), mg: tag('mg'), prov: tag('prov'), fecha: tag('fecha'), hora: tag('hora') } as Record<string, unknown>),
     });
   }
   return out.filter((o) => o.providerEventId);
-};
+}
+
+const inpres: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseInpres(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Australia: Geoscience Australia (RSS; times UTC; georss:point = "lat lon") ---
 // Until 2026-07-30 the item's <description> was the origin time alone and <summary> held "Depth 17.6km, …"; since then
@@ -851,26 +926,28 @@ const inpres: CustomAdapter = async (cfg) => {
 // 507 km at 05/10/2026 08:22:58 (UTC) at 2026-10-05T20:22:58.269Z(UTC)` (the first time is on a 12-hour clock without
 // AM/PM: only the ISO time is read) and the title carries the magnitude type ("Magnitude 5.0 Mw, …"). Both shapes parse;
 // with the old parser every new item lost its time, so the source returned no rows from 07-30 (issue #59).
-export function parseGaRss(xml: string, providerId: string): RawObs[] {
+export function parseGaRss(xml: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-    const it = m[1]!;
+  for (const it of rssItems(xml, onSkip)) {
     const id = (/<link>([^<]+)</.exec(it)?.[1] ?? '').split('/').pop()?.trim() ?? '';
     const pt = (/<georss:point>([^<]+)</.exec(it)?.[1] ?? '').trim().split(/\s+/);
     const lat = num(pt[0]);
     const lon = num(pt[1]);
     const desc = htmlDecode((/<description>([^<]+)</.exec(it)?.[1] ?? '').trim());
-    const iso = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(desc)?.[1];
-    const t = parseUtcMs(iso ?? desc.replace(/\(UTC\)/i, '').trim());
+    const text = clip(desc, MAX_TEXT_CHARS);
+    const iso = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(text)?.[1];
+    const t = parseUtcMs(iso ?? text.replace(/\(UTC\)/i, '').trim());
     if (!id || lat == null || lon == null || t == null) continue;
     const title = htmlDecode(/<title>([^<]+)</.exec(it)?.[1] ?? '');
-    const summary = htmlDecode(/<summary>([\s\S]*?)<\/summary>/.exec(it)?.[1] ?? '').trim();
-    const head = /^Magnitude\s*([\d.]+)\s*([A-Za-z][\w]*)?\s*,\s*/i.exec(title);
-    const quoted = /occurred in "([^"]+)"/.exec(desc)?.[1];
+    const heading = clip(title, MAX_TEXT_CHARS);
+    const summary = htmlDecode(between(it, '<summary>', '</summary>') ?? '').trim();
+    // "Magnitude 5.0 Mw, …": the type is optional, and one run of spaces leads to it or to the comma.
+    const head = /^Magnitude\s*([\d.]+)\s*(?:([A-Za-z]\w*)\s*)?,\s*/i.exec(heading);
+    const quoted = /occurred in "([^"]+)"/.exec(text)?.[1];
     out.push({
       provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
-      lat, lon, depth: num(/depth of\s*([\d.]+)\s*km/i.exec(desc)?.[1] ?? /Depth\s*([\d.]+)\s*km/i.exec(summary)?.[1]),
-      mag: num(head?.[1] ?? /Magnitude\s*([\d.]+)/i.exec(title)?.[1]), magType: head?.[2] ?? null,
+      lat, lon, depth: num(/depth of\s*([\d.]+)\s*km/i.exec(text)?.[1] ?? /Depth\s*([\d.]+)\s*km/i.exec(clip(summary, MAX_TEXT_CHARS))?.[1]),
+      mag: num(head?.[1] ?? /Magnitude\s*([\d.]+)/i.exec(heading)?.[1]), magType: head?.[2] ?? null,
       place: (head ? title.slice(head[0].length) : title).trim() || quoted || null, knownAliasIds: [],
       fields: { title, description: desc, ...(summary ? { summary } : {}) },
     });
@@ -878,59 +955,112 @@ export function parseGaRss(xml: string, providerId: string): RawObs[] {
   return out;
 }
 
-const ga: CustomAdapter = async (cfg) => parseGaRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id);
+const ga: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseGaRss(await getText(cfg.base, { timeoutMs: 12_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Costa Rica: OVSICORI-UNA (Leaflet L.marker JS; "Fecha y Hora Local" is UTC-6, no DST) ---
-const ovsicori: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page });
+/** What follows the opening tag of the cell after a popup's label cell (`label` matches `…:</td>`, spaces and `<td`),
+ *  or null. */
+function cellAfter(popup: string, label: RegExp): string | null {
+  const m = label.exec(popup);
+  const open = m ? popup.indexOf('>', m.index + m[0].length) : -1;
+  return open < 0 ? null : popup.slice(open + 1);
+}
+/** The text of such a cell up to its `</td>`, '' with none. */
+const toCellEnd = (rest: string | null): string => (rest == null ? '' : between(`<td>${rest}`, '<td>', '</td>') ?? '');
+
+export function parseOvsicori(html: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  const re = /L\.marker\(\[(-?\d+\.?\d*),(-?\d+\.?\d*)\],\{icon:\s*eq(\d+)\}\)\.bindPopup\('([\s\S]*?)',\{minWidth/g;
-  for (const m of html.matchAll(re)) {
-    const lat = num(m[1]);
-    const lon = num(m[2]); // already signed (west negative) in the marker array
-    const id = m[3]!;
-    const popup = m[4]!;
-    const local = /Fecha y Hora Local:<\/td>\s*<td[^>]*>([\d-]+ [\d:]+)</.exec(popup)?.[1];
+  // What stands before the first marker, then one part per marker.
+  const markers = html.split('L.marker([', MAX_ITEMS + 2);
+  if (markers.length > MAX_ITEMS + 1) throw tooManyItems();
+  for (const marker of markers.slice(1)) {
+    const head = /^(-?\d+(?:\.\d*)?),(-?\d+(?:\.\d*)?)\],\{icon:\s*eq(\d+)\}\)\.bindPopup\('/.exec(clip(marker, MAX_FIELD_CHARS));
+    if (!head) continue;
+    const end = marker.indexOf("',{minWidth", head[0].length);
+    if (end < 0) continue;
+    if (end - head[0].length > MAX_ITEM_CHARS) {
+      onSkip?.();
+      continue;
+    }
+    const popup = marker.slice(head[0].length, end);
+    const lat = num(head[1]);
+    const lon = num(head[2]); // already signed (west negative) in the marker array
+    const id = head[3]!;
+    const value = (label: RegExp, pattern: RegExp): string | undefined => pattern.exec(clip(cellAfter(popup, label) ?? '', MAX_FIELD_CHARS))?.[1];
+    const local = value(/Fecha y Hora Local:<\/td>\s*<td/, /^([\d-]+ [\d:]+)</);
     const t = local ? shiftUtc(local, -6) : null;
     if (lat == null || lon == null || t == null) continue;
     out.push({
-      provider: cfg.id, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null,
-      status: /Revisado:<\/td>\s*<td[^>]*>\s*y\s*</i.test(popup) ? 'reviewed' : 'automatic',
-      lat, lon, depth: num(/Prof\.\s*\[km\]:<\/td>\s*<td[^>]*>([\d.]+)</.exec(popup)?.[1]),
-      mag: num(/Magnitud:<\/td>\s*<td[^>]*>([\d.]+)</.exec(popup)?.[1]), magType: null,
-      place: htmlDecode((/Ubicacion:<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/.exec(popup)?.[1] ?? '').trim()) || null,
+      provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null,
+      status: value(/Revisado:<\/td>\s*<td/i, /^\s*(y)\s*</i) ? 'reviewed' : 'automatic',
+      lat, lon, depth: num(value(/Prof\.\s*\[km\]:<\/td>\s*<td/, /^([\d.]+)</)),
+      mag: num(value(/Magnitud:<\/td>\s*<td/, /^([\d.]+)</)), magType: null,
+      place: htmlDecode(toCellEnd(cellAfter(popup, /Ubicacion:<\/td>\s*<td/)).trim()) || null,
       knownAliasIds: [],
-      fields: flattenScalars({ eqid: id, fecha_local: local, autor: (/Autor:<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/.exec(popup)?.[1] ?? '').trim() } as Record<string, unknown>),
+      fields: flattenScalars({ eqid: id, fecha_local: local, autor: toCellEnd(cellAfter(popup, /Autor:<\/td>\s*<td/)).trim() } as Record<string, unknown>),
     });
   }
   return out.filter((o) => o.providerEventId);
-};
+}
+
+const ovsicori: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseOvsicori(await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Ecuador: IG-EPN "Últimos 50 eventos" HTML table (13 cols; cell[11] = Fecha UTC) ---
-const igepn: CustomAdapter = async (cfg) => {
-  const html = await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page });
+export function parseIgepn(html: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
-  for (const row of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)) {
-    const c = [...row[1]!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((x) => x[1]!.replace(/<[^>]+>/g, '').trim());
+  for (const row of tableRows(html, onSkip)) {
+    const c = rowCells(row).map((x) => stripTags(x).trim());
     if (c.length < 13 || !/^\d+$/.test(c[0]!)) continue;
-    const t = parseUtcMs(c[11]!);
-    const latM = /([\d.]+)\D*([NS])/i.exec(c[5]!);
-    const lonM = /([\d.]+)\D*([EWO])/i.exec(c[6]!);
+    const t = parseUtcMs(clip(c[11]!, MAX_FIELD_CHARS));
+    // "0.837° S", "79.643° W": the degrees, a few signs, the hemisphere.
+    const latM = /^\s*(\d{1,3}(?:\.\d{0,20})?)[^\d.NSEWO]{0,8}([NS])/i.exec(clip(c[5]!, MAX_FIELD_CHARS));
+    const lonM = /^\s*(\d{1,3}(?:\.\d{0,20})?)[^\d.NSEWO]{0,8}([EWO])/i.exec(clip(c[6]!, MAX_FIELD_CHARS));
     if (t == null || !latM || !lonM) continue;
     const lat = num(latM[1])! * (latM[2]!.toUpperCase() === 'S' ? -1 : 1);
     const lon = num(lonM[1])! * (/[WO]/i.test(lonM[2]!) ? -1 : 1);
     out.push({
-      provider: cfg.id, providerEventId: c[1]!, eventTimeMs: t, providerUpdatedMs: null,
+      provider: providerId, providerEventId: c[1]!, eventTimeMs: t, providerUpdatedMs: null,
       status: /revisad/i.test(c[10] ?? '') ? 'reviewed' : 'automatic', lat, lon, depth: num(c[7]),
       mag: num(c[2]), magType: c[3] || null, place: c[8] || null, knownAliasIds: [],
       fields: flattenScalars({ evento: c[1], tipo_magnitud: c[3], region: c[8], ciudad: c[9], estado: c[10] } as Record<string, unknown>),
     });
   }
   return out.filter((o) => o.providerEventId);
-};
+}
+
+const igepn: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
+  parseIgepn(await getText(cfg.base, { timeoutMs: 15_000, retries: 2, maxBytes: BODY_CAPS.page }), cfg.id, onSkip);
 
 // --- Chile: CSN per-UTC-day HTML catalog (td[1] is already UTC; id from the informe href) ---
-const csn: CustomAdapter = async (cfg, nowMs, window) => {
+/** The rows of one day page whose id is not yet in `seen`; their ids are added to it. */
+export function parseCsnDay(html: string, providerId: string, onSkip?: () => void, seen: Set<string> = new Set()): RawObs[] {
+  const out: RawObs[] = [];
+  for (const row of tableRows(html, onSkip)) {
+    const c = rowCells(row);
+    if (c.length < 5) continue;
+    const id = /\/informes\/\d{4}\/\d{2}\/(\d+)\.html/.exec(c[0]!)?.[1];
+    if (!id || seen.has(id)) continue;
+    const t = parseUtcMs(clip(stripTags(c[1]!).trim(), MAX_FIELD_CHARS)); // td[1] = Fecha UTC
+    const ll = clip(stripTags(c[2]!.replace(/<br\s*\/?>/gi, ' '), ' ').trim(), MAX_FIELD_CHARS).split(/\s+/);
+    const lat = num(ll[0]);
+    const lon = num(ll[1]);
+    if (t == null || lat == null || lon == null) continue;
+    seen.add(id);
+    const magTxt = clip(stripTags(c[4]!, ' ').replace(/\s+/g, ' ').trim(), MAX_FIELD_CHARS);
+    out.push({
+      provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
+      lat, lon, depth: num(clip(c[3]!.replace(/[^\d.]/g, ''), MAX_FIELD_CHARS)), mag: num(/^([\d.]+)/.exec(magTxt)?.[1]),
+      magType: magTxt.replace(/^[\d.]+\s*/, '') || null,
+      place: htmlDecode(stripTags(c[0]!.split(/<br\s*\/?>/i)[1] ?? '').trim()) || null,
+      knownAliasIds: [], fields: {},
+    });
+  }
+  return out;
+}
+
+const csn: CustomAdapter = async (cfg, nowMs, window, onSkip) => {
   const out: RawObs[] = [];
   const seen = new Set<string>();
   const DAY = 86_400_000;
@@ -959,32 +1089,41 @@ const csn: CustomAdapter = async (cfg, nowMs, window) => {
       lastErr = e;
       continue;
     }
-    for (const row of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)) {
-      const c = [...row[1]!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((x) => x[1]!);
-      if (c.length < 5) continue;
-      const id = /\/informes\/\d{4}\/\d{2}\/(\d+)\.html/.exec(c[0]!)?.[1];
-      if (!id || seen.has(id)) continue;
-      const t = parseUtcMs(c[1]!.replace(/<[^>]+>/g, '').trim()); // td[1] = Fecha UTC
-      const ll = c[2]!.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ' ').trim().split(/\s+/);
-      const lat = num(ll[0]);
-      const lon = num(ll[1]);
-      if (t == null || lat == null || lon == null) continue;
-      seen.add(id);
-      const magTxt = c[4]!.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-      out.push({
-        provider: cfg.id, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
-        lat, lon, depth: num(c[3]!.replace(/[^\d.]/g, '')), mag: num(/^([\d.]+)/.exec(magTxt)?.[1]),
-        magType: magTxt.replace(/^[\d.]+\s*/, '') || null,
-        place: htmlDecode((c[0]!.split(/<br\s*\/?>/i)[1] ?? '').replace(/<[^>]+>/g, '').trim()) || null,
-        knownAliasIds: [], fields: {},
-      });
-    }
+    for (const row of parseCsnDay(html, cfg.id, onSkip, seen)) out.push(row);
   }
   if (days.length && failed === days.length) throw everyRequestFailed(cfg.id, failed, lastErr);
   return out;
 };
 
 // --- Taiwan: CWA (two S3 zip bundles of per-event XML; OriginTime carries +08:00) ---
+/** The trimmed text of the first element of that local name, its tags with or without a namespace prefix, or null. */
+function xmlTagText(xml: string, name: string): string | null {
+  const open = new RegExp(`<(?:\\w+:)?${name}>`).exec(xml);
+  if (!open) return null;
+  const close = new RegExp(`</(?:\\w+:)?${name}>`, 'g');
+  close.lastIndex = open.index + open[0].length;
+  const end = close.exec(xml);
+  return end ? xml.slice(open.index + open[0].length, end.index).trim() : null;
+}
+
+/** One report file of a bundle, or null when it names no event. */
+export function parseCwaXml(xml: string, providerId: string): RawObs | null {
+  const tag = (n: string): string | null => xmlTagText(xml, n);
+  const t = parseUtcMs(clip(tag('OriginTime') ?? '', MAX_FIELD_CHARS)); // ISO with +08:00 → parseUtcMs converts to UTC
+  const lat = num(tag('EpicenterLatitude'));
+  const lon = num(tag('EpicenterLongitude'));
+  // Stable id = the 16-digit event id in the Web URL. <EarthquakeNo> is a constant
+  // placeholder (115000) for every E-A0016 report, so it can't be the id.
+  const id = /\/details\/(\d+)/.exec(tag('Web') ?? '')?.[1] ?? tag('identifier') ?? '';
+  if (t == null || lat == null || lon == null || !id) return null;
+  return {
+    provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: 'reviewed',
+    lat, lon, depth: num(tag('FocalDepth')), mag: num(tag('MagnitudeValue')), magType: 'ML',
+    place: tag('Location'), knownAliasIds: [],
+    fields: flattenScalars({ identifier: tag('identifier'), magnitudeType: tag('MagnitudeType'), location: tag('Location'), reportContent: tag('ReportContent'), web: tag('Web') } as Record<string, unknown>),
+  };
+}
+
 const cwa: CustomAdapter = async (cfg) => {
   const out: RawObs[] = [];
   const seen = new Set<string>();
@@ -1003,25 +1142,10 @@ const cwa: CustomAdapter = async (cfg) => {
       continue;
     }
     for (const name of Object.keys(files)) {
-      const xml = strFromU8(files[name]!);
-      const tag = (n: string): string | null => {
-        const m = new RegExp(`<(?:\\w+:)?${n}>([\\s\\S]*?)</(?:\\w+:)?${n}>`).exec(xml);
-        return m ? m[1]!.trim() : null;
-      };
-      const t = parseUtcMs(tag('OriginTime')); // ISO with +08:00 → parseUtcMs converts to UTC
-      const lat = num(tag('EpicenterLatitude'));
-      const lon = num(tag('EpicenterLongitude'));
-      // Stable id = the 16-digit event id in the Web URL. <EarthquakeNo> is a constant
-      // placeholder (115000) for every E-A0016 report, so it can't be the id.
-      const id = /\/details\/(\d+)/.exec(tag('Web') ?? '')?.[1] ?? tag('identifier') ?? '';
-      if (t == null || lat == null || lon == null || !id || seen.has(id)) continue;
-      seen.add(id);
-      out.push({
-        provider: cfg.id, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: 'reviewed',
-        lat, lon, depth: num(tag('FocalDepth')), mag: num(tag('MagnitudeValue')), magType: 'ML',
-        place: tag('Location'), knownAliasIds: [],
-        fields: flattenScalars({ identifier: tag('identifier'), magnitudeType: tag('MagnitudeType'), location: tag('Location'), reportContent: tag('ReportContent'), web: tag('Web') } as Record<string, unknown>),
-      });
+      const report = parseCwaXml(strFromU8(files[name]!), cfg.id);
+      if (!report || seen.has(report.providerEventId)) continue;
+      seen.add(report.providerEventId);
+      out.push(report);
     }
   }
   if (failed === bundles.length) throw everyRequestFailed(cfg.id, failed, lastErr);
@@ -1117,19 +1241,25 @@ const koeri: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
  *  is listed beside it. A quake whose B1 carried a minute stamp and whose later bulletin carries a seconds stamp of the
  *  same minute (the page then lists only the later one) is read under the seconds id; the Resolver joins that row to
  *  the event holding the minute id (config REVISED_ID_WINDOWS, Resolver.revisedIdPair). */
-export function parsePhivolcs(html: string, providerId: string): RawObs[] {
+export function parsePhivolcs(html: string, providerId: string, onSkip?: () => void): RawObs[] {
   const out: RawObs[] = [];
   const seen = new Set<string>();
-  for (const row of html.split(/<tr[ >]/i)) {
-    const href = /href="([^"]*_Earthquake_Information[^"]*?(\d{4})_(\d{4})_(\d{4})(\d{2})?_[^"]*\.html)"/i.exec(row);
-    if (!href) continue;
-    const [, file, yyyy, mmdd, hhmm, ss] = href;
+  // Split on the openers, not paired with their closers: a row without `</tr>` keeps its place.
+  const parts = html.split(/<tr[ >]/i, PHIVOLCS_MAX_PARTS + 1);
+  if (parts.length > PHIVOLCS_MAX_PARTS) throw new AnswerTooLargeError(`answer over ${PHIVOLCS_MAX_PARTS} rows`);
+  for (const part of parts) {
+    // A row's cells stand at its start; what follows the last row is the rest of the page.
+    const row = clip(part, MAX_ITEM_CHARS);
+    const bulletin = phivolcsBulletin(row);
+    if (!bulletin) continue;
+    const [, yyyy, mmdd, hhmm, ss] = bulletin.stamp;
     const id = `${yyyy}_${mmdd}_${hhmm}${ss ?? ''}`; // the UTC origin stamp; folds B1/B2 revisions
     if (seen.has(id)) continue;
-    const tds = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((m) =>
-      htmlDecode(m[1]!.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim(),
-    );
-    if (tds.length < 6) continue;
+    const tds = rowCells(row, true).map((cell) => htmlDecode(stripTags(cell, ' ')).replace(/\s+/g, ' ').trim());
+    if (tds.length < 6) {
+      if (row.length < part.length) onSkip?.();
+      continue;
+    }
     const lat = num(tds[1]);
     const lon = num(tds[2]);
     const t = parseUtcMs(`${yyyy}-${mmdd!.slice(0, 2)}-${mmdd!.slice(2)}T${hhmm!.slice(0, 2)}:${hhmm!.slice(2)}:${ss ?? '00'}Z`);
@@ -1139,15 +1269,35 @@ export function parsePhivolcs(html: string, providerId: string): RawObs[] {
       provider: providerId, providerEventId: id, eventTimeMs: t, providerUpdatedMs: null, status: null,
       lat, lon, depth: num(tds[3]), mag: num(tds[4]), magType: null,
       place: tds[5] || null, knownAliasIds: [],
-      fields: { datetime_local: tds[0]!, place: tds[5]!, bulletin: file!.split(/[\\/]/).pop() ?? '' },
+      fields: { datetime_local: tds[0]!, place: tds[5]!, bulletin: bulletin.file.split(/[\\/]/).pop() ?? '' },
     });
   }
   return out;
 }
 
-const phivolcs: CustomAdapter = async (cfg) =>
+/** The most rows PHIVOLCS's page may hold (it listed 957 events, some 2 kB of markup each, on 2026-11-16). */
+const PHIVOLCS_MAX_PARTS = 20_000;
+const PHIVOLCS_FOLDER = '_Earthquake_Information';
+
+/** The first link of a row to an event's bulletin, and the stamp in its name. */
+function phivolcsBulletin(row: string): { file: string; stamp: RegExpExecArray } | null {
+  const hrefs = /href="/gi;
+  while (hrefs.exec(row)) {
+    const end = row.indexOf('"', hrefs.lastIndex);
+    if (end < 0) break;
+    if (end - hrefs.lastIndex > MAX_TEXT_CHARS) continue;
+    const file = row.slice(hrefs.lastIndex, end);
+    const at = file.search(new RegExp(PHIVOLCS_FOLDER, 'i'));
+    if (at < 0 || !/\.html$/i.test(file)) continue;
+    const stamp = /(\d{4})_(\d{4})_(\d{4})(\d{2})?_/.exec(file.slice(at + PHIVOLCS_FOLDER.length));
+    if (stamp) return { file, stamp };
+  }
+  return null;
+}
+
+const phivolcs: CustomAdapter = async (cfg, _nowMs, _window, onSkip) =>
   // dost.gov.ph serves its leaf without the GlobalSign intermediate: the registry pins it (providers/tls), verification on.
-  parsePhivolcs(await getText(cfg.base, { timeoutMs: 20_000, retries: 2, ca: pinnedCa(cfg), maxBytes: BODY_CAPS.phivolcs }), cfg.id);
+  parsePhivolcs(await getText(cfg.base, { timeoutMs: 20_000, retries: 2, ca: pinnedCa(cfg), maxBytes: BODY_CAPS.phivolcs }), cfg.id, onSkip);
 
 // --- Alaska: AEC, the Alaska Earthquake Center (UAF). The JSON behind its public map
 //     (earthquake.alaska.edu → eqMap2 main-config.js): a flat array of `{event:{…}}` rows,

@@ -633,6 +633,8 @@ export const EVENT_MAP_HORIZON_DAYS = envNumber('EVENT_MAP_HORIZON_DAYS', 45);
 
 // --- fetching ---
 export const FETCH_TIMEOUT_MS = envNumber('FETCH_TIMEOUT_MS', 8000);
+/** A custom source whose answer took longer than this to read (status.json `parse_ms`) is named in a warning. */
+export const PARSE_WARN_MS = 500;
 /** Backfill/onboarding tolerate slower nodes (hourly, not the 5-min hot path). */
 export const BACKFILL_FETCH_TIMEOUT_MS = envNumber('BACKFILL_FETCH_TIMEOUT_MS', 20000);
 /** Each run asks providers for events in [now - lookback, now]; dedup absorbs overlap. */

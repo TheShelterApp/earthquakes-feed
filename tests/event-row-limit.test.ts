@@ -114,3 +114,24 @@ test("EMSC's copy whose agency event is full stays stored where it is", () => {
   assert.deepEqual(holder(full.map), ['es2'], 'the row is never lost');
   assert.equal(full.r.rehomedCopies.length, 0);
 });
+
+test('a stranded EMSC row whose event is full stays stored where it is', () => {
+  const at = { lat: 38.96, lon: -0.38, mag: 3.2 };
+  const later = { ...at, eventTimeMs: NOW - 86_400_000 + 600_000 };
+  const own = (id: string, over: Partial<RawObs>): RawObs => obs('emsc', id, { ...over, fields: { auth: 'X', unid: id } });
+  // Another event's row, re-pointed at the solution an event with `n` EMSC rows holds.
+  const holder = (n: number): string[] => {
+    const map = new Map<string, EventNode>();
+    const r = resolver(map);
+    r.ingest(obs('ign', 'es1', at), IT);
+    for (const id of ids(n, 'e')) r.ingest(own(id, at), IT);
+    r.ingest(obs('ign', 'es2', later), IT);
+    r.ingest(own('moved', later), IT);
+    r.ingest(own('moved', at), IT);
+    r.rehomeStrandedRows(IT);
+    assert.equal(live(map).length, 2);
+    return live(map).filter((e) => e.provenance.some((p) => p.nativeId === 'moved')).map((e) => e.provenance.find((p) => p.provider === 'ign')!.nativeId);
+  };
+  assert.deepEqual(holder(CAP - 1), ['es1'], 'with room the row moves');
+  assert.deepEqual(holder(CAP), ['es2'], 'the row is never lost');
+});

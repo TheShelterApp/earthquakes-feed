@@ -67,7 +67,7 @@ test('every run folds what the reports left apart, logged like the epoch heal; a
   try {
     const map = unfolded(3);
     const first = sideRun(root, map, 1000, NOW);
-    assert.deepEqual(first.side.regularHeal, { merged: 3, survivors: 3, capped: false });
+    assert.deepEqual(first.side.regularHeal, { merged: 3, survivors: 3, capped: false, stoppedAt: null });
     assert.equal(first.side.heal, null, 'no epoch heal');
     assert.equal(existsSync(dataPaths(root).healMarker), false, 'the marker is the epoch heal’s only');
     assert.equal(live(map).length, 3);
@@ -77,7 +77,7 @@ test('every run folds what the reports left apart, logged like the epoch heal; a
     assert.deepEqual(first.log.lines.map((l) => l.seq), [1001, 1002, 1003, 1004, 1005, 1006]);
 
     const second = sideRun(root, map, first.log.seq, NOW + 300_000);
-    assert.deepEqual(second.side.regularHeal, { merged: 0, survivors: 0, capped: false });
+    assert.deepEqual(second.side.regularHeal, { merged: 0, survivors: 0, capped: false, stoppedAt: null });
     assert.equal(second.log.lines.length, 0, 'idempotent: nothing written');
   } finally {
     rmSync(root, { recursive: true, force: true });

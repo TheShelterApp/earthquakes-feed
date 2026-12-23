@@ -120,6 +120,8 @@ export interface ProviderConfig {
   tlsIntermediates?: string[];
   supportsTimeRange: boolean;
   noLimit?: boolean;
+  /** The most rows of one live answer a run ingests, the newest origins first (src/row-cap.ts); missing = FETCH_LIMIT. */
+  maxRows?: number;
   /** Per-provider fetch timeout override (ms) for slow endpoints (e.g. ISC). */
   timeoutMs?: number;
   /** false = skip on the live 5-min path (e.g. a months-delayed catalog); still backfilled. */
@@ -186,6 +188,9 @@ export interface ProviderStatus {
    *  sources, not taken while a record was flattened (util.ts FLATTEN_LIMITS; also counted for a report that admission
    *  then rejects). Absent when none was. */
   fields_dropped?: number;
+  /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
+   *  (src/row-cap.ts); absent when none was. */
+  row_cap?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */
   via?: string;
   /** ISO time of the newest origin the answer listed (aggregate, FEED-3 frozen check); absent with no rows. */

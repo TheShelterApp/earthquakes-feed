@@ -596,9 +596,17 @@ export const REMERGE_MONTHS_PER_RUN = envNumber('REMERGE_MONTHS_PER_RUN', 4);
  *  - REVISED_ID_WINDOWS csn 3 s, phivolcs 60 s; REVIEWED_ID_WINDOWS near 4 s / far 40 s;
  *  - LOCATION_JOIN_DT_MS 8 s; REVIEWED_DT_HARD_MS (the reviewed-vs-reviewed guard only blocks);
  *  - epoch 2: AUTHORITY_WINDOW.maxDtMs 30 s; ISC_COPY_DT_MS 1 s.
- *  ComCat exact-id twins (Resolver.comcatTwin) have no time gate and are not pre-filtered. Live never passes it; enabling
- *  it there is a separate decision after a replay proof. */
+ *  ComCat exact-id twins (Resolver.comcatTwin) have no time gate and are not pre-filtered. Live passes it too since
+ *  2026-12 (LIVE_RESOLVER_OPTIONS): `scripts/replay-dedup.ts --live` over the observation log writes the same change
+ *  lines byte for byte with and without it. */
 export const MAX_PAIR_DT_MS = 60_000;
+/** The most rows of one provider one event holds on the live path (Resolver `maxProviderRows`). A report under a new id
+ *  that would be one more is not stored and mints nothing (status `rows_held`), and two events whose rows together
+ *  would pass it do not fold. The largest count in the published days of 2026-08-01 to 12-10 is 4 (USGS, IPMA). */
+export const MAX_PROVIDER_ROWS_PER_EVENT = 16;
+/** What aggregate builds its Resolver with. Live only: backfill, onboarding, the history build and the re-merge share the
+ *  identity rules but not the row limit, so what they publish does not depend on it. */
+export const LIVE_RESOLVER_OPTIONS = { pairPrefilterMs: MAX_PAIR_DT_MS, maxProviderRows: MAX_PROVIDER_ROWS_PER_EVENT } as const;
 /** The regular heal (FEED-6): every aggregate run that is not an epoch heal runs the same op:merge pass over every live
  *  event of the hot window (Resolver.heal, heal.ts runFeedSideSteps), so a rule change, or a pair a report's merge pass
  *  did not reach (a mint folds nothing; a moderate-event join waits for mutual best), folds on the next run instead of on
@@ -610,6 +618,11 @@ export const MAX_PAIR_DT_MS = 60_000;
  *  origin/data 47f0ed5696: the first run after FEED-1 folds 105 pairs (0.4 s with the coordinate-less retraction and the
  *  copy re-home pass); the next folds none (0.2 s). */
 export const HEAL_MAX_FOLDS_PER_RUN = 100;
+/** The regular heal's time in one run. A heal that reaches it stops before the next event (status `heal_capped`) and keeps
+ *  where it stopped in knowledge/index/heal-position.json; the next run starts after that event and wraps around. The
+ *  Aggregate step has 4 minutes in all (aggregate.yml), and a usual heal takes well under a second. The one-time epoch
+ *  heal has no limit. */
+export const HEAL_TIME_LIMIT_MS = 45_000;
 /** The one-time correction (src/correction.ts). aggregate runs it once when the data branch's
  *  knowledge/index/correction.json holds a lower epoch (or none), before the run's reports, over the days the manifest
  *  does not call frozen (event days from now − LIVE_INDEX_DAYS on; partitions.ts FROZEN_AFTER_DAYS), logged like any
@@ -910,6 +923,9 @@ export const ABSENCE_WATCH_PROVIDERS: readonly string[] = ['aec', 'mexico'];
 /** Watched sources whose file is their last N items rather than a time span (absence.ts). */
 export const ABSENCE_LAST_ITEMS_PROVIDERS: ReadonlySet<string> = new Set(['mexico']);
 export const ABSENCE_WATCH_DAYS = 10;
+/** Records a live or sweep query asks for, and the most rows of one source's live answer a run ingests unless the
+ *  registry gives the source its own `maxRows` (src/row-cap.ts). The largest answer of 2026-11-01 to 12-20 (14,335 runs)
+ *  had 2,503 rows (AEC). */
 export const FETCH_LIMIT = envNumber('FETCH_LIMIT', 5000);
 
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
@@ -1006,6 +1022,7 @@ export function dataPaths(root = DATA_DIR) {
     backfillCursor: join(root, 'knowledge', 'index', 'backfill.json'),
     onboardCursor: join(root, 'knowledge', 'index', 'onboard.json'),
     healMarker: join(root, 'knowledge', 'index', 'heal.json'),
+    healPosition: join(root, 'knowledge', 'index', 'heal-position.json'),
     correctionMarker: join(root, 'knowledge', 'index', 'correction.json'),
     sweepCursors: join(root, 'knowledge', 'index', 'sweeps.json'),
     remediationIndex: join(root, 'knowledge', 'index', 'remediation.json'),

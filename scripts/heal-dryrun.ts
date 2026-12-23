@@ -27,7 +27,7 @@ import { join, resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { loadState } from '../src/bitemporal.js';
-import { EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HOT_WINDOW_DAYS, LIVE_IDENTITY_RULES, LIVE_INDEX_DAYS, liveIdentityRules } from '../src/config.js';
+import { EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HOT_WINDOW_DAYS, LIVE_IDENTITY_RULES, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, liveIdentityRules } from '../src/config.js';
 import { HELD_REASON, REHOMED_REASON_PREFIX, Resolver } from '../src/dedup.js';
 import { REDERIVED_REASON, runFeedSideSteps } from '../src/heal.js';
 import { haversineKm } from '../src/geo.js';
@@ -67,7 +67,7 @@ if (epochArg != null && !/^(0|[1-9][0-9]*)$/.test(epochArg)) {
   process.exit(2);
 }
 const rules = epochArg != null ? liveIdentityRules(Number(epochArg)) : LIVE_IDENTITY_RULES;
-const resolver = new Resolver(state.eventMap, priorityMap(registry), configMap(registry), nowMs, { rules });
+const resolver = new Resolver(state.eventMap, priorityMap(registry), configMap(registry), nowMs, { ...LIVE_RESOLVER_OPTIONS, rules });
 const log = new LogBuffer(head.seq, ingestTime);
 const scratch = mkdtempSync(join(tmpdir(), 'heal-dryrun-'));
 const side = runFeedSideSteps(scratch, resolver, log, { healDue: !regular, loadDays, ingestTime });

@@ -1,7 +1,7 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, dataPaths } from './config.js';
-import { HELD_REASON, type IngestResult, type MergeRecord, type Resolver } from './dedup.js';
+import { HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HEAL_TIME_LIMIT_MS, dataPaths } from './config.js';
+import { type FoldResult, HELD_REASON, type HealLimit, type HealPosition, type IngestResult, type Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
 import { byIngestOrder } from './quality.js';
 import type { EventNode, RawObs } from './types.js';
@@ -33,6 +33,33 @@ export function writeHealMarker(root: string, marker: HealMarker): void {
   const f = dataPaths(root).healMarker;
   mkdirSync(dirname(f), { recursive: true });
   writeFileSync(f, JSON.stringify(marker, null, 2) + '\n');
+}
+
+/** knowledge/index/heal-position.json: where the last regular heal stopped at its time limit (config
+ *  HEAL_TIME_LIMIT_MS). The file exists only while a heal is spread over several runs. A missing or unreadable one starts
+ *  the heal at the oldest event, which only costs time, so it never stops a run. */
+export function readHealPosition(root: string): HealPosition | null {
+  let text: string;
+  try {
+    text = readFileSync(dataPaths(root).healPosition, 'utf8');
+  } catch {
+    return null;
+  }
+  try {
+    const p = JSON.parse(text) as Partial<HealPosition> | null;
+    if (typeof p?.feed_id === 'string' && typeof p.event_time === 'string' && Number.isFinite(Date.parse(p.event_time))) return { feed_id: p.feed_id, event_time: p.event_time };
+  } catch {
+    // Reported below.
+  }
+  console.warn('::warning title=Heal position::unreadable knowledge/index/heal-position.json: the regular heal starts at the oldest event');
+  return null;
+}
+
+function saveHealPosition(root: string, position: HealPosition | null): void {
+  const f = dataPaths(root).healPosition;
+  if (!position) return rmSync(f, { force: true });
+  mkdirSync(dirname(f), { recursive: true });
+  writeFileSync(f, JSON.stringify(position, null, 2) + '\n');
 }
 
 export const RETRACTION_REASON = 'coordinate-less: lat 0, lon 0 and magnitude 0 or none (not located)';
@@ -80,8 +107,9 @@ export interface FeedSideResult {
   /** EMSC rows moved by the re-point guard's every-run pass (Resolver.rehomeStrandedRows). */
   stranded: number;
   /** The regular heal of a run without an epoch heal (FEED-6), else null: its op:merge lines, the survivors whose
-   *  revision moved, and whether it stopped at HEAL_MAX_FOLDS_PER_RUN. */
-  regularHeal: { merged: number; survivors: number; capped: boolean } | null;
+   *  revision moved, whether it stopped at HEAL_MAX_FOLDS_PER_RUN or HEAL_TIME_LIMIT_MS (`capped`), and where the time
+   *  limit stopped it. */
+  regularHeal: { merged: number; survivors: number; capped: boolean; stoppedAt: HealPosition | null } | null;
   /** Held solutions withdrawn from the live set (Resolver.retractHeld, round 26; one op:tombstone line each). */
   held: number;
   /** Events whose representative was re-derived (Resolver.rederiveOutranked, round 27; one op:correction line each). */
@@ -96,7 +124,7 @@ export interface FeedSideSteps {
   rehomed: { raw: RawObs; result: IngestResult }[];
   stranded: { raw: RawObs; result: IngestResult }[];
   rederived: EventNode[];
-  heal: { merges: MergeRecord[]; survivors: EventNode[]; capped: boolean };
+  heal: FoldResult;
   /** The held solutions' withdrawal (empty when `withdrawals` is off). */
   held: { raw: RawObs; result: IngestResult }[];
 }
@@ -114,15 +142,15 @@ export interface FeedSideSink {
 
 /** The feed-side identity steps, in the one order every caller runs them (the rule lives here once): the coordinate-less
  *  retraction, the copy re-home pass (FEED-2), the re-point guard's pass (round 14), the representative re-derivation
- *  (round 27), the heal (Resolver.heal: every fold when `healDue`, else at most `maxFolds`), then the held solutions'
- *  withdrawal (round 26). It changes the Resolver's event map and returns what it did; it logs nothing itself (`sink`
- *  sees each step's result as soon as it is made). `withdrawals: false` (the offline re-merge, src/remerge.ts) skips the
+ *  (round 27), the heal (Resolver.heal: every fold when `healDue`, else at most `maxFolds` within `limit`), then the
+ *  held solutions' withdrawal (round 26). It changes the Resolver's event map and returns what it did; it logs nothing
+ *  itself (`sink` sees each step's result as soon as it is made). `withdrawals: false` (the offline re-merge, src/remerge.ts) skips the
  *  two steps that withdraw rows, so an offline layer never splices a row out of an immutable asset. aggregate's
  *  runFeedSideSteps passes `withdrawals: true`. */
 export function feedSideSteps(
   r: Resolver,
   ingestTime: string,
-  o: { healDue: boolean; maxFolds: number; withdrawals: boolean },
+  o: { healDue: boolean; maxFolds: number; withdrawals: boolean; limit?: HealLimit },
   sink: FeedSideSink = {},
 ): FeedSideSteps {
   const retractions = o.withdrawals ? r.retractCoordinateless(ingestTime) : [];
@@ -133,7 +161,7 @@ export function feedSideSteps(
   sink.stranded?.(stranded);
   const rederived = r.rederiveOutranked(ingestTime);
   sink.rederived?.(rederived);
-  const heal = o.healDue ? { ...r.heal(ingestTime), capped: false } : r.heal(ingestTime, o.maxFolds);
+  const heal = o.healDue ? r.heal(ingestTime) : r.heal(ingestTime, o.maxFolds, o.limit);
   sink.heal?.(heal);
   const held = o.withdrawals ? r.retractHeld(ingestTime) : [];
   sink.held?.(held);
@@ -146,19 +174,21 @@ export function feedSideSteps(
  *  solutions' withdrawal (Resolver.retractHeld, round 26). Before the heal, the events whose stored representative
  *  the current rules outrank are re-derived (Resolver.rederiveOutranked, round 27). Every change is logged through
  *  `log` like the normal path: op:tombstone per withdrawn row (with a reason), op:merge per fold, op:correction per heal
- *  survivor and per re-derived event. */
+ *  survivor and per re-derived event. The regular heal has HEAL_TIME_LIMIT_MS by `now` (the wall clock; tests pass their
+ *  own) and starts where the last one stopped (readHealPosition). */
 export function runFeedSideSteps(
   root: string,
   resolver: Resolver,
   log: LogBuffer,
-  opts: { healDue: boolean; loadDays: number; ingestTime: string },
+  opts: { healDue: boolean; loadDays: number; ingestTime: string; now?: () => number },
 ): FeedSideResult {
   const firstSeq = log.seq + 1;
   const retractedByProvider: Record<string, number> = {};
   const heldByProvider: Record<string, number> = {};
   let heal: HealMarker | null = null;
   let regularHeal: FeedSideResult['regularHeal'] = null;
-  const steps = feedSideSteps(resolver, opts.ingestTime, { healDue: opts.healDue, maxFolds: HEAL_MAX_FOLDS_PER_RUN, withdrawals: true }, {
+  const limit: HealLimit = { ms: HEAL_TIME_LIMIT_MS, now: opts.now ?? Date.now, after: opts.healDue ? null : readHealPosition(root) };
+  const steps = feedSideSteps(resolver, opts.ingestTime, { healDue: opts.healDue, maxFolds: HEAL_MAX_FOLDS_PER_RUN, withdrawals: true, limit }, {
     retractions(retractions) {
       for (const { raw, result } of retractions) {
         log.record(raw, result, 'tombstone', RETRACTION_REASON);
@@ -182,7 +212,7 @@ export function runFeedSideSteps(
     rederived(rederived) {
       log.recordCorrections(rederived, REDERIVED_REASON);
     },
-    heal({ merges, survivors, capped }) {
+    heal({ merges, survivors, capped, stoppedAt }) {
       if (opts.healDue) {
         log.recordHeal(merges, survivors, HEAL_EPOCH);
         const wrote = log.seq >= firstSeq;
@@ -197,13 +227,17 @@ export function runFeedSideSteps(
           survivors: survivors.length,
         };
         writeHealMarker(root, heal);
+        saveHealPosition(root, null);
         return;
       }
       // The regular heal (FEED-6, config HEAL_MAX_FOLDS_PER_RUN): the same pass every other run, capped, logged like the
       // epoch heal (op:merge lines, then one op:correction line per survivor, reason "heal: absorbed …"); the marker is
       // the epoch heal's only.
       log.recordFolds(merges, survivors, 'heal');
-      regularHeal = { merged: merges.length, survivors: survivors.length, capped };
+      regularHeal = { merged: merges.length, survivors: survivors.length, capped, stoppedAt };
+      // A heal that stopped at the fold limit keeps the place it started from: what it folded is gone, so the next run
+      // comes to the rest sooner. One that looked at every event starts at the oldest again.
+      if (stoppedAt || !capped) saveHealPosition(root, stoppedAt);
     },
     // A regional agency's solutions outside its own region that no event takes (config REGION_RULES `hold`, round 26):
     // after the heal, so an event the heal folds is not withdrawn; op:tombstone lines with HELD_REASON. A no-op once

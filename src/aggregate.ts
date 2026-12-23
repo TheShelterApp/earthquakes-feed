@@ -2,7 +2,7 @@ import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
+import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
 import { HISTORY_FILE_WARN_BYTES, appendObservations, eventDayKey, loadState, saveEventMap, saveMeta } from './bitemporal.js';
 import { liveFloor } from './event-map-store.js';
 import { onboardStep } from './onboard.js';
@@ -20,6 +20,7 @@ import { frozenProviders, loadActivity, saveActivity, silentProviders, soonestLe
 import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
+import { capRows } from './row-cap.js';
 import type { ProviderStatus, RawObs } from './types.js';
 import { isoFromMs } from './util.js';
 
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
     ? runCorrection(DATA_DIR, state.eventMap, priorityMap(all), configMap(all), log, { nowMs, ingestTime })
     : null;
   if (correction) console.log(`aggregate: correction epoch ${correction.epoch}: ${JSON.stringify(correction)}`);
-  const resolver = new Resolver(state.eventMap, priorityMap(all), configMap(all), nowMs);
+  const resolver = new Resolver(state.eventMap, priorityMap(all), configMap(all), nowMs, LIVE_RESOLVER_OPTIONS);
 
   // The sweeps (updatedafter revisions, includedeleted deletes) ask from cursors of their own
   // (knowledge/index/sweeps.json) that only a complete sweep advances, and go out before the live
@@ -131,10 +132,18 @@ async function main(): Promise<void> {
     else console.log(line);
   }
   const recovered = new Set<RawObs>(recovery?.rows ?? []);
-  const fetched = [...outcomes.flatMap((o) => o.obs), ...recovered];
   const futureCeil = nowMs + FUTURE_LEEWAY_MS;
-  const inWindow = fetched.filter((r) => r.eventTimeMs >= hotFloor && r.eventTimeMs <= futureCeil);
-  const staleDropped = fetched.length - inWindow.length;
+  const hot = (r: RawObs): boolean => r.eventTimeMs >= hotFloor && r.eventTimeMs <= futureCeil;
+  const answered = outcomes.flatMap((o) => o.obs);
+  const fetchedRows = answered.length + recovered.size;
+  // At most the newest FETCH_LIMIT rows (or the registry's `maxRows`) of one source's answer (src/row-cap.ts): status
+  // `row_cap`. Recovered rows come from a hand-dispatched run's own short list of ids and do not count.
+  const answeredHot = answered.filter(hot);
+  const capped = capRows(answeredHot, configMap(all));
+  if (capped.total) console.warn(`::warning title=Row cap::aggregate: left out the oldest ${capped.total} rows of answers over their source's row cap: ${JSON.stringify(capped.byProvider)}`);
+  const recoveredHot = [...recovered].filter(hot);
+  const inWindow = [...capped.rows, ...recoveredHot];
+  const staleDropped = fetchedRows - answeredHot.length - recoveredHot.length;
   // Coordinate backstop across all three ingest paths — never silent: a nonzero
   // bad_coords_dropped in status names the scale so a provider regression is visible.
   // Coordinate-less reports (quality.ts isCoordinateless: 0,0 with M0 or none) never enter as
@@ -252,6 +261,7 @@ async function main(): Promise<void> {
   if (heal) console.log(`aggregate: heal epoch ${heal.epoch}: ${JSON.stringify(heal)}`);
   for (const l of log.lines) if (l.op === 'merge' && heal && l.seq >= (heal.first_seq ?? Infinity)) console.log(`  heal op:merge ${l.feed_id} -> ${l.superseded_by} (${l.reason})`);
   if (feedSide.regularHeal?.merged) console.log(`aggregate: regular heal folded ${feedSide.regularHeal.merged} into ${feedSide.regularHeal.survivors} events${feedSide.regularHeal.capped ? ' (capped, more next run)' : ''}`);
+  if (feedSide.regularHeal?.stoppedAt) console.warn(`::warning title=Regular heal::stopped at its time limit after ${feedSide.regularHeal.stoppedAt.feed_id}; the next run goes on from there`);
   // EMSC copies that left their event for the one holding the agency row they copy (the reports' path and the
   // feed-side pass; Resolver.rehomeCopy, FEED-2): status `copies_rehomed`.
   for (const c of resolver.rehomedCopies) console.log(`  copy re-homed ${c}`);
@@ -290,6 +300,7 @@ async function main(): Promise<void> {
     // A breaker that opened or re-opened this run shows from this run on; a skipped source already carries it.
     const open = breakers.index[o.provider] ? breakerStatus(breakers.index[o.provider]!) : undefined;
     if (open && !o.status.breaker) providers[o.provider] = { ...providers[o.provider]!, breaker: open };
+    if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
     if (!o.status.ok) degraded.push(o.provider);
   }
   // FEED-3: a source that keeps answering with no rows past its activity budget is silent, listed in `silent` and
@@ -354,16 +365,21 @@ async function main(): Promise<void> {
   if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable id or origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);
   const dropped = admissionTotals(fetches, 'fields_dropped');
   if (dropped.total) console.warn(`::warning::aggregate: removed ${dropped.total} fields over a size limit: ${JSON.stringify(dropped.byProvider)}`);
+  // Reports under a new id that found their event full (config MAX_PROVIDER_ROWS_PER_EVENT): status `rows_held`.
+  const rowsHeld = resolver.rowsHeld.size;
+  if (rowsHeld) console.warn(`::warning title=Rows held::aggregate: ${rowsHeld} rows not stored, their event holds the most rows of one source: ${[...resolver.rowsHeld].slice(0, 10).join(', ')}${rowsHeld > 10 ? ', …' : ''}`);
   const status = {
     generated: ingestTime,
     head_seq: seq,
     events_indexed: state.eventMap.size,
-    observations_returned: fetched.length,
+    observations_returned: fetchedRows,
     stale_dropped: staleDropped,
     bad_coords_dropped: tally.bad_coords,
     coordinateless_dropped: tally.coordinateless,
     rows_rejected: rejected.total,
     fields_dropped: dropped.total,
+    row_cap: capped.total,
+    rows_held: rowsHeld,
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -422,7 +438,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `aggregate: seq=${seq} indexed=${state.eventMap.size} fetched=${fetched.length} stale_dropped=${staleDropped} new=${newObs.length} revisions=${revisions} late_minted=${lateMinted} late_withheld=${lateWithheld} tombstoned=${tombstoned} merged=${log.merged} ` +
+    `aggregate: seq=${seq} indexed=${state.eventMap.size} fetched=${fetchedRows} stale_dropped=${staleDropped} new=${newObs.length} revisions=${revisions} late_minted=${lateMinted} late_withheld=${lateWithheld} tombstoned=${tombstoned} merged=${log.merged} ` +
       (comcatTwinsWithdrawn ? `comcat_twins_withdrawn=${comcatTwinsWithdrawn} ` : '') +
       (twinWithheld.length ? `twin_withheld=${twinWithheld.length} ` : '') +
       `providers=${outcomes.filter((o) => o.status.ok).length}/${outcomes.length}` +
@@ -434,6 +450,8 @@ async function main(): Promise<void> {
       (tally.coordinateless ? ` coordinateless_dropped=${tally.coordinateless}` : '') +
       (rejected.total ? ` rows_rejected=${rejected.total}` : '') +
       (dropped.total ? ` fields_dropped=${dropped.total}` : '') +
+      (capped.total ? ` row_cap=${capped.total}` : '') +
+      (rowsHeld ? ` rows_held=${rowsHeld}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

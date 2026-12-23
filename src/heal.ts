@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { annotate } from './actions-log.js';
 import { HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HEAL_TIME_LIMIT_MS, dataPaths } from './config.js';
 import { type FoldResult, HELD_REASON, type HealLimit, type HealPosition, type IngestResult, type Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
@@ -51,7 +52,7 @@ export function readHealPosition(root: string): HealPosition | null {
   } catch {
     // Reported below.
   }
-  console.warn('::warning title=Heal position::unreadable knowledge/index/heal-position.json: the regular heal starts at the oldest event');
+  console.warn(annotate('warning', 'unreadable knowledge/index/heal-position.json: the regular heal starts at the oldest event', 'Heal position'));
   return null;
 }
 

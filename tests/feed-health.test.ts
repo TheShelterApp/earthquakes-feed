@@ -1217,6 +1217,27 @@ test('main --findings: an unhealthy feed is still exit 0, with plain log lines (
   assert.match(md, /\| P3 \| `feed:source:tmd` \| feed:source:definite \|/);
 });
 
+test('main: the text of a finding and of a note is plain text in the step summary', async () => {
+  const c = clock();
+  const text = 'a [x](http://a.b) <img> http://c.example | d';
+  const plain = 'a &#91;x&#93;(http:\u200b//a.b) &lt;img&gt; http:\u200b//c.example \\| d';
+  // The finding quotes the error of a source; the note names the directories of the data branch.
+  const w = world([
+    [STATUS_V1_URL, () => json(tmdStatus(STATUS_MS, 112.2, text))],
+    [`${API_REPO}/git/trees/data?recursive=1`, () => json(todaysTree(undefined, [blob('[y](www.a.example) <img>/f.json', 9_000_000)]))],
+  ]);
+  const summary = join(mkdtempSync(join(tmpdir(), 'feed-health-')), 'summary.md');
+  const written: Record<string, string> = {};
+  const env = { ...ENV, GITHUB_STEP_SUMMARY: summary };
+  assert.equal(await main({ readFile: switchesOff, argv: ['--findings', 'f.json'], env, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep, log: () => {}, writeFile: (p, d) => void (written[p] = d) }), 0);
+  const md = readFileSync(summary, 'utf8');
+  assert.ok(md.split('\n').some((l) => l.startsWith('| P3 | `feed:source:tmd` |') && l.includes(plain)), md);
+  assert.ok(md.split('\n').some((l) => l.startsWith('- data tree: ') && l.includes('&#91;y&#93;(www\u200b.a.example) &lt;img&gt; ')), md);
+  const doc = JSON.parse(written['f.json']!);
+  assert.ok(doc.findings.some((f: Finding) => f.text.includes(text)), 'the document keeps the text');
+  assert.doesNotMatch(md, /\]\(|<img|:\/\//);
+});
+
 test('main: every network call failing still writes a document: unreachable manifests, feed:status, every GitHub part unjudged; exit 0', async () => {
   const c = clock();
   const w = stub([]);

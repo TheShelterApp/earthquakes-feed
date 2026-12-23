@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { annotate, crashText, logLine, markerText } from './actions-log.js';
 import { dataPaths, envNumber } from './config.js';
 import { dayStartMs } from './backfill-cursor.js';
 import { backfillCfg } from './backfill-cfg.js';
@@ -72,10 +73,10 @@ function loadCursor(root: string, nowMs: number, liveDay: string): Cursor {
  */
 function writeMarker(blockers: readonly string[]): void {
   if (!blockers.length) return;
-  for (const msg of blockers) console.error(`::error::${msg}`);
+  for (const msg of blockers) console.error(annotate('error', msg));
   // Marker + exit 0, NOT process.exitCode = 1: a non-zero tool step makes Actions skip every later step lacking `if:`,
   // so the commit never lands and each run redoes and re-discards the same work.
-  writeFileSync('backfill-blocked.txt', blockers.join('\n') + '\n');
+  writeFileSync('backfill-blocked.txt', markerText(blockers));
 }
 
 /** The remediation index (knowledge/index/remediation.json, in the sparse checkout's index files): which saturated
@@ -144,9 +145,9 @@ async function main(): Promise<void> {
 
   // backfill.yml's dry run (input dry_run): the plan, day by day, and nothing else (no write, no request).
   if (process.env.BACKFILL_PHASE === 'plan') {
-    for (const j of jobs) console.log(`backfill plan: ${j.p.id} ${windowText(j)} fetch${j.cur ? ` (walk at ${j.cur.filledBackTo}, ${j.cur.windowDays}-day window)` : ' (dispatched)'}`);
-    for (const k of skipped) console.log(`backfill plan: ${skipLine(k).replace(/^backfill: /, '')}`);
-    for (const d of planDays(jobs, skipped)) console.log(`backfill plan: ${d.provider} ${d.day} ${d.action}`);
+    for (const j of jobs) logLine(`backfill plan: ${j.p.id} ${windowText(j)} fetch${j.cur ? ` (walk at ${j.cur.filledBackTo}, ${j.cur.windowDays}-day window)` : ' (dispatched)'}`);
+    for (const k of skipped) logLine(`backfill plan: ${skipLine(k).replace(/^backfill: /, '')}`);
+    for (const d of planDays(jobs, skipped)) logLine(`backfill plan: ${d.provider} ${d.day} ${d.action}`);
     const out = process.env.BACKFILL_PLAN_OUT;
     if (out) {
       const plan = {
@@ -158,7 +159,7 @@ async function main(): Promise<void> {
       };
       writeFileSync(out, JSON.stringify(plan, null, 2) + '\n');
     }
-    console.log(`backfill plan: ${jobs.length} window(s) to fetch, ${skipped.length} skipped; nothing written, nothing asked`);
+    logLine(`backfill plan: ${jobs.length} window(s) to fetch, ${skipped.length} skipped; nothing written, nothing asked`);
     return;
   }
 
@@ -170,25 +171,25 @@ async function main(): Promise<void> {
     if (!out) throw new Error('BACKFILL_PHASE=paths needs BACKFILL_PATHS_OUT');
     const patterns = sparseMonthPatterns(days);
     writeFileSync(out, patterns.map((p) => `${p}\n`).join(''));
-    console.log(`backfill: ${jobs.length} window(s) over ${days[0] ?? '-'}..${days.at(-1) ?? '-'}: ${patterns.length} month(s) to check out`);
+    logLine(`backfill: ${jobs.length} window(s) over ${days[0] ?? '-'}..${days.at(-1) ?? '-'}: ${patterns.length} month(s) to check out`);
     return;
   }
   const dayFiles = new Set(days.map(partitionPath));
   assertCheckedOut(root, ['events'], (p) => dayFiles.has(p));
-  for (const k of skipped) console.log(`::notice::${skipLine(k)}`);
+  for (const k of skipped) console.log(annotate('notice', skipLine(k)));
   // An open dispatched window before a source's retention can never be filled: it leaves the open list.
   if (cursor.dispatched?.length) {
     const r = closeBeyondRetention(cursor.dispatched, providers, nowMs);
-    for (const line of r.closed) console.log(`::notice::${line}`);
+    for (const line of r.closed) console.log(annotate('notice', line));
     if (r.open.length) cursor.dispatched = r.open;
     else delete cursor.dispatched;
   }
 
   if (!jobs.length) {
     writeFileSync(dataPaths(root).backfillCursor, JSON.stringify(cursor, null, 2) + '\n');
-    console.log(`backfill: nothing to do (all providers done or none eligible${skipped.length ? `; ${skipped.length} window(s) skipped: ${RETENTION}` : ''})`);
+    logLine(`backfill: nothing to do (all providers done or none eligible${skipped.length ? `; ${skipped.length} window(s) skipped: ${RETENTION}` : ''})`);
     const st = standing(providers, cursor, root, nowMs);
-    for (const w of st.warnings) console.log(`::warning::${w}`);
+    for (const w of st.warnings) console.log(annotate('warning', w));
     writeMarker(st.blockers);
     return;
   }
@@ -244,7 +245,7 @@ async function main(): Promise<void> {
       }
     }
     for (const m of arch.failedMonths) failedMonths.add(m);
-    console.log(`backfill: pulled ${arch.days.size}/${archivedTouched.size} archived day(s) for merge`);
+    logLine(`backfill: pulled ${arch.days.size}/${archivedTouched.size} archived day(s) for merge`);
   }
   // Days whose only copy sits inside an archive we could not read: month failed, day is archived,
   // nothing in-tree to rebuild from. Only these are left unwritten below — every other day of a
@@ -300,7 +301,7 @@ async function main(): Promise<void> {
       failedCount++;
       const cur = j.cur;
       if (cur) {
-        console.log(
+        logLine(
           `backfill: ${j.p.id} window ${windowText(j)} failed${res.status.latency_ms != null ? ` after ${res.status.latency_ms} ms` : ''}: ${verdict.error} — ` +
             `${cur.failures} consecutive failure(s) since ${cur.failingSince}; next window ${cur.windowDays} d`,
         );
@@ -405,7 +406,7 @@ async function main(): Promise<void> {
   writeFileSync(dataPaths(root).backfillCursor, JSON.stringify(cursor, null, 2) + '\n');
 
   const remaining = Object.values(cursor.providers).filter((c) => !c.done).length;
-  console.log(
+  logLine(
     `backfill: jobs=${jobs.length} fetched=${raws.length} changed=${changedCount} days_written=${rewritten} ` +
       `rematerialized=${rematerialized} overflow=${overflowCount} saturated=${saturatedCount} failed=${failedCount} providers_remaining=${remaining}` +
       (screened.bad_coords ? ` bad_coords_dropped=${screened.bad_coords}` : '') +
@@ -425,12 +426,12 @@ async function main(): Promise<void> {
   // A walk that keeps failing, and a dispatched window not filled yet, are reported on every run, never silent
   // (backfill-plan.ts stallReport, openDispatchLines).
   const st = standing(providers, cursor, root, nowMs);
-  for (const w of st.warnings) console.log(`::warning::${w}`);
+  for (const w of st.warnings) console.log(annotate('warning', w));
   blockers.push(...st.blockers);
   writeMarker(blockers);
 }
 
 main().catch((err) => {
-  console.error('backfill failed:', err);
+  console.error(crashText('backfill failed:', err));
   process.exit(1);
 });

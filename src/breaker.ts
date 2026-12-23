@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { logSafe } from './actions-log.js';
 import {
   BREAKER_MASS_FAILURE_SHARE,
   BREAKER_MASS_MIN_ASKED,
@@ -161,7 +162,7 @@ export function breakerPlan(index: BreakerIndex, active: readonly ProviderConfig
     skipped[p.id] = {
       ok: false,
       skipped: 'breaker',
-      error: `not asked: circuit breaker open after ${r.failures} runs without an answer (last: ${r.lastError || 'no message'})`,
+      error: `not asked: circuit breaker open after ${r.failures} runs without an answer (last: ${logSafe(r.lastError) || 'no message'})`,
       breaker: breakerStatus(r)!,
     };
   }
@@ -217,7 +218,7 @@ export function updateBreakers(
       continue;
     }
     const failures = (r?.failures ?? 0) + 1;
-    const lastError = o.status.error ?? '';
+    const lastError = logSafe(o.status.error ?? '');
     if (isOpen(r) || failures >= BREAKER_TRIP_RUNS) {
       const opens = isOpen(r) ? r.opens + 1 : 1;
       const skipRuns = breakerSkipRuns(opens, o.provider, seq);

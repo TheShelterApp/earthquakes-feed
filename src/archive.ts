@@ -4,6 +4,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { annotate, markerText } from './actions-log.js';
 import { REPO, dataPaths, envNumber } from './config.js';
 import { liveFloor } from './event-map-store.js';
 import { withinShrinkTolerance } from './gh.js';
@@ -320,7 +321,7 @@ export function runArchive(root: string, nowMs: number, io: ArchiveIo, opts: Arc
       if (entry && !entry.needs_reroll) continue;
       // Safety: 45-day event-map horizon << 120-day archive horizon, so this must hold.
       if (days.some((d) => d >= floor)) {
-        console.error(`::error::refusing to archive ${month}: it reaches the live event map (from ${floor})`);
+        console.error(annotate('error', `refusing to archive ${month}: it reaches the live event map (from ${floor})`));
         continue;
       }
 
@@ -351,14 +352,14 @@ export function runArchive(root: string, nowMs: number, io: ArchiveIo, opts: Arc
           const missing = (entry.days ?? []).filter((d) => !inTreeDays.has(d));
           if (missing.length) {
             console.error(
-              `::error::cannot re-roll ${month}: prior asset ${entry.asset} unavailable and ${missing.length} archived day(s) not in tree (${missing.slice(0, 3).join(', ')}…); leaving in place for recovery`,
+              annotate('error', `cannot re-roll ${month}: prior asset ${entry.asset} unavailable and ${missing.length} archived day(s) not in tree (${missing.slice(0, 3).join(', ')}…); leaving in place for recovery`),
             );
             rmSync(memberDir, { recursive: true, force: true });
             blocked.push(`${month}: prior asset ${entry.asset} unavailable and ${missing.length} archived day(s) not in tree (${missing.slice(0, 3).join(', ')})`);
             continue;
           }
           console.warn(
-            `::warning::re-roll ${month}: prior asset ${entry.asset} lost; rebuilding from ${files.length} in-tree day(s) (complete superset of the ${entry.days?.length ?? 0} archived day(s))`,
+            annotate('warning', `re-roll ${month}: prior asset ${entry.asset} lost; rebuilding from ${files.length} in-tree day(s) (complete superset of the ${entry.days?.length ?? 0} archived day(s))`),
           );
           // fall through with an empty memberDir — the in-tree copy below is authoritative.
         }
@@ -383,7 +384,7 @@ export function runArchive(root: string, nowMs: number, io: ArchiveIo, opts: Arc
       // re-roll without this check is exactly how the truncation looked safe.
       if (entry?.count && !withinShrinkTolerance(entry.count, count) && !opts.allowShrink) {
         console.error(
-          `::error::refusing to re-roll ${month}: ${entry.count} -> ${count} events (-${entry.count - count}); keeping the published asset + index entry (ARCHIVE_ALLOW_SHRINK=1 overrides if the shrink is real)`,
+          annotate('error', `refusing to re-roll ${month}: ${entry.count} -> ${count} events (-${entry.count - count}); keeping the published asset + index entry (ARCHIVE_ALLOW_SHRINK=1 overrides if the shrink is real)`),
         );
         blocked.push(`${month}: refused shrink ${entry.count} -> ${count} events (-${entry.count - count})`);
         continue;
@@ -454,13 +455,13 @@ export function runArchive(root: string, nowMs: number, io: ArchiveIo, opts: Arc
     // immutable gzip assets of `logs-YYYY-MM`, verified before the tree copy goes; only the current month stays.
     const logIndex = loadLogArchives(root);
     const runLogs = archiveLogFiles(root, logIndex, nowMs, io, join(staging, 'run-logs'), { dryRun: opts.dryRun });
-    for (const b of runLogs.blocked) console.error(`::error::log-archive: ${b}`);
+    for (const b of runLogs.blocked) console.error(annotate('error', `log-archive: ${b}`));
     blocked.push(...runLogs.blocked.map((b) => `run log ${b}`));
     // The run-log pass has its own per-run cap: the files after it were never compared with their archived copies.
     if (runLogs.capped) complete = false;
     if (!opts.dryRun) saveLogArchives(root, logIndex);
 
-    if (blocked.length) writeFileSync(join(opts.markerDir, 'archive-blocked.txt'), blocked.join('\n') + '\n');
+    if (blocked.length) writeFileSync(join(opts.markerDir, 'archive-blocked.txt'), markerText(blocked));
 
     saveArchives(root, archives);
     saveInventory(root, inv);

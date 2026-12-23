@@ -721,11 +721,37 @@ export function utcText(ms) {
 
 /**
  * Untrusted text (an upstream error message, a marker line) as one line: no control characters or backticks, spaces
- * collapsed, at most `max` characters (cut with an ellipsis).
+ * collapsed, `##[` (which the Actions runner reads as a command anywhere in a line) broken up, at most `max` characters
+ * (cut with an ellipsis).
  */
 export function oneLine(x, max = 240) {
-  const s = String(x ?? '').replace(/[\u0000-\u001f\u007f`]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const s = String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f`]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/##\[/g, '##\u200b[');
   return s.length > max ? `${s.slice(0, Math.max(0, max - 1)).trimEnd()}…` : s;
+}
+
+/**
+ * Untrusted text as one line of markdown for a board, a comment, an issue or a job summary: safe inside a table cell,
+ * with no HTML, link, image or character reference, and no mention or reference (@login, #123, GH-123, an address).
+ * Where an entity cannot do it, a zero-width space keeps GitHub from linking the text. A link of our own is added
+ * outside this function, after it.
+ */
+export function markdownText(x) {
+  return oneLine(x, 10_000)
+    .replace(/&/g, '&amp;')
+    .replace(/@/g, '@\u200b')
+    .replace(/#(?=\d)/g, '#\u200b')
+    .replace(/(gh-)(?=\d)/gi, '$1\u200b')
+    // Inside `://` and before the dot of `www.`, not after them: GitHub's autolinks take a zero-width space for the first
+    // character of a host name, so an address with one right after the scheme or the `www.` is still a link.
+    .replace(/:\/\//g, ':\u200b//')
+    .replace(/(www)(?=\.)/gi, '$1\u200b')
+    .replace(/(github\.com)/gi, '$1\u200b')
+    .replace(/\\/g, '&#92;')
+    .replace(/\|/g, '\\|')
+    .replace(/\[/g, '&#91;')
+    .replace(/\]/g, '&#93;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 const KEY_RE = /^[a-z0-9][a-z0-9._:-]*$/;

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { findTrustedArtifacts } from '../scripts/lib/trusted-runs.mjs';
+import { annotate, crashText, errorLine, logLine, logSafe, markerText } from './actions-log.js';
 import { extractTarball } from './archive-io.js';
 import { eventDayKey, loadEventMap } from './bitemporal.js';
 import { EVENT_MAP_HORIZON_DAYS, REPO, dataPaths, envNumber } from './config.js';
@@ -352,7 +353,7 @@ export class PartitionReader {
       if (e && e.days.includes(day)) entry = e;
     }
     if (!entry && this.unfrozen?.horizonFrom && day >= this.unfrozen.horizonFrom) {
-      console.warn(`::warning::first-solutions: the frozen day ${day} is not in the data checkout (no derive commit since it froze?); read from the event map`);
+      console.warn(annotate('warning', `first-solutions: the frozen day ${day} is not in the data checkout (no derive commit since it froze?); read from the event map`));
       return this.unfrozen.text(day);
     }
     if (!entry) return '';
@@ -442,7 +443,7 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
     try {
       const read = idsInPartition(await ctx.partitions.dayText(day), src.provider);
       ids = read.ids;
-      if (read.bad) console.log(`::warning::first-solutions ${src.provider}: partition ${day}: ${read.bad} unreadable line(s) skipped`);
+      if (read.bad) console.log(annotate('warning', `first-solutions ${src.provider}: partition ${day}: ${read.bad} unreadable line(s) skipped`));
     } catch (err) {
       out.error = `partition ${day}: ${err instanceof Error ? err.message : String(err)}`;
       break;
@@ -823,7 +824,7 @@ export async function adoptEarlierRun(
     const [newest] = search.artifacts;
     if (!newest) {
       if (search.complete) console.log('first-solutions: no earlier run left an output to take over');
-      else console.log(`::warning::first-solutions: could not look for an earlier run to take over: ${search.message}`);
+      else console.log(annotate('warning', `first-solutions: could not look for an earlier run to take over: ${search.message}`));
       return null;
     }
     io.download(newest.runId, staging);
@@ -839,7 +840,9 @@ export async function adoptEarlierRun(
     const name = typeof prev.summary.run === 'string' && RUN.test(prev.summary.run) ? prev.summary.run : `r${newest.runId}`;
     const verdict = adoptable(prev, now, nowMs);
     if ('reason' in verdict) {
-      console.log(`${verdict.invalid ? '::warning::' : ''}first-solutions: nothing to take over from run ${name}: ${verdict.reason.replace(/\s+/g, ' ').slice(0, 300)}`);
+      const why = `first-solutions: nothing to take over from run ${name}: ${logSafe(verdict.reason, 300)}`;
+      if (verdict.invalid) console.log(annotate('warning', why));
+      else logLine(why);
       return null;
     }
     const listed = new Map<string, Map<string, AssetInfo>>();
@@ -847,13 +850,13 @@ export async function adoptEarlierRun(
       const assets = listed.get(l.tag!) ?? listed.set(l.tag!, new Map(io.assets(l.tag!).map((a) => [a.name, a]))).get(l.tag!)!;
       const a = assets.get(l.asset);
       if (!a || a.size !== l.bytes || a.state !== 'uploaded') {
-        console.log(`::warning::first-solutions: run ${name} is not taken over: ${l.tag}/${l.asset} is not in its Release with ${l.bytes} bytes`);
+        console.log(annotate('warning', `first-solutions: run ${name} is not taken over: ${l.tag}/${l.asset} is not in its Release with ${l.bytes} bytes`));
         return null;
       }
     }
     return { run: name, cursorText, chunksText, added: verdict.added };
   } catch (err) {
-    console.log(`::warning::first-solutions: could not look for an earlier run to take over: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    console.log(annotate('warning', `first-solutions: could not look for an earlier run to take over: ${errorLine(err)}`));
     return null;
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -914,7 +917,7 @@ async function main(): Promise<void> {
   const adopt = process.env.FIRST_SOLUTIONS_ADOPT ? process.env.FIRST_SOLUTIONS_ADOPT === '1' : upload;
   const adopted = adopt ? await adoptEarlierRun({ cursorText, chunksText }) : null;
   if (adopted) {
-    console.log(`first-solutions: taking over run ${adopted.run}, whose commit never landed: ${adopted.added.length} chunk(s), ${adopted.added.reduce((n, l) => n + l.records, 0)} record(s) already uploaded`);
+    logLine(`first-solutions: taking over run ${adopted.run}, whose commit never landed: ${adopted.added.length} chunk(s), ${adopted.added.reduce((n, l) => n + l.records, 0)} record(s) already uploaded`);
   }
   const startCursorText = adopted ? adopted.cursorText : cursorText;
   const startChunksText = adopted ? adopted.chunksText : chunksText;
@@ -941,7 +944,7 @@ async function main(): Promise<void> {
     before.set(s.provider, JSON.stringify(cursor.sources[s.provider]));
     if (!onlyIds) {
       const reopened = reopenChangedDeepMonths(s.provider, cursor.sources[s.provider]!, deep);
-      if (reopened.length) console.log(`first-solutions ${s.provider}: deep month(s) ${reopened.join(', ')} have a new edition with other ${s.provider} rows; collected again`);
+      if (reopened.length) logLine(`first-solutions ${s.provider}: deep month(s) ${reopened.join(', ')} have a new edition with other ${s.provider} rows; collected again`);
     }
   }
   const partitions = new PartitionReader(root, archives, undefined, deep, unfrozenFromEventMap(root, startedMs));
@@ -963,13 +966,15 @@ async function main(): Promise<void> {
     onlyIds,
     deepKeyOf,
   };
-  console.log(`first-solutions: run ${run}, budget ${Math.round(budgetMs / 1000)} s, target ${walkStart}${walkStart !== targetStart ? ` (deep history from ${walkStart}, 3-year layer from ${targetStart})` : ''}, settled to ${settledEnd}, sources ${sources.map((s) => s.provider).join(',')}${days ? `, one-off days ${days.join(',')}` : ''}`);
+  logLine(`first-solutions: run ${run}, budget ${Math.round(budgetMs / 1000)} s, target ${walkStart}${walkStart !== targetStart ? ` (deep history from ${walkStart}, 3-year layer from ${targetStart})` : ''}, settled to ${settledEnd}, sources ${sources.map((s) => s.provider).join(',')}${days ? `, one-off days ${days.join(',')}` : ''}`);
   let results: LaneResult[];
   try {
     results = await Promise.all(sources.map((s) => runLane(s, cursor.sources[s.provider]!, ctx)));
   } finally {
     partitions.close();
   }
+  // One bounded line, once: the log line below, summary.json and the cursor all hold this text.
+  for (const r of results) if (r.error) r.error = logSafe(r.error);
 
   mkdirSync(join(outDir, 'chunks'), { recursive: true });
   const newLines: ChunkLine[] = [];
@@ -988,7 +993,7 @@ async function main(): Promise<void> {
           uploadChunk(c.line, file);
           c.line.tag = releaseTag(c.line.month);
         } catch (err) {
-          uploadError = err instanceof Error ? err.message : String(err);
+          uploadError = errorLine(err);
         }
       }
     }
@@ -997,7 +1002,7 @@ async function main(): Promise<void> {
       const reverted = JSON.parse(before.get(res.provider)!) as SourceCursor;
       if (!onlyIds) recordFailure(reverted, `upload: ${uploadError}`, nowIso);
       cursor.sources[res.provider] = reverted;
-      console.log(`::warning::first-solutions ${res.provider}: upload failed, the run's work is asked again next run: ${uploadError}`);
+      console.log(annotate('warning', `first-solutions ${res.provider}: upload failed, the run's work is asked again next run: ${uploadError}`));
       summary[res.provider] = { upload_error: uploadError, requests: res.requests, failures: reverted.failures };
       continue;
     }
@@ -1013,10 +1018,10 @@ async function main(): Promise<void> {
     const level = stallLevel(cur);
     const left = daysLeft(cur, plan(HISTORY_SOURCES.find((s) => s.provider === res.provider)!));
     summary[res.provider] = { requests: res.requests, records: res.records.length, days: res.daysDone.length, pending: cur.pending ?? null, days_left: left, failures: cur.failures, error: res.error };
-    console.log(
+    logLine(
       `first-solutions ${res.provider}: ${res.requests} request(s), ${res.records.length} record(s), ${res.daysDone.length} day(s) done${res.daysDone.length ? ` (${res.daysDone[0]}..${res.daysDone[res.daysDone.length - 1]})` : ''}, pending ${cur.pending ? `${cur.pending.day}+${cur.pending.offset}` : 'none'}, ${left} day(s) left${res.error ? `, stopped: ${res.error}` : ''}${res.monthCapAt ? `, stopped before ${res.monthCapAt}: ${MAX_MONTHS_PER_LANE} event months this run` : ''}`,
     );
-    if (level === 'warn') console.log(`::warning::first-solutions ${res.provider}: ${cur.failures} failed runs in a row since ${cur.failingSince}: ${cur.lastError}`);
+    if (level === 'warn') console.log(annotate('warning', `first-solutions ${res.provider}: ${cur.failures} failed runs in a row since ${cur.failingSince}: ${cur.lastError}`));
   }
   // Every standing block, on every run (SHLTR-151): each lane whose walk has failed for days, whether or not this run
   // asked it (a one-off `sources` dispatch); none = the workflow uploads a '#' marker and the board resolves.
@@ -1030,9 +1035,14 @@ async function main(): Promise<void> {
     join(outDir, 'summary.json'),
     JSON.stringify({ run, started: isoFromMs(startedMs), finished: nowIso, uploaded: upload, ...(adopted ? { took_over: { run: adopted.run, chunks: adopted.added.length } } : {}), sources: summary }, null, 2) + '\n',
   );
-  if (blockers.length) writeFileSync(join(outDir, 'blocked.txt'), blockers.join('\n') + '\n');
+  if (blockers.length) writeFileSync(join(outDir, 'blocked.txt'), markerText(blockers));
   const total = newLines.reduce((s, l) => s + l.bytes, 0);
-  console.log(`first-solutions: ${newLines.length} chunk(s), ${newLines.reduce((s, l) => s + l.records, 0)} record(s), ${total} bytes${upload ? ' uploaded' : ' (local only)'}; ${Math.round((Date.now() - startedMs) / 1000)} s`);
+  logLine(`first-solutions: ${newLines.length} chunk(s), ${newLines.reduce((s, l) => s + l.records, 0)} record(s), ${total} bytes${upload ? ' uploaded' : ' (local only)'}; ${Math.round((Date.now() - startedMs) / 1000)} s`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  await main().catch((err) => {
+    console.error(crashText('first-solutions failed:', err));
+    process.exit(1);
+  });
+}

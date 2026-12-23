@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { annotate } from './actions-log.js';
 import { DATA_DIR, DOMAIN, EVENT_MAP_HORIZON_DAYS } from './config.js';
 import { eventDayKey, loadEventMap, writeIfChanged } from './bitemporal.js';
 import { LIVE_WINDOW_DAYS, addPartitionLines } from './live-sync.js';
@@ -287,7 +288,7 @@ export async function recoverFromPages(opts: {
 async function main(): Promise<void> {
   const dir = process.env.LIVE_BASELINE_DIR;
   if (!dir) {
-    console.warn('::warning::live-baseline: LIVE_BASELINE_DIR is not set, no snapshot (derive then has no silent-change baseline)');
+    console.warn(annotate('warning', 'live-baseline: LIVE_BASELINE_DIR is not set, no snapshot (derive then has no silent-change baseline)'));
     return;
   }
   try {
@@ -323,11 +324,11 @@ async function main(): Promise<void> {
         (recovery.recovered.length ? `; from the previous derive's Pages copies: ${recovery.recovered.join(', ')}` : ''),
     );
     if (recovery.failed.length) {
-      console.warn(`::warning::live-baseline: the previous derive's partition of ${recovery.failed.join(', ')} is neither in the event map nor on Pages; derive has no silent-change baseline for those days`);
+      console.warn(annotate('warning', `live-baseline: the previous derive's partition of ${recovery.failed.join(', ')} is neither in the event map nor on Pages; derive has no silent-change baseline for those days`));
     }
   } catch (err) {
     rmSync(dir, { recursive: true, force: true });
-    console.warn(`::warning::live-baseline: no snapshot (${err instanceof Error ? err.message : String(err)}); derive has no silent-change baseline this run`);
+    console.warn(annotate('warning', `live-baseline: no snapshot (${err instanceof Error ? err.message : String(err)}); derive has no silent-change baseline this run`));
   }
 }
 

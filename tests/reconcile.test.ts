@@ -933,6 +933,33 @@ test('scheduleGate: the fallback cron skips within 20 min of a dispatched run (w
   assert.equal(SELFTEST_CRON, '17 9 1 * *');
 });
 
+test('markdownText: character references, HTML, links, images, mentions, references and addresses stay plain text', () => {
+  const Z = '\u200b';
+  assert.equal(markdownText('&#64;user &#x40;user &lt;img&gt; &amp;'), '&amp;#64;user &amp;#x40;user &amp;lt;img&amp;gt; &amp;amp;'.replaceAll('#6', `#${Z}6`));
+  assert.equal(markdownText('see gh-12, GH-3 and gh-x'), `see gh-${Z}12, GH-${Z}3 and gh-x`);
+  assert.equal(markdownText('GitHub.com/o/r/pull/1'), `GitHub.com${Z}/o/r/pull/1`);
+  assert.equal(markdownText('[a](x) ![b](y)'), '&#91;a&#93;(x) !&#91;b&#93;(y)');
+  assert.equal(markdownText('\\[a] \\| b'), '&#92;&#91;a&#93; &#92;\\| b', 'a backslash of the text escapes nothing, neither ours');
+  // The break stands before the slashes and before the dot, so no host name follows a scheme or a "www.".
+  assert.equal(markdownText('https://a.example/b HTTPS://C.example http://d.example'), `https:${Z}//a.example/b HTTPS:${Z}//C.example http:${Z}//d.example`);
+  assert.equal(markdownText('www.a.example WWW.b.example www'), `www${Z}.a.example WWW${Z}.b.example www`);
+  assert.equal(markdownText('a\nb\r\n# c'), 'a b # c');
+  for (const t of ['https://github.com/o/r/issues/1', 'x@y.example', '[www.x.example](HTTP://x.example)']) {
+    assert.doesNotMatch(markdownText(t), /:\/\/|www\.|@[^\u200b]|github\.com[^\u200b]|[[\]]/i, t);
+  }
+});
+
+test('boards: a text of 2,000 ampersands fits; the links of the run are written as they are', () => {
+  const w = new World();
+  const r = w.run('2026-10-21T10:07:00Z', {
+    feed: [f('feed:source:definite', { id: 'tmd', sinceMs: T('2026-10-21T07:50:00Z'), members: ['fetch'], text: `${'&'.repeat(2_000)} https://a.example` })],
+  });
+  assert.ok(w.bodies.feed!.length <= MAX_BODY_CHARS);
+  assert.match(w.bodies.feed!, /&amp;&amp;&amp;/);
+  assert.ok(w.bodies.feed!.includes(`by run ${runUrl(w.n)}.`));
+  assert.ok(r.comments[0]!.body.endsWith(`Run: ${runUrl(w.n)}`), r.comments[0]!.body.slice(-200));
+});
+
 test('small helpers: annotation, parseArgs', () => {
   assert.equal(annotation('warning', 'P3 a:b, c', 'line\n100%'), '::warning title=P3 a%3Ab%2C c::line%0A100%25');
   assert.equal(annotation('error', null, 'boards unreadable'), '::error::boards unreadable');

@@ -67,7 +67,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkToken, tokenKey } from './lib/cf-token.mjs';
-import { RULES, ageText, findingsDocument, makeFinding, oneLine, utcText } from './lib/findings.mjs';
+import { RULES, ageText, findingsDocument, makeFinding, markdownText as md, oneLine, utcText } from './lib/findings.mjs';
 
 export const STATUS_URL = 'https://data.theshelter.app/alerts/status.json';
 export const GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
@@ -1025,9 +1025,6 @@ function findingAnnotation(f, tag) {
   const title = f.rule === 'platform:cf-token-expiry' ? 'Cloudflare token expiring' : f.board === 'platform' ? 'Cloudflare free-tier usage high' : level === 'error' ? `${tag}Alert pipeline unhealthy` : 'Alert pipeline';
   return annotation(level, title, `${f.key}: ${f.text}`);
 }
-
-/** Text from the public document as step-summary markdown: no raw HTML. */
-const md = (s) => String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** status.json's one-word verdict for the step summary. */
 function statusVerdict(findings) {

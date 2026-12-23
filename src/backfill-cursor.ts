@@ -1,3 +1,4 @@
+import { logSafe } from './actions-log.js';
 import type { BackfillCfg } from './backfill-cfg.js';
 import { eventDayKey } from './bitemporal.js';
 
@@ -66,7 +67,7 @@ export const narrowAfterOverflow = halve;
 export function recordFailure(cur: ProviderCursor, error: string, ingestTime: string): void {
   if (cur.failures === 0 || !cur.failingSince) cur.failingSince = ingestTime;
   cur.failures++;
-  cur.lastError = error.slice(0, 300);
+  cur.lastError = logSafe(error, 300);
   halve(cur);
 }
 

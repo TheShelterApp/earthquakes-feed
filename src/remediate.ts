@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { annotate, crashText, errorLine, logLine } from './actions-log.js';
 import { type ArchiveRef, readArchivedDays } from './archive-io.js';
 import { backfillCfg } from './backfill-cfg.js';
 import { featureToNode } from './bitemporal.js';
@@ -142,7 +143,7 @@ export function dayThrewRecorder(report: ThrewReport, threw: string[], extra?: (
     threw.push(failure);
     report.failed.push(failure);
     extra?.(failure);
-    console.log(`::warning::remediate: ${failure}`);
+    console.log(annotate('warning', `remediate: ${failure}`));
     report.days.push({ day, edition: null, raws: [], stats: null, failed: [failure] });
   };
 }
@@ -180,7 +181,7 @@ export async function forEachDayGuarded(
       await run(day);
       streak = 0;
     } catch (err) {
-      onError(day, `${day}: ${err instanceof Error ? err.message : String(err)}`);
+      onError(day, `${day}: ${errorLine(err)}`);
       if (++streak >= maxConsecutive) return days.slice(i + 1);
     }
   }
@@ -535,7 +536,7 @@ async function main(): Promise<void> {
   if (refill) {
     const providers = resolveProviders(process.env.REMEDIATION_PROVIDERS ?? '', registry);
     const added = enqueueRefill(idx, refill, providers, 'seam', nowIso);
-    console.log(`remediate: refill ${refill} for ${providers.join(',')} ${added ? 'queued' : 'already queued'}`);
+    logLine(`remediate: refill ${refill} for ${providers.join(',')} ${added ? 'queued' : 'already queued'}`);
   } else if (process.env.REMEDIATION_PROVIDERS?.trim()) {
     throw new Error('REMEDIATION_PROVIDERS is given without REMEDIATION_REFILL');
   }
@@ -574,7 +575,7 @@ async function main(): Promise<void> {
     queue: [] as unknown[],
     late_usgs: { mode: lateMode, range: lateRange || null, days: [] as string[], stale: [] as string[], checked: [] as LateReport[], built: [] as string[], pruned: [] as string[], planned: [] as string[], unchanged: 0, failed: [] as string[], not_reached: [] as string[] },
   };
-  console.log(
+  logLine(
     `remediate: ${store.label}; ${days.length} day(s) to do (${days.map((d) => `${d}[${(byDay.get(d) ?? []).map((t) => t.provider).join(',') || 'edition'}]`).join(' ') || 'none'}); ` +
       `${maxDays} per run; queued days waiting for their archive: ${plan.waiting.join(', ') || 'none'}` +
       (sat.waiting.length ? `; saturated days waiting for their archive: ${sat.waiting.join(', ')}` : ''),
@@ -592,18 +593,18 @@ async function main(): Promise<void> {
       report.failed.push(...r.failed);
       for (const n of r.notFetched) {
         report.not_fetched.push(`${n.provider}:${day}: ${n.note}`);
-        console.log(`::notice::remediate: ${n.provider}:${day} not asked (${n.reason}): ${n.note}`);
+        console.log(annotate('notice', `remediate: ${n.provider}:${day} not asked (${n.reason}): ${n.note}`));
       }
       if (r.line) {
         report.done.push(r.line);
-        console.log(`remediate: ${r.line}`);
+        logLine(`remediate: ${r.line}`);
       }
-      for (const m of r.failed) console.log(`::warning::remediate: ${m}`);
+      for (const m of r.failed) console.log(annotate('warning', `remediate: ${m}`));
       report.days.push({ day, edition: r.edition?.asset ?? null, raws: r.raws.map((x) => x.asset), stats: r.edition?.stats ?? null, failed: r.failed });
     }, dayThrew());
     if (unrun.length) {
       report.pending += unrun.length;
-      console.log(`::warning::remediate: ${MAX_CONSECUTIVE_DAY_ERRORS} days in a row threw; ${unrun.length} day(s) left for the next run`);
+      console.log(annotate('warning', `remediate: ${MAX_CONSECUTIVE_DAY_ERRORS} days in a row threw; ${unrun.length} day(s) left for the next run`));
     }
 
     // The late-ComCat refresh (SHLTR-150): the frozen, unarchived days of the last 45 (or the dispatched range), oldest
@@ -617,7 +618,7 @@ async function main(): Promise<void> {
       const lateDays = lateUsgsDays({ nowMs, frozenBefore: frozenBeforeAt(nowMs), partitionDays: new Set(blobs.keys()), archivedDays, ...(lateRange ? { range: lateRange } : { stale }) });
       report.late_usgs.days = lateDays;
       report.late_usgs.stale = stale.filter((d) => lateDays.includes(d));
-      console.log(`remediate: late ComCat (${lateMode}): ${lateDays.length} frozen day(s) not archived${lateRange ? ` in ${lateRange}` : ` of the last ${LATE_USGS_MAX_AGE_DAYS}`}: ${lateDays[0] ?? '-'}..${lateDays.at(-1) ?? '-'}` +
+      logLine(`remediate: late ComCat (${lateMode}): ${lateDays.length} frozen day(s) not archived${lateRange ? ` in ${lateRange}` : ` of the last ${LATE_USGS_MAX_AGE_DAYS}`}: ${lateDays[0] ?? '-'}..${lateDays.at(-1) ?? '-'}` +
         (report.late_usgs.stale.length ? `; edition older than its rewritten partition: ${report.late_usgs.stale.join(', ')}` : ''));
       const partitions = new Map<string, FrozenPartition>();
       const lateArch = readArchivedDays(archives, new Set(lateDays.flatMap((d) => [dayShift(d, -1), dayShift(d, 1)]).filter((d) => archivedDays.has(d))));
@@ -639,27 +640,27 @@ async function main(): Promise<void> {
         if (r.failed.length) {
           report.late_usgs.failed.push(...r.failed);
           report.failed.push(...r.failed);
-          for (const m of r.failed) console.log(`::warning::remediate: ${m}`);
+          for (const m of r.failed) console.log(annotate('warning', `remediate: ${m}`));
         } else if (r.edition) {
           report.late_usgs.built.push(r.edition.asset);
           report.late_usgs.pruned.push(...(r.pruned ?? []));
           report.done.push(r.line!);
-          console.log(`remediate: ${r.line}${r.pruned?.length ? `; replaced in the index: ${r.pruned.join(', ')}` : ''}`);
+          logLine(`remediate: ${r.line}${r.pruned?.length ? `; replaced in the index: ${r.pruned.join(', ')}` : ''}`);
         } else if (r.planned) {
           report.late_usgs.planned.push(day);
-          console.log(`remediate: ${day} would get a late_usgs edition: ${lateLine(r.late!)}`);
+          logLine(`remediate: ${day} would get a late_usgs edition: ${lateLine(r.late!)}`);
         } else {
           report.late_usgs.unchanged++;
-          if (r.late) console.log(`remediate: ${day} unchanged: ${lateLine(r.late)}`);
+          if (r.late) logLine(`remediate: ${day} unchanged: ${lateLine(r.late)}`);
         }
         report.days.push({ day, edition: r.edition?.asset ?? null, raws: r.raws.map((x) => x.asset), stats: r.edition?.stats ?? null, failed: r.failed });
       }, dayThrew((failure) => report.late_usgs.failed.push(failure)));
       if (lateUnrun.length) {
         report.late_usgs.not_reached.push(...lateUnrun);
-        console.log(`::warning::remediate: late ComCat: ${MAX_CONSECUTIVE_DAY_ERRORS} days in a row threw; ${lateUnrun.length} day(s) left for the next run`);
+        console.log(annotate('warning', `remediate: late ComCat: ${MAX_CONSECUTIVE_DAY_ERRORS} days in a row threw; ${lateUnrun.length} day(s) left for the next run`));
       }
       const L = report.late_usgs;
-      console.log(`remediate: late ComCat (${lateMode}): ${L.checked.length} day(s) checked, ${L.built.length} edition(s) built, ${L.planned.length} would be built, ${L.unchanged} unchanged, ${L.failed.length} failure(s), ${L.not_reached.length} not reached (next run)`);
+      logLine(`remediate: late ComCat (${lateMode}): ${L.checked.length} day(s) checked, ${L.built.length} edition(s) built, ${L.planned.length} would be built, ${L.unchanged} unchanged, ${L.failed.length} failure(s), ${L.not_reached.length} not reached (next run)`);
     }
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -668,23 +669,23 @@ async function main(): Promise<void> {
   report.queue = idx.refill_queue ?? [];
   const { changed, exitCode } = finishRun(idx, before, localIndex, threw);
   writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(`remediate: done=${report.done.length} failed=${report.failed.length} pending=${report.pending} waiting=${report.waiting.length} queue=${(idx.refill_queue ?? []).map((e) => e.range).join(' ') || 'empty'} index_changed=${changed}`);
+  logLine(`remediate: done=${report.done.length} failed=${report.failed.length} pending=${report.pending} waiting=${report.waiting.length} queue=${(idx.refill_queue ?? []).map((e) => e.range).join(' ') || 'empty'} index_changed=${changed}`);
   // A dispatch defaults to a dry run: say so where it cannot be missed (2026-11-14: a 120-edition campaign ran as four
   // dry runs and published nothing).
   const dry = dryRunNotice(dryRun, report.done.length + report.late_usgs.planned.length);
   if (dry) {
-    console.log(`::warning title=remediate dry run::${dry}`);
+    console.log(annotate('warning', dry, 'remediate dry run'));
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `**${dry}**\n`);
   }
   if (threw.length) {
-    console.log(`::error title=remediate::${threw.length} day(s) threw (the index keeps what was uploaded): ${threw.join('; ')}`);
+    console.log(annotate('error', `${threw.length} day(s) threw (the index keeps what was uploaded): ${threw.join('; ')}`, 'remediate'));
   }
   if (exitCode) process.exitCode = exitCode;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
-    console.error('remediate failed:', err);
+    console.error(crashText('remediate failed:', err));
     process.exit(1);
   });
 }

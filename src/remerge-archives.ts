@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { MARKER_LINE_CHARS, annotate, crashText, logLine, logSafe, markerText } from './actions-log.js';
 import { type ArchiveEntry, type ArchiveRemediationRef, type ArchiveUnused, type Archives, archiveAssetName, extractTarball, makeTarball, nextFreeEdition, uploadNew } from './archive.js';
 import { featureToNode } from './bitemporal.js';
 import { DATA_DIR, REMERGE_EPOCH, REMERGE_INGEST_TIME, REMERGE_MONTHS_PER_RUN, REMERGE_RULES, REPO, dataPaths, envNumber } from './config.js';
@@ -622,6 +623,12 @@ export function runRemergeArchives(ctx: RemergeArchivesCtx, opts: { max: number;
   const merged = new Map<string, { asset: string; members: Members }>();
   const selected = selectMonths(ctx.archives.list, ctx.epoch, opts.max, opts.only);
   const sortedList = [...ctx.archives.list].sort((a, b) => (a.period < b.period ? -1 : 1));
+  // The log line, the report and the marker (main) hold the same one line.
+  const block = (why: string): void => {
+    const line = logSafe(why, MARKER_LINE_CHARS);
+    report.blocked.push(line);
+    console.log(annotate('warning', line));
+  };
   for (const entry of selected) {
     if (Date.now() > ctx.deadline) {
       report.budget.push(`re-merging ${entry.period} on`);
@@ -638,22 +645,20 @@ export function runRemergeArchives(ctx: RemergeArchivesCtx, opts: { max: number;
     try {
       const r = remergeMonth(ctx, cache, entry, merged, report, pending.unused);
       if ('blocked' in r) {
-        report.blocked.push(`remerge: ${r.blocked}`);
-        console.log(`::warning::remerge: ${r.blocked}`);
+        block(`remerge: ${r.blocked}`);
         continue;
       }
       pending.months.push(r);
       // Written after every month: a run that dies later (a runner lost, the memory limit) still leaves what it did.
       writeOutputs(ctx, pending, report);
       const m = report.merged[report.merged.length - 1]!;
-      console.log(
+      logLine(
         `remerge: ${entry.period} -> ${r.entry.asset}: live ${m.before.live} -> ${m.after.live}, M4.5+ ${m.before.m45} -> ${m.after.m45}, M6+ ${m.before.m6} -> ${m.after.m6}, ` +
           `${m.folds} folds, ${m.into_newer} into the newer month, normalized: AFAD re-timed ${m.normalized?.afad_retimed ?? 0} (${m.normalized?.afad_joined_kept ?? 0} joined and kept), ISC magnitudes dropped ${m.normalized?.isc_magnitude_dropped ?? 0}, ${r.remediation_editions.length} remediation edition(s)` +
           `${m.remediation_days.length ? ` (day inputs: ${r.entry.remediation!.map((x) => `${x.day} e${x.edition}`).join(', ')})` : ''}${m.adopted ? ', adopted (an earlier upload of the same bytes)' : ''}; ${m.ms} ms`,
       );
     } catch (e) {
-      report.blocked.push(`remerge: ${entry.period}: ${e instanceof Error ? e.message : String(e)}`);
-      console.log(`::warning::remerge: ${entry.period}: ${e instanceof Error ? e.message : String(e)}`);
+      block(`remerge: ${entry.period}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   writeOutputs(ctx, pending, report);
@@ -713,7 +718,7 @@ function main(): void {
     now: () => new Date().toISOString(),
     ...(noWait ? { noWait } : {}),
   };
-  console.log(`remerge: epoch ${epoch} rules ${REMERGE_RULES}${dryRun ? ' (dry run)' : ''}; ${archives.list.length} archive month(s), ${archives.list.filter((e) => archiveIsMerged(e, epoch)).length} merged`);
+  logLine(`remerge: epoch ${epoch} rules ${REMERGE_RULES}${dryRun ? ' (dry run)' : ''}; ${archives.list.length} archive month(s), ${archives.list.filter((e) => archiveIsMerged(e, epoch)).length} merged`);
   let res: ReturnType<typeof runRemergeArchives>;
   try {
     res = runRemergeArchives(ctx, { max: envNumber('REMERGE_MONTHS', REMERGE_MONTHS_PER_RUN), ...(only ? { only } : {}) });
@@ -723,15 +728,15 @@ function main(): void {
   const { pending, report } = res;
   setOutput('changed', String(pending.months.length + pending.unused.length > 0));
   setOutput('complete', String(res.complete));
-  console.log(`remerge: merged=${report.merged.length} waiting=${report.waiting.length} blocked=${report.blocked.length} unused=${report.unused.length} budget=${report.budget.length}`);
-  if (report.blocked.length) writeFileSync('remerge-blocked.txt', report.blocked.join('\n') + '\n');
+  logLine(`remerge: merged=${report.merged.length} waiting=${report.waiting.length} blocked=${report.blocked.length} unused=${report.unused.length} budget=${report.budget.length}`);
+  if (report.blocked.length) writeFileSync('remerge-blocked.txt', markerText(report.blocked));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     main();
   } catch (err) {
-    console.error('remerge failed:', err);
+    console.error(crashText('remerge failed:', err));
     process.exit(1);
   }
 }

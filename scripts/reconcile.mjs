@@ -83,6 +83,7 @@ import {
   matchesKey,
   mayTurnRed,
   moreSevere,
+  markdownText,
   oneLine,
   parseFindingsDocument,
   parseMention,
@@ -192,18 +193,7 @@ const byWorst = (a, b) => severityRank(a.severity) - severityRank(b.severity) ||
 const heldBelowRed = (e) => e.open && redSeverity(e.severity) && e.frozen === null && e.found !== null && !redSeverity(e.found);
 const BELOW_LINE_NOTE = 'below its line this run: not red, open until it resolves';
 
-/**
- * Untrusted text as one line of markdown that is safe inside a table cell and notifies nobody: no pipes, no @mentions,
- * no #123 references, no HTML.
- */
-export function markdownText(x) {
-  return oneLine(x, 10_000)
-    .replace(/\|/g, '\\|')
-    .replace(/@/g, '@\u200b')
-    .replace(/#(?=\d)/g, '#\u200b')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
+export { markdownText };
 const md = markdownText;
 
 /** A GitHub Actions workflow command (annotation), with the documented escaping; no title when `title` is null. */

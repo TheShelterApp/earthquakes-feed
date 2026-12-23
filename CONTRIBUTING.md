@@ -65,7 +65,10 @@ reuse the shared `getText` helper (browser UA by default, a 45 s deadline over a
 `maxBytes: BODY_CAPS.page` for an HTML or RSS answer). Never call `fetch` directly for a source (APIs.md *What a source
 may answer*).
 Read markup with the helpers of [`src/scan.ts`](src/scan.ts), which only go forward through the text, bound the rows of
-an answer and the length of one, and report a row left out for its size to the adapter's `onSkip`.
+an answer and the length of one, and report a row left out for its size to the adapter's `onSkip`. A pattern reads one
+short field, clipped first, and never has two repeats that can take the same characters; `tests/parser-linear.test.ts`
+refuses `[\s\S]` (a match across the document) and `[^>]` (a tag pattern). Export the parser apart from the request
+and add its long inputs to that test.
 Read a record's values with `str`, `num`, `idText` and `parseUtcMs` ([`src/util.ts`](src/util.ts)), never with a type
 cast: a source may send any JSON type. Every report then passes [`src/admit.ts`](src/admit.ts), which bounds it
 (APIs.md *Row admission*).

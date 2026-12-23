@@ -175,6 +175,8 @@ export interface ProviderStatus {
   ok: boolean;
   http_status?: number;
   latency_ms?: number;
+  /** Custom sources: the part of the run spent reading the answers, outside the requests (custom.ts timeReading). */
+  parse_ms?: number;
   events_returned?: number;
   error?: string;
   /** Rows of the answer not admitted for an unusable id or origin time (admit.ts admitRow) or left out for being over

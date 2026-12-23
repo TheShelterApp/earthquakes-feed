@@ -2,7 +2,7 @@ import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, SWEEP_EPOCH, dataPaths } from './config.js';
+import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
 import { HISTORY_FILE_WARN_BYTES, appendObservations, eventDayKey, loadState, saveEventMap, saveMeta } from './bitemporal.js';
 import { liveFloor } from './event-map-store.js';
 import { onboardStep } from './onboard.js';
@@ -345,6 +345,8 @@ async function main(): Promise<void> {
   };
   const sweepsFailed = sweepRuns.filter((r) => !r.complete).map((r) => r.key);
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
+  const slow = Object.fromEntries(outcomes.filter((o) => (o.status.parse_ms ?? 0) > PARSE_WARN_MS).map((o) => [o.provider, o.status.parse_ms]));
+  if (Object.keys(slow).length) console.warn(`::warning::aggregate: reading the answer took over ${PARSE_WARN_MS} ms: ${JSON.stringify(slow)}`);
   // Rows not admitted (src/admit.ts) or left out for a parser's size limit (src/custom.ts), and `fields` members removed
   // from admitted rows: never silent.
   const fetches = [...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))];

@@ -2,10 +2,9 @@
 
 ## Reporting a vulnerability
 
-Please report security issues privately via GitHub Security Advisories
-("Report a vulnerability" on the Security tab) or email
-**security@earthquakes-feed.theshelter.app**. Do not open a public issue for
-undisclosed vulnerabilities. We aim to acknowledge within **2 business days**.
+Please report security issues privately: email **security@theshelter.app**, or use
+"Report a vulnerability" on the repository's Security tab when GitHub shows it.
+Do not open a public issue for undisclosed vulnerabilities. We aim to acknowledge within **2 business days**.
 
 ## DMCA / copyright
 

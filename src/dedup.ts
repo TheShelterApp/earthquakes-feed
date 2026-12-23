@@ -64,7 +64,7 @@ import { isCoordinateless } from './quality.js';
 import { rowLicense } from './row-license.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
 import { deterministicFeedId } from './ulid.js';
-import { catalogueIdOf, catalogueOf, comcatIdOf, knownAliasIdsOf, minOf, mirrorKeys, nativeIdOfComcat, sameCatalogueEvent, statusRank } from './util.js';
+import { catalogueIdOf, catalogueOf, comcatIdOf, isoFromMs, knownAliasIdsOf, minOf, mirrorKeys, nativeIdOfComcat, sameCatalogueEvent, statusRank } from './util.js';
 
 const REVIEWED_DT_HARD_MS = 30_000;
 /** How far lateTwin looks for the event a late report duplicates: the widest identity window. */
@@ -203,6 +203,29 @@ interface ReviewedTwinIndex {
   memo: WeakMap<RawObs, string | null>;
 }
 
+/** Where a heal stopped at its time limit: the last event it looked at, by the pass's order (event time, then feed id), so
+ *  the next heal finds its place even when that event has folded, moved or left the window since. */
+export interface HealPosition {
+  feed_id: string;
+  event_time: string;
+}
+
+/** A heal's time limit (config HEAL_TIME_LIMIT_MS): `ms` from its start by `now`, and where to start (`after`). */
+export interface HealLimit {
+  ms: number;
+  now: () => number;
+  after: HealPosition | null;
+}
+
+/** What a fold pass did: the folds in order, the live survivors, whether it stopped before its end, and where when its
+ *  time limit stopped it. */
+export interface FoldResult {
+  merges: MergeRecord[];
+  survivors: EventNode[];
+  capped: boolean;
+  stoppedAt: HealPosition | null;
+}
+
 /** One op:merge — `loser` folded into `survivor` because of `reason`. */
 export interface MergeRecord {
   survivor: EventNode;
@@ -267,8 +290,13 @@ export class Resolver {
    *  density only and never fold. Neither is ever a heal's starting node, a rehome's source or a rehome's home. */
   private readonly pinned: ReadonlySet<string>;
   private readonly frozen: ReadonlySet<string>;
-  /** When set (src/remerge.ts only, MAX_PAIR_DT_MS), mergeableNeighbours skips a candidate whose rows' origin times are
-   *  all more than this far from the node's (no gate can pass beyond the widest pair-time window). */
+  /** The most rows of one provider an event holds (aggregate only, config MAX_PROVIDER_ROWS_PER_EVENT); Infinity: no
+   *  limit. */
+  private readonly maxProviderRows: number;
+  /** The reports (`provider:id`) not stored because their event holds maxProviderRows rows of their provider. */
+  readonly rowsHeld = new Set<string>();
+  /** When set (MAX_PAIR_DT_MS; aggregate and src/remerge.ts), mergeableNeighbours skips a candidate whose rows' origin
+   *  times are all more than this far from the node's (no gate can pass beyond the widest pair-time window). */
   private readonly pairPrefilterMs: number | null;
   /** With pairPrefilterMs: per grid cell, its live events' origin-time ranges sorted by their start, rebuilt when the
    *  geo index or any event's solution changed since (geoVersion), so mergeableNeighbours reads only the events of a
@@ -298,6 +326,7 @@ export class Resolver {
       pinned?: ReadonlySet<string>;
       frozen?: ReadonlySet<string>;
       pairPrefilterMs?: number;
+      maxProviderRows?: number;
       rules?: IdentityRules;
       densityAt?: (lat: number, lon: number, atMs: number) => boolean;
       /** The time stored update stamps are judged at (admit.ts usableStamp), `nowMs` when not given. A caller whose
@@ -311,6 +340,7 @@ export class Resolver {
     this.pinned = opts.pinned ?? new Set();
     this.frozen = opts.frozen ?? new Set();
     this.pairPrefilterMs = opts.pairPrefilterMs ?? null;
+    this.maxProviderRows = opts.maxProviderRows ?? Infinity;
     // Backfill passes hotFloorMs=0 to index events by event-time window (not wall-clock
     // recency), so historical reports dedup against the transient partition index (C2).
     this.hotFloor = opts.hotFloorMs ?? nowMs - HOT_WINDOW_DAYS * 86_400_000;
@@ -690,8 +720,10 @@ export class Resolver {
    *  (round 15): every id a ComCat event lists is that one event, so Utah's uu80158431 and NEIC's us6000tzcn, both
    *  listed by Nevada's nn00925220, are one quake although neither lists the other. A provider is its catalogue here too
    *  (config CATALOGUE_MIRRORS): RESIF's row in one node and RéNaSS's row of another id in the other block the fold, and
-   *  AusPass's `smi:local/<id>` against GA's `<id>` is one id (util.ts sameCatalogueEvent, round 20). */
+   *  AusPass's `smi:local/<id>` against GA's `<id>` is one id (util.ts sameCatalogueEvent, round 20). Two events whose
+   *  rows together pass maxProviderRows stay apart as well (foldOverfills). */
   private nodesDistinct(a: EventNode, b: EventNode): boolean {
+    if (this.foldOverfills(a, b)) return true;
     const comcatNamed = (n: EventNode): Set<string> => new Set(n.provenance.flatMap((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields)));
     let namedA: Set<string> | null = null;
     let namedB: Set<string> | null = null;
@@ -708,6 +740,19 @@ export class Resolver {
       }
     }
     return false;
+  }
+
+  /** Whether `node` holds as many rows of `provider` as an event may (maxProviderRows). */
+  private isFull(node: EventNode, provider: string): boolean {
+    if (node.provenance.length < this.maxProviderRows) return false;
+    return node.provenance.filter((r) => r.provider === provider).length >= this.maxProviderRows;
+  }
+
+  /** Whether folding two events would give one more than maxProviderRows rows of a provider both hold. */
+  private foldOverfills(a: EventNode, b: EventNode): boolean {
+    if (a.provenance.length + b.provenance.length <= this.maxProviderRows) return false;
+    const shared = Resolver.providersOf(a).filter((p) => b.provenance.some((r) => r.provider === p));
+    return shared.some((p) => new Set([...a.provenance, ...b.provenance].filter((r) => r.provider === p).map(rowKey)).size > this.maxProviderRows);
   }
 
   /** Epoch 2: `row`, an ISC row, is ISC's copy (iscCopy) of a row of one of `nodes`. Such a row is that agency's
@@ -1712,7 +1757,9 @@ export class Resolver {
     return best;
   }
 
-  /** `fold` false skips the fold passes after a change (correctReport; the caller folds afterwards). */
+  /** `fold` false skips the fold passes after a change (correctReport; the caller folds afterwards). A report whose row
+   *  is not in its event yet, while the event holds maxProviderRows rows of its provider, changes nothing and mints
+   *  nothing (rowsHeld). */
   private applyIngest(fid: string, raw: RawObs, ingestTime: string, fold = true): IngestResult {
     const key = `${raw.provider}:${raw.providerEventId}`;
     let node = this.resolveLive(fid);
@@ -1763,9 +1810,14 @@ export class Resolver {
     const hadAlias = node.aliases.includes(key);
     const needsComcatAlias = comcatKey != null && !node.aliases.includes(comcatKey);
     const idx = node.provenance.findIndex((r) => r.provider === raw.provider && r.nativeId === raw.providerEventId);
+    if (idx < 0 && this.isFull(node, raw.provider)) {
+      this.rowsHeld.add(key);
+      return { node, changed: false, revision: node.revision, merges: [] };
+    }
     let structural = false;
     let rowRevised = false;
     if (idx < 0) {
+      this.rowsHeld.delete(key);
       node.provenance.push(this.makeRow(raw));
       structural = true;
     } else if (Resolver.solutionEqual(node.provenance[idx]!, raw)) {
@@ -1842,7 +1894,8 @@ export class Resolver {
     const others = node.provenance.filter((_, i) => i !== idx);
     if (!others.length || others.some((r) => Resolver.authoredCopy(raw, r))) return null;
     const home = this.copyHome(raw, node);
-    if (!home) return null;
+    // A full event takes no further row, so the copy stays where it is stored.
+    if (!home || this.isFull(home.node, raw.provider)) return null;
     const key = `${raw.provider}:${raw.providerEventId}`;
     const old = rowAsReport(stored);
     const copied = home.row;
@@ -1875,7 +1928,7 @@ export class Resolver {
     if (!others.length || !others.every((r) => Math.abs(r.eventTimeMs - raw.eventTimeMs) > EMSC_STRANDED_MIN_DT_MS)) return null;
     if (others.some((r) => this.sameQuakeRow(raw, r) || this.sameQuakeRow(rowAsReport(r), stored))) return null;
     const home = this.repointHome(raw, node);
-    if (!home || !home.provenance.some((r) => this.sameQuakeRow(raw, r))) return null;
+    if (!home || this.isFull(home, raw.provider) || !home.provenance.some((r) => this.sameQuakeRow(raw, r))) return null;
     const key = `${raw.provider}:${raw.providerEventId}`;
     const old = rowAsReport(stored);
     node.aliases = node.aliases.filter((a) => a !== key);
@@ -2652,9 +2705,10 @@ export class Resolver {
    *  survivors whose revision moved, in event-time order. A no-op when merge=false. Since FEED-6 the same pass runs
    *  every run as the regular heal, with `maxFolds` (config HEAL_MAX_FOLDS_PER_RUN): once that many folds are made
    *  no further node is visited (a chain already started may add up to MERGE_MAX_ROUNDS − 1 more) and `capped` is
-   *  set; the next run goes on from what is left. */
-  heal(ingestTime: string, maxFolds = Infinity): { merges: MergeRecord[]; survivors: EventNode[]; capped: boolean } {
-    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds);
+   *  set; the next run goes on from what is left. With `limit` it also stops before the first event past its time limit
+   *  (`capped`, and `stoppedAt` for the next run's `limit.after`). */
+  heal(ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
+    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds, limit);
   }
 
   /** The heal's pass over the live events behind `feedIds` only (each id followed to its live survivor): the
@@ -2687,26 +2741,43 @@ export class Resolver {
 
   /** mergeAround over the nodes `pick` returns, in event-time order (then feed id), in passes until one folds
    *  nothing: a node visited before its mutual partner formed (that partner was still paired with a better match)
-   *  gets another look. Bounded. */
-  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity): { merges: MergeRecord[]; survivors: EventNode[]; capped: boolean } {
+   *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. */
+  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
     const merges: MergeRecord[] = [];
-    if (!this.mergePass) return { merges, survivors: [], capped: false };
+    if (!this.mergePass) return { merges, survivors: [], capped: false, stoppedAt: null };
+    const deadline = limit ? limit.now() + limit.ms : Infinity;
+    const after = limit?.after ? { id: limit.after.feed_id, ms: Date.parse(limit.after.event_time) } : null;
     const byTimeThenId = (a: EventNode, b: EventNode): number =>
       a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0);
+    const ordered = (nodes: EventNode[]): EventNode[] => {
+      nodes.sort(byTimeThenId);
+      const from = after ? nodes.findIndex((n) => n.eventTimeMs > after.ms || (n.eventTimeMs === after.ms && n.feedId > after.id)) : 0;
+      return from > 0 ? [...nodes.slice(from), ...nodes.slice(0, from)] : nodes;
+    };
     let capped = false;
+    let stoppedAt: HealPosition | null = null;
+    let last: HealPosition | null = limit?.after ?? null;
     for (let pass = 0; pass < HEAL_MAX_PASSES && !capped; pass++) {
       const before = merges.length;
-      for (const node of pick().sort(byTimeThenId)) {
+      for (const node of ordered(pick())) {
         if (merges.length >= maxFolds) {
           capped = true;
           break;
+        }
+        if (limit) {
+          if (limit.now() >= deadline) {
+            capped = true;
+            stoppedAt = last;
+            break;
+          }
+          last = { feed_id: node.feedId, event_time: isoFromMs(node.eventTimeMs) };
         }
         if (node.state === 'live') this.mergeAround(this.foldComcatTwins(node, ingestTime, merges, true), ingestTime, merges);
       }
       if (merges.length === before) break;
     }
     const survivors = [...new Set(merges.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
-    return { merges, survivors, capped };
+    return { merges, survivors, capped, stoppedAt };
   }
 
   /** Survivor = most providers → higher status → richer chosen solution → lower priority

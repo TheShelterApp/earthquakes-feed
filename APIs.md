@@ -612,7 +612,10 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 (`op:merge` lines), `bad_coords_dropped`, `rows_rejected` (rows dropped for an unusable id or origin time,
 see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
 `fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
-source's `providers.<id>` entry or sweep outcome when they are not zero), a custom source's `providers.<id>.parse_ms`
+source's `providers.<id>` entry or sweep outcome when they are not zero), `row_cap` (rows of live answers left out over
+their source's row cap; also on the source's `providers.<id>` entry when it is not zero) and `rows_held` (rows not stored
+because their event holds the most rows of one source), both 0 on a usual day (see *What a source may answer*), a custom
+source's `providers.<id>.parse_ms`
 (the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
 warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
@@ -1131,8 +1134,9 @@ follows (a new revision and its own `op:merge` line). Folds happen only in the a
 (the one that writes the observation log — never in backfill or new-source onboarding) and
 only for events within 7 days of their origin time (the hot window). Since FEED-6 (2026-10)
 every aggregate run also runs that merge pass over every live event of the hot window, at most
-100 folds a run (the rest fold in the next runs; status `heal_merged`, and `heal_capped` when a
-run stopped at the cap): its folds are ordinary `op:merge` lines, and each survivor gets one
+100 folds and 45 seconds a run (the rest fold in the next runs; status `heal_merged`, and
+`heal_capped` when a run stopped at either limit; a run stopped by the time limit records the event it
+stopped at in `knowledge/index/heal-position.json`, and the next one goes on after it): its folds are ordinary `op:merge` lines, and each survivor gets one
 `op:correction` line carrying its new revision, `reason` "heal: absorbed …". So events the feed
 split before a rule change, or that no later report touched, fold within a run or two while
 inside those 7 days, and stay split once older; a run with nothing to fold writes nothing, and
@@ -1418,6 +1422,14 @@ request like any other error; the other sources go on.
   without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
   data rows fail the request.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
+- **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
+  time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
+  has one. The rest count in `row_cap`: they withdraw nothing and do not move the source's watermark. The largest answer
+  between 2026-11-01 and 12-20 had 2,503 rows (AEC).
+- **Rows of one source in one event:** 16 on the live path. A report under a new id that would be one more is not stored
+  and mints no event (`rows_held`; it is looked at again when the source lists it again), a row already stored is revised
+  as usual, and two events whose rows together would pass the limit do not fold. The largest count in the published days
+  of 2026-08-01 to 12-10 is 4. Backfill, onboarding, deep history and the re-merge have no such limit.
 - **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
   attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move

@@ -4,6 +4,7 @@
  *
  * Usage:
  *   npx tsx scripts/replay-dedup.ts --logs <lines.ndjson>... [--baseline <dedup.ts>] [--heal] [--out <report.md>]
+ *   npx tsx scripts/replay-dedup.ts --logs <lines.ndjson>... --live [--from <iso>] [--out <change log prefix>]
  *
  * Input: observation-log lines (op observe / tombstone), e.g. exported from the data branch:
  *   for h in $(git ls-tree --name-only origin/data:knowledge/observations/ingest=2026/09/25); do
@@ -19,17 +20,26 @@
  * each replay, so the report also shows what it would fold on top of the replayed state.
  * op:merge / op:correction lines are not replayed: the rules under test make their own folds.
  *
+ * --live replays the lines run by run as aggregate does (a new Resolver at each ingest time over the hot window, the
+ * run's reports, then the feed-side steps with the regular heal), once with aggregate's LIVE_RESOLVER_OPTIONS and once
+ * with none, and compares the change lines the two write, from the first run at or after --from on: they must be the
+ * same bytes (exit 1 when they are not). --out writes both change logs (<prefix>.live.ndjson, <prefix>.plain.ndjson).
+ *
  * The report lists: node counts, every logged group the new rules fold together (with each
  * member's solution, its distance / Δt to the survivor and whether it joined at first sight
  * or through op:merge), every logged group the new rules split, and every pair of live
  * M ≥ 5.5 events within 50 km / 60 s that did NOT fold, with the gate that kept them apart.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS } from '../src/config.js';
 import { REHOMED_REASON_PREFIX, Resolver } from '../src/dedup.js';
 import { haversineKm } from '../src/geo.js';
-import { observationToRaw } from '../src/oplog.js';
+import { runFeedSideSteps } from '../src/heal.js';
+import { LogBuffer, observationToRaw } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
 import type { EventNode, Observation } from '../src/types.js';
 import { isoFromMs } from '../src/util.js';
@@ -62,6 +72,10 @@ const lines: Observation[] = logFiles
   .filter((l) => l.trim())
   .map((l) => JSON.parse(l) as Observation)
   .sort((a, b) => a.seq - b.seq);
+if (args.includes('--live')) {
+  compareLiveOptions();
+  process.exit();
+}
 const key = (o: { provider: string; provider_event_id: string }): string => `${o.provider}:${o.provider_event_id}`;
 const registryPath = resolve(new URL('../providers/registry.json', import.meta.url).pathname);
 const registry = loadRegistry(registryPath);
@@ -69,6 +83,53 @@ const prio = priorityMap(registry);
 const cfg = configMap(registry);
 const lastIngestMs = lines.reduce((m, o) => Math.max(m, Date.parse(o.ingest_time)), -Infinity);
 const nowMs = lastIngestMs + 3600_000;
+
+/** --live: the change lines of a run-by-run replay with aggregate's Resolver options against those without. */
+function compareLiveOptions(): void {
+  const providers = loadRegistry(resolve(new URL('../providers/registry.json', import.meta.url).pathname));
+  const from = opt('--from') ?? '';
+  const runs = new Map<string, Observation[]>();
+  for (const o of lines) (runs.get(o.ingest_time) ?? runs.set(o.ingest_time, []).get(o.ingest_time)!).push(o);
+  const results = (['live', 'plain'] as const).map((name) => {
+    const map = new Map<string, EventNode>();
+    const scratch = mkdtempSync(join(tmpdir(), 'replay-live-'));
+    const changeLog: string[] = [];
+    let seq = 0;
+    let held = 0;
+    let folds = 0;
+    const started = performance.now();
+    for (const [at, reports] of runs) {
+      const nowMs = Date.parse(at);
+      // aggregate loads the last LIVE_INDEX_DAYS of events.
+      for (const [id, n] of map) if (n.eventTimeMs < nowMs - LIVE_INDEX_DAYS * 86_400_000) map.delete(id);
+      const resolver = new Resolver(map, priorityMap(providers), configMap(providers), nowMs, name === 'live' ? LIVE_RESOLVER_OPTIONS : {});
+      const log = new LogBuffer(seq, at);
+      for (const o of reports) {
+        const raw = observationToRaw(o);
+        if (o.op === 'observe') log.recordIngest(raw, resolver.ingest(raw, at));
+        else if (o.op === 'tombstone' && !o.reason?.startsWith(REHOMED_REASON_PREFIX)) {
+          const r = resolver.tombstoneProvider(raw, at);
+          if (r?.changed) log.record(raw, r, 'tombstone', o.reason);
+        }
+      }
+      // A clock that stands still: the comparison must not depend on the heal's time limit.
+      runFeedSideSteps(scratch, resolver, log, { healDue: false, loadDays: LIVE_INDEX_DAYS, ingestTime: at, now: () => 0 });
+      seq = log.seq;
+      held += resolver.rowsHeld.size;
+      folds += log.merged;
+      if (at >= from) for (const l of log.lines) changeLog.push(JSON.stringify(l));
+    }
+    rmSync(scratch, { recursive: true, force: true });
+    const text = changeLog.join('\n') + '\n';
+    if (opt('--out')) writeFileSync(`${opt('--out')}.${name}.ndjson`, text);
+    const sha256 = createHash('sha256').update(text).digest('hex');
+    console.log(`${name}: ${runs.size} runs, ${changeLog.length} change lines (${folds} op:merge in all), rows held ${held}, sha256 ${sha256}, ${((performance.now() - started) / 1000).toFixed(0)} s`);
+    return sha256;
+  });
+  const same = results[0] === results[1];
+  console.log(same ? 'byte-identical change logs' : 'the change logs DIFFER');
+  process.exitCode = same ? 0 : 1;
+}
 
 interface Run {
   map: Map<string, EventNode>;

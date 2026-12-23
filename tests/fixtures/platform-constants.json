@@ -2,8 +2,8 @@
   "about": "The alerts-gateway constants the health evaluators mirror (scripts/alerts-watchdog.mjs, the alerts:budget caps of scripts/lib/findings.mjs), as read from the platform repository. tests/platform-constants.test.ts checks the mirrors against this snapshot on every run, and this snapshot against a platform checkout when one is at hand. When the gateway changes one of them: update the mirror, then this file (value, commit, readOn).",
   "platform": {
     "repository": "gitlab.com/the-shelter/platform",
-    "commit": "83152f8f70f6ad9220adf2aa311f8971ffc372e9",
-    "readOn": "2026-10-22",
+    "commit": "9592a24f73f96c369c33632004d9df4c9a7aaf19",
+    "readOn": "2026-12-23",
     "root": "services/alerts-gateway/src"
   },
   "constants": {
@@ -27,7 +27,7 @@
     },
     "freeTier": {
       "source": "status/budget.ts FREE_TIER",
-      "value": { "doRequestsPerDay": 100000, "d1ReadsPerDay": 5000000, "doRowsReadPerDay": 5000000, "doRowsWrittenPerDay": 100000, "doGbSecPerDay": 13000 }
+      "value": { "doRequestsPerDay": 90000, "d1ReadsPerDay": 3000000, "d1WritesPerDay": 20000, "doRowsReadPerDay": 4900000, "doRowsWrittenPerDay": 90000, "doGbSecPerDay": 12500 }
     }
   }
 }

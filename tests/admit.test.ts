@@ -148,6 +148,59 @@ test('admitRow: an oversized field is removed and counted, the rest and the iden
   assert.deepEqual([capped.fields['ids'], capped.fields['auth']], ['i'.repeat(500), 'EMSC']);
 });
 
+test('admitRow: an id is well-formed text on one line, and aliases follow the same rule', () => {
+  for (const providerEventId of ['a\ud800', '\udc00b', 'a\u2028b', 'a\u2029b', 'a\u0085b', 'a\r\nb']) {
+    assert.equal(admitRow(raw({ providerEventId }), NOW), null, JSON.stringify(providerEventId));
+  }
+  for (const providerEventId of ['a\u{1F30D}', 'smi:local/ga2026##[x]', 'é 1']) assert.ok(admitRow(raw({ providerEventId }), NOW), providerEventId);
+  const aliases = ['usgs:a\u2028b', 'usgs:a\ud800', 'usgs:ok'];
+  assert.deepEqual(admitRow(raw({ knownAliasIds: aliases }), NOW)!.knownAliasIds, ['usgs:ok']);
+});
+
+test('admitRow: each run of control characters and line separators in status, magType and place is one space', () => {
+  const text = 'a\u2028\r\n\u2029b';
+  const out = admitRow(raw({ status: text, magType: text, place: `${text}\u2028` }), NOW)!;
+  assert.deepEqual([out.status, out.magType, out.place], ['a b', 'a b', 'a b']);
+});
+
+test('fetch layer: a report whose id is not well-formed text or has a line break is not admitted and is counted', async () => {
+  const body = geoJson(geoFeature('ok', {}), geoFeature('a\ud800b', {}, 30), geoFeature('a\nb', {}, 40), geoFeature('a\u2028b', {}, 50));
+  const live = await fetchProvider(cfg('usgs'), NOW, answering(body));
+  assert.deepEqual([live.status.ok, live.status.events_returned, live.status.rows_rejected], [true, 1, 3], live.status.error);
+  assert.deepEqual(live.obs.map((o) => o.providerEventId), ['ok']);
+});
+
+test('a numeric magType and a text column nst=1.5 give a line and a feature the schemas accept', async () => {
+  const geo = await fetchProvider(cfg('usgs'), NOW, answering(geoJson(geoFeature('m', { magType: 5, status: 1, place: 7 }))));
+  assert.deepEqual([geo.obs[0]!.magType, geo.obs[0]!.status, geo.obs[0]!.place], [null, null, null]);
+  const text = `#EventID|Time|Latitude|Longitude|Depth/km|MagType|Magnitude|EventLocationName|nst\ngfz1|${ORIGIN_ISO}|10|100|10|mb|4.5|Somewhere|1.5\n`;
+  const fdsn = await fetchProvider(cfg('geofon'), NOW, answering(text));
+  assert.equal(fdsn.obs[0]!.fields['nst'], '1.5');
+  const nodes = [...publishAndValidate([...geo.obs, ...fdsn.obs]).values()];
+  assert.equal(nodes.length, 2);
+  for (const node of nodes) assert.equal((nodeToFeature(node) as { properties: { nst: unknown } }).properties.nst, null);
+});
+
+test('published values keep their types from the chosen row and from a row that only fills gaps', () => {
+  const wrong = { tsunami: 0.5, url: true, region: 7, code: 5 };
+  const published = (rows: RawObs[]): Record<string, unknown> => {
+    const [node, more] = [...publishAndValidate(rows).values()];
+    assert.equal(more, undefined, 'one event');
+    return (nodeToFeature(node!) as { properties: Record<string, unknown> }).properties;
+  };
+  const usgs = (fields: Record<string, unknown>): RawObs => raw({ providerEventId: 'u1', fields });
+  const ipma = (fields: Record<string, unknown>): RawObs => raw({ provider: 'ipma', providerEventId: 'p1', fields });
+  for (const rows of [[usgs(wrong)], [usgs({}), ipma(wrong)]]) {
+    const properties = published(rows);
+    // As none: `tsunami` is then its default 0. A number under a text key is written out (APIs.md).
+    assert.deepEqual([properties['tsunami'], properties['url'], properties['region'], properties['code']], [0, null, '7', '5']);
+  }
+});
+
+test('the parsers cast no source value to a string', () => {
+  for (const file of ['../src/fdsn.ts', '../src/custom.ts']) assert.doesNotMatch(readFileSync(here(file), 'utf8'), /\bas\s+string\b/, file);
+});
+
 test('admitRows: totals of the rows not admitted and of the fields removed from the others', () => {
   const out = admitRows([raw({ fields: { a: HUGE, b: HUGE } }), raw({ providerEventId: 'i'.repeat(129), fields: { a: HUGE } })], NOW);
   assert.deepEqual([out.rows.length, out.rejected, out.fieldsDropped], [1, 1, 2]);

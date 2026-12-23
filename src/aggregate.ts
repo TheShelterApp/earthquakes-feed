@@ -347,8 +347,8 @@ async function main(): Promise<void> {
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
   const slow = Object.fromEntries(outcomes.filter((o) => (o.status.parse_ms ?? 0) > PARSE_WARN_MS).map((o) => [o.provider, o.status.parse_ms]));
   if (Object.keys(slow).length) console.warn(`::warning::aggregate: reading the answer took over ${PARSE_WARN_MS} ms: ${JSON.stringify(slow)}`);
-  // Rows not admitted (src/admit.ts) or left out for a parser's size limit (src/custom.ts), and `fields` members removed
-  // from admitted rows: never silent.
+  // Rows not admitted (src/admit.ts) or left out for a parser's size limit (src/custom.ts), and `fields` members left out
+  // for a limit (ProviderStatus.fields_dropped): never silent.
   const fetches = [...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))];
   const rejected = admissionTotals(fetches, 'rows_rejected');
   if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable id or origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);

@@ -10,12 +10,12 @@
  */
 import { clip } from './scan.js';
 import type { Extra, ProviderStatus, RawObs } from './types.js';
-import { inTimeWindow, isRecord } from './util.js';
+import { FLATTEN_LIMITS, IDENTITY_FIELDS, inTimeWindow, isRecord } from './util.js';
 import { WATERMARK_SKEW_MS } from './watermark.js';
 
 /** What one admitted report may hold. Lengths are in characters, sizes (`*Bytes`) in UTF-8 bytes. */
 export const ROW_LIMITS = {
-  /** `providerEventId`: a longer one, an empty one or one with a control character drops the report. */
+  /** `providerEventId`: a longer one, an empty one or one that is not printable text (UNPRINTABLE) drops the report. */
   idChars: 128,
   /** `status` and `magType`: a longer one is read as none. */
   statusChars: 64,
@@ -27,7 +27,7 @@ export const ROW_LIMITS = {
   aliasChars: 192,
   /** `fields`: members, the length of a name, one string value, and the whole map written as JSON. */
   fields: 64,
-  fieldNameChars: 96,
+  fieldNameChars: FLATTEN_LIMITS.nameChars,
   fieldBytes: 16 * 1024,
   fieldMapBytes: 24 * 1024,
 } as const;
@@ -36,17 +36,17 @@ export const ROW_LIMITS = {
 export const MAG_RANGE: readonly [number, number] = [-5, 11];
 export const DEPTH_KM_RANGE: readonly [number, number] = [-15, 1_000];
 
-/** The members of `fields` that identity rules read (knownAliasIdsOf, copyOfProvider) or that name a report: over the
- *  map's limits they are removed last. */
-const IDENTITY_FIELDS: ReadonlySet<string> = new Set(['ids', 'auth', 'Author', 'unid', 'source_id']);
+/** Control characters, line and paragraph separators. */
+const BREAK = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const BREAKS = /[\p{Cc}\p{Zl}\p{Zp}]+/gu;
+/** What no id may hold: the BREAK characters, and a surrogate without its pair (text that is not well-formed). */
+const UNPRINTABLE = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u;
 
-const CONTROL = /\p{Cc}/u;
-const CONTROLS = /\p{Cc}+/gu;
-
-/** A string value on one line (control characters become a space); null for any other type. */
+/** A string value on one line (each run of control characters and line separators becomes a space); null for any other
+ *  type. */
 function lineOf(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  return CONTROL.test(v) ? v.replace(CONTROLS, ' ').trim() || null : v;
+  return BREAK.test(v) ? v.replace(BREAKS, ' ').trim() || null : v;
 }
 
 function labelOf(v: unknown, maxChars: number): string | null {
@@ -82,7 +82,7 @@ export function latestIngestMs(nodes: Iterable<{ lastIngestTime: string }>, floo
 function aliasesOf(list: unknown): string[] {
   if (!Array.isArray(list)) return [];
   const kept = (list as unknown[])
-    .filter((a): a is string => typeof a === 'string' && a !== '' && a.length <= ROW_LIMITS.aliasChars && !CONTROL.test(a))
+    .filter((a): a is string => typeof a === 'string' && a !== '' && a.length <= ROW_LIMITS.aliasChars && !UNPRINTABLE.test(a))
     .slice(0, ROW_LIMITS.aliases);
   return kept.length === list.length ? (list as string[]) : kept;
 }
@@ -144,14 +144,15 @@ function fieldsOf(fields: unknown, onDropped: () => void): Extra {
 
 /**
  * The report as the feed may hold it, or null when it cannot be used: the id must be a string of 1 to
- * ROW_LIMITS.idChars characters without control characters, and the origin time a whole number of epoch-ms inside the
- * time window (util.ts inTimeWindow). The report passed in is not changed; one that needs no change comes back as the
- * same object. `onFieldDropped` is told of each member removed from `fields`. `nowMs` is the current time, not the end
- * of the window a query asked for. Position is judged later, by the ingest screens (quality.ts).
+ * ROW_LIMITS.idChars characters of well-formed text without control characters or line separators (UNPRINTABLE), and
+ * the origin time a whole number of epoch-ms inside the time window (util.ts inTimeWindow). The report passed in is not
+ * changed; one that needs no change comes back as the same object. `onFieldDropped` is told of each member removed from
+ * `fields`. `nowMs` is the current time, not the end of the window a query asked for. Position is judged later, by the
+ * ingest screens (quality.ts).
  */
 export function admitRow(raw: RawObs, nowMs: number, onFieldDropped: () => void = () => {}): RawObs | null {
   const id: unknown = raw.providerEventId;
-  if (typeof id !== 'string' || !id || id.length > ROW_LIMITS.idChars || CONTROL.test(id)) return null;
+  if (typeof id !== 'string' || !id || id.length > ROW_LIMITS.idChars || UNPRINTABLE.test(id)) return null;
   if (!Number.isInteger(raw.eventTimeMs) || !inTimeWindow(raw.eventTimeMs)) return null;
   const updated = raw.providerUpdatedMs;
   const stamp = usableStamp(updated, nowMs);

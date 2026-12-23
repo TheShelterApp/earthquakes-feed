@@ -92,7 +92,7 @@ async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams,
     const { rows: obs, rejected, fieldsDropped } = admitRows(parsed, nowMs);
     return {
       obs,
-      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length, ...admissionFields(rejected, fieldsDropped) },
+      status: { ok: true, http_status: res.status, latency_ms: res.latencyMs, events_returned: obs.length, ...admissionFields(rejected, fieldsDropped + (stats.fieldsDropped ?? 0)) },
       // EMSC's empty array elements (src/fdsn.ts) take places on the page too.
       overflow: !p.noLimit && Math.max(parsed.length, stats.rows + (stats.emptySlots ?? 0)) >= FETCH_LIMIT,
       rows: stats.rows,

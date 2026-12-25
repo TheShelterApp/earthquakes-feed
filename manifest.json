@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "generated": 1798156624034,
-  "generated_iso": "2026-12-24T23:57:04.034Z",
-  "head_seq": 416766,
-  "event_count": 50245,
+  "generated": 1798156923527,
+  "generated_iso": "2026-12-25T00:02:03.527Z",
+  "head_seq": 416773,
+  "event_count": 49175,
   "freshness": {
     "expected_interval_seconds": 300,
     "stale_after_seconds": 1800
@@ -15,22 +15,22 @@
     "all_hour": {
       "path": "v1/all_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_hour.geojson",
-      "count": 43
+      "count": 42
     },
     "1.0_hour": {
       "path": "v1/1.0_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_hour.geojson",
-      "count": 36
+      "count": 35
     },
     "2.5_hour": {
       "path": "v1/2.5_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/2.5_hour.geojson",
-      "count": 5
+      "count": 4
     },
     "4.5_hour": {
       "path": "v1/4.5_hour.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/4.5_hour.geojson",
-      "count": 1
+      "count": 0
     },
     "significant_hour": {
       "path": "v1/significant_hour.geojson",
@@ -40,17 +40,17 @@
     "all_day": {
       "path": "v1/all_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_day.geojson",
-      "count": 913
+      "count": 912
     },
     "1.0_day": {
       "path": "v1/1.0_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_day.geojson",
-      "count": 789
+      "count": 788
     },
     "2.5_day": {
       "path": "v1/2.5_day.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/2.5_day.geojson",
-      "count": 237
+      "count": 236
     },
     "4.5_day": {
       "path": "v1/4.5_day.geojson",
@@ -65,7 +65,7 @@
     "all_week": {
       "path": "v1/all_week.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_week.geojson",
-      "count": 7934
+      "count": 7933
     },
     "1.0_week": {
       "path": "v1/1.0_week.geojson",
@@ -90,17 +90,17 @@
     "all_month": {
       "path": "v1/all_month.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/all_month.geojson",
-      "count": 9295
+      "count": 9293
     },
     "1.0_month": {
       "path": "v1/1.0_month.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/1.0_month.geojson",
-      "count": 9295
+      "count": 9293
     },
     "2.5_month": {
       "path": "v1/2.5_month.geojson",
       "url": "https://earthquakes-feed.theshelter.app/v1/2.5_month.geojson",
-      "count": 9295
+      "count": 9293
     },
     "4.5_month": {
       "path": "v1/4.5_month.geojson",
@@ -1118,7 +1118,6 @@
       "date": "2026-11-09",
       "path": "events/2026/11/09.ndjson",
       "url": "https://cdn.jsdelivr.net/gh/TheShelterApp/earthquakes-feed@data/events/2026/11/09.ndjson",
-      "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-11-09.geojson",
       "count": 1112,
       "bytes": 2468069,
       "min_mag": -1.393211,
@@ -1491,7 +1490,7 @@
     {
       "date": "2026-12-13",
       "path": "events/2026/12/13.ndjson",
-      "url": "https://earthquakes-feed.theshelter.app/events/2026/12/13.ndjson",
+      "url": "https://cdn.jsdelivr.net/gh/TheShelterApp/earthquakes-feed@data/events/2026/12/13.ndjson",
       "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-12-13.geojson",
       "count": 1072,
       "bytes": 2481629,
@@ -1508,7 +1507,7 @@
       "bytes": 2445824,
       "min_mag": -0.88,
       "max_mag": 5.7,
-      "frozen": false
+      "frozen": true
     },
     {
       "date": "2026-12-15",
@@ -1614,8 +1613,8 @@
       "path": "events/2026/12/24.ndjson",
       "url": "https://earthquakes-feed.theshelter.app/events/2026/12/24.ndjson",
       "pages_url": "https://earthquakes-feed.theshelter.app/v1/events/2026-12-24.geojson",
-      "count": 921,
-      "bytes": 1986791,
+      "count": 924,
+      "bytes": 1994359,
       "min_mag": -0.531597,
       "max_mag": 6,
       "frozen": false
@@ -7442,26 +7441,26 @@
   "live": {
     "path": "v1/live/index.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/live/index.json",
-    "head_seq": 416766,
+    "head_seq": 416773,
     "window_days": 8
   },
   "event_detail": {
     "path_template": "v1/detail/{hour}.geojson",
     "url_template": "https://earthquakes-feed.theshelter.app/v1/detail/{hour}.geojson",
-    "first_hour": "2026-11-09T00",
+    "first_hour": "2026-11-10T00",
     "last_hour": "2026-12-25T00"
   },
   "live_month": {
     "path": "v1/live/month.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/live/month.json",
-    "head_seq": 416766,
+    "head_seq": 416773,
     "min_mag": 2.5,
     "window_days": 30
   },
   "stats": {
     "path": "v1/stats/index.json",
     "url": "https://earthquakes-feed.theshelter.app/v1/stats/index.json",
-    "head_seq": 416766,
+    "head_seq": 416773,
     "format": 1
   }
 }

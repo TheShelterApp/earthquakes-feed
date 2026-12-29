@@ -3955,14 +3955,14 @@
       "provider": "usgs",
       "day": "2026-12-04",
       "tag": "remediation-2026",
-      "asset": "raw-usgs-2026-12-04.g2.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-04.g2.ndjson.gz",
-      "sha256": "0d8ebdd1a29feb2cf9f6537a0b61f1254a5aa2d083b59498630424ad80135da0",
-      "bytes": 50455,
-      "rows": 484,
+      "asset": "raw-usgs-2026-12-04.g3.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-04.g3.ndjson.gz",
+      "sha256": "8bac1fdb80bb127a318ede719da1405362f084a6f9ec397f35f34355021c6879",
+      "bytes": 51266,
+      "rows": 490,
       "requests": 4,
       "partial": false,
-      "fetched_at": "2026-12-23T11:51:31.008Z",
+      "fetched_at": "2026-12-29T13:06:46.514Z",
       "reason": "late_usgs"
     },
     {
@@ -4075,6 +4075,20 @@
       "requests": 4,
       "partial": false,
       "fetched_at": "2026-12-27T11:27:40.301Z",
+      "reason": "late_usgs"
+    },
+    {
+      "provider": "usgs",
+      "day": "2026-12-17",
+      "tag": "remediation-2026",
+      "asset": "raw-usgs-2026-12-17.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-17.ndjson.gz",
+      "sha256": "2e1b93a4b4828c6bea328408d446dd2052773a40531bb1bf6862ef9b777ba8cb",
+      "bytes": 34303,
+      "rows": 325,
+      "requests": 4,
+      "partial": false,
+      "fetched_at": "2026-12-29T13:06:46.514Z",
       "reason": "late_usgs"
     }
   ],
@@ -21021,12 +21035,12 @@
     },
     {
       "day": "2026-12-04",
-      "edition": 2,
+      "edition": 3,
       "tag": "remediation-2026",
-      "asset": "events-2026-12-04.e2.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-04.e2.ndjson.gz",
-      "sha256": "8d7e168ebf678650e86d309cc18b1ede511f9f27c8999e3542abfc28b3dc26b4",
-      "bytes": 365863,
+      "asset": "events-2026-12-04.e3.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-04.e3.ndjson.gz",
+      "sha256": "9bc4320d54db8d13f14c9e6bbb87f87bc9ac0d98efc9e241a80e5893e6ceed6a",
+      "bytes": 367938,
       "built_on": {
         "tag": "data",
         "asset": "events/2026/12/04.ndjson",
@@ -21034,7 +21048,7 @@
         "blob": "5a22112dc94ea096094c8469ae4a458381e2bf30"
       },
       "built_from": [
-        "raw-usgs-2026-12-04.g2.ndjson.gz"
+        "raw-usgs-2026-12-04.g3.ndjson.gz"
       ],
       "reason": "late_usgs",
       "context": {
@@ -21051,20 +21065,20 @@
         },
         "2026-12-05": {
           "tag": "remediation-2026",
-          "asset": "events-2026-12-05.e1.ndjson.gz",
-          "sha256": "50224d75a1809bba19843bcf457d9a39e8197f5ad19d3c4261255f671ae93aae"
+          "asset": "events-2026-12-05.e3.ndjson.gz",
+          "sha256": "6f1376cd8b302e7ea6516084dfef4e0737b66125e81f7c4beed2f524a1fd7814"
         }
       },
       "stats": {
         "archived_events": 1192,
-        "events": 1194,
+        "events": 1198,
         "live_before": 1167,
-        "live_after": 1169,
-        "rows": 484,
-        "changed": 34,
-        "unchanged": 450,
+        "live_after": 1173,
+        "rows": 490,
+        "changed": 65,
+        "unchanged": 425,
         "screened": 0,
-        "new_events": 2,
+        "new_events": 6,
         "retired": 0,
         "off_day": 0,
         "neighbour_joins": 0,
@@ -21074,7 +21088,7 @@
         "provider_rows": {
           "usgs": {
             "before": 529,
-            "after": 546
+            "after": 555
           }
         },
         "remerge": {
@@ -21082,9 +21096,10 @@
           "from_edition": 0
         }
       },
-      "built_at": "2026-12-23T11:51:31.008Z",
+      "built_at": "2026-12-29T13:06:46.514Z",
       "superseded": [
-        "events-2026-12-04.e1.ndjson.gz"
+        "events-2026-12-04.e1.ndjson.gz",
+        "events-2026-12-04.e2.ndjson.gz"
       ]
     },
     {
@@ -21621,6 +21636,73 @@
         }
       },
       "built_at": "2026-12-27T11:27:40.301Z"
+    },
+    {
+      "day": "2026-12-17",
+      "edition": 1,
+      "tag": "remediation-2026",
+      "asset": "events-2026-12-17.e1.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-17.e1.ndjson.gz",
+      "sha256": "4d8aec9a3dca83b22af3fe63ed18f40ecaf6a72d69018db1475fe2b5b9b88aa2",
+      "bytes": 341168,
+      "built_on": {
+        "tag": "data",
+        "asset": "events/2026/12/17.ndjson",
+        "sha256": "7cdfdd11fea1e3221023691cab526ad103305f70a306c37451185238a88ec874",
+        "blob": "23d143d0b52cfeee7a76f01d600e48b887e8315b"
+      },
+      "built_from": [
+        "raw-usgs-2026-12-17.ndjson.gz"
+      ],
+      "reason": "late_usgs",
+      "context": {
+        "2026-12-16": {
+          "tag": "data",
+          "asset": "events/2026/12/16.ndjson",
+          "sha256": "4698db1ed8d4df8c25956b171f751119ff424e46be21a5ecc2e68fafa0412e6d",
+          "blob": "227ec6dd1861d7453f0de2309cac5512913a746e"
+        },
+        "2026-12-17": {
+          "tag": "data",
+          "asset": "events/2026/12/17.ndjson",
+          "sha256": "7cdfdd11fea1e3221023691cab526ad103305f70a306c37451185238a88ec874",
+          "blob": "23d143d0b52cfeee7a76f01d600e48b887e8315b"
+        },
+        "2026-12-18": {
+          "tag": "data",
+          "asset": "events/2026/12/18.ndjson",
+          "sha256": "5a92336469b943922a023ac3c08220a0a155b906f31bb2d73011ac52924cf9bf",
+          "blob": "9f4f9172f36ddc83c3fb704cd1556ac19c1fe6d3"
+        }
+      },
+      "stats": {
+        "archived_events": 1166,
+        "events": 1171,
+        "live_before": 1142,
+        "live_after": 1147,
+        "rows": 325,
+        "changed": 35,
+        "unchanged": 290,
+        "screened": 0,
+        "new_events": 5,
+        "retired": 0,
+        "off_day": 0,
+        "neighbour_joins": 0,
+        "afad_retimed": 0,
+        "afad_moved_out": 0,
+        "merged": 0,
+        "provider_rows": {
+          "usgs": {
+            "before": 312,
+            "after": 334
+          }
+        },
+        "remerge": {
+          "epoch": 2,
+          "from_edition": 0
+        }
+      },
+      "built_at": "2026-12-29T13:06:46.514Z"
     }
   ],
   "refill_queue": []

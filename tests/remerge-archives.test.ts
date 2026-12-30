@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
+import { markerText } from '../src/actions-log.js';
 import { type ArchiveEntry, type Archives, makeTarball } from '../src/archive.js';
 import { nodeToFeature } from '../src/bitemporal.js';
 import { Resolver } from '../src/dedup.js';
@@ -288,4 +289,24 @@ test('archive re-merge: a late_usgs edition built on the frozen partition is the
   const b = silently(() => runRemergeArchives(other.ctx(), { max: 1 }));
   assert.match(b.report.blocked.join('\n'), /2024-06: remediation events-2024-06-12\.e1\.ndjson\.gz of 2024-06-12 was built on events\/2024\/06\/12\.ndjson/);
   assert.deepEqual(other.uploads, []);
+});
+
+test('archive re-merge: a block that quotes an asset name is one line in the log and in the marker', { skip: !hasZstd && 'zstd not installed' }, () => {
+  const w = world({ remediationOn: 'other' });
+  w.remediation.editions[0]!.asset = 'events\n::error::x ##[group]y';
+  const printed: string[] = [];
+  const log = console.log;
+  console.log = (l: unknown) => void printed.push(String(l));
+  let blocked: string[];
+  try {
+    blocked = runRemergeArchives(w.ctx(), { max: 1 }).report.blocked;
+  } finally {
+    console.log = log;
+  }
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0]!, /^remerge: 2024-06: remediation events ::error::x ##\u200b\[group\]y /);
+  assert.equal(markerText(blocked), `${blocked[0]}\n`);
+  const lines = printed.join('\n').split('\n');
+  assert.equal(lines.filter((l) => l.includes('::error::x')).length, 1);
+  for (const l of lines) assert.ok(!/^\s*::error/.test(l) && !l.includes('##['), l);
 });

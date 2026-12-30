@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
+import { annotate } from './actions-log.js';
 import { admissionFields } from './admit.js';
 import {
   DELETE_SWEEP_PROVIDERS,
@@ -56,7 +57,7 @@ export function loadSweepCursors(root: string, warn: (msg: string) => void = con
     raw = JSON.parse(readFileSync(f, 'utf8'));
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`not an object: ${JSON.stringify(raw)}`);
   } catch (err) {
-    warn(`::warning title=Sweep cursors::${relative(root, f)} is unreadable (${err instanceof Error ? err.message : String(err)}); read as empty, the sweeps catch up`);
+    warn(annotate('warning', `${relative(root, f)} is unreadable (${err instanceof Error ? err.message : String(err)}); read as empty, the sweeps catch up`, 'Sweep cursors'));
     return {};
   }
   const out: SweepCursors = {};

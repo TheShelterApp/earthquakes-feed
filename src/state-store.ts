@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
+import { logLine } from './actions-log.js';
 
 /**
  * The state store client (storage phase 3; APIs.md "Repository size"): content-addressed blobs that hold the feed's
@@ -1593,7 +1594,7 @@ export function backendFromEnv(
       batchAttempts: opts.policy?.batchAttempts,
       retryBudgetMs: opts.policy?.retryBudgetMs,
       deadlineMs: opts.policy?.deadlineMs ?? null,
-      log: opts.log ?? ((l) => console.log(l)),
+      log: opts.log ?? logLine,
     });
   }
   if (raw.startsWith('fs:') && raw.length > 3) return new FsBackend(raw.slice(3));

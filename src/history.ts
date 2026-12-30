@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { annotate, crashText, logLine, logSafe, markerText } from './actions-log.js';
 import { readArchivedDays, type ArchiveRef } from './archive-io.js';
 import { featureToNode } from './bitemporal.js';
 import { DATA_DIR, REMERGE_EPOCH, REMERGE_INGEST_TIME, dataPaths, envNumber } from './config.js';
@@ -213,7 +214,7 @@ function isolateMonth(ctx: Ctx, skip: Set<string>, what: string, key: string, bo
     skip.add(`${what} ${key}`);
     const line = `history: ${what} ${key} failed: ${e instanceof Error ? e.message : String(e)}; the month is tried again next run, the walk goes on`;
     ctx.report.blocked.push(line);
-    console.log(`::warning::${line}`);
+    console.log(annotate('warning', line));
   }
 }
 const skippedMonths = new WeakMap<Ctx, Set<string>>();
@@ -484,7 +485,7 @@ export async function fetchUnits(ctx: Ctx, maxUnits: number, onMonthComplete?: (
     if (waitUntil > Date.now()) {
       failedSources.add(u.source);
       ctx.report.held.push(`${u.source} until ${new Date(waitUntil).toISOString()}`);
-      console.log(`history: ${u.source} asked not to be asked before ${new Date(waitUntil).toISOString()} (Retry-After); its months wait`);
+      logLine(`history: ${u.source} asked not to be asked before ${new Date(waitUntil).toISOString()} (Retry-After); its months wait`);
       continue;
     }
     const p = ctx.byId.get(u.source)!;
@@ -530,7 +531,7 @@ export async function fetchUnits(ctx: Ctx, maxUnits: number, onMonthComplete?: (
     }
     if (!res.ok && res.budget) {
       ctx.report.budget.push(key);
-      console.log(`history: ${key} not finished within the run's ${ctx.cfg.maxSecondsPerRun} s; asked again next run`);
+      logLine(`history: ${key} not finished within the run's ${ctx.cfg.maxSecondsPerRun} s; asked again next run`);
       break;
     }
     if (!res.ok) {
@@ -546,12 +547,12 @@ export async function fetchUnits(ctx: Ctx, maxUnits: number, onMonthComplete?: (
       if (!failedBefore || n >= MAX_FAILED_UNITS_PER_SOURCE || rateLimited) failedSources.add(u.source);
       const a = (ctx.idx.attempts[key] ??= { failures: 0, since: fetchedAt, last_error: '' });
       a.failures++;
-      a.last_error = res.error.slice(0, 300);
+      a.last_error = logSafe(res.error, 300);
       if (res.retryAfterMs != null) a.not_before = new Date(Date.now() + res.retryAfterMs).toISOString();
       else delete a.not_before;
       ctx.report.failed.push(`${key}: ${res.error} (${a.failures} failed run(s) since ${a.since}; ${res.requests} request(s))`);
       if (rateLimited) ctx.report.rate_limited.push(`${key}: ${res.error.slice(0, 120)}`);
-      console.log(`::warning::history: ${key} failed: ${res.error} — ${a.failures} failed run(s) since ${a.since}`);
+      console.log(annotate('warning', `history: ${key} failed: ${res.error} — ${a.failures} failed run(s) since ${a.since}`));
       continue;
     }
     const header: RawHeader = {
@@ -589,14 +590,14 @@ export async function fetchUnits(ctx: Ctx, maxUnits: number, onMonthComplete?: (
     if (res.unserialized > 0) {
       const gaps = unserializedWindows(res.windows).map((g) => `${g.start}..${g.end} ${g.count}`).join(', ');
       ctx.report.gaps.push(`${key}: ${res.unserialized} event(s) the source counts but answers as empty elements (${gaps})`);
-      console.log(`::warning::history: ${key}: ${res.unserialized} event(s) the source counts but does not answer, recorded as a gap in the index (${gaps})`);
+      console.log(annotate('warning', `history: ${key}: ${res.unserialized} event(s) the source counts but does not answer, recorded as a gap in the index (${gaps})`));
     }
     if (emptyAfter) {
       ctx.report.empty_after_rows.push(`${key}: no rows, ${emptyAfter.rows} in ${emptyAfter.newer} (which still answers rows: the source's catalogue starts here)`);
-      console.log(`::warning::history: ${key} answered no rows where ${emptyAfter.newer} has ${emptyAfter.rows}, and ${emptyAfter.newer} still answers rows: the start of the catalogue`);
+      console.log(annotate('warning', `history: ${key} answered no rows where ${emptyAfter.newer} has ${emptyAfter.rows}, and ${emptyAfter.newer} still answers rows: the start of the catalogue`));
     }
     ctx.report.fetched.push(`${tag}/${asset}: ${res.rows.length} rows${count}, ${res.windows.length} window(s), ${res.requests} request(s), ${(bytes / 1e6).toFixed(2)} MB`);
-    console.log(`history: ${key} -> ${tag}/${asset} (${res.rows.length} rows${count}, ${res.requests} requests)`);
+    logLine(`history: ${key} -> ${tag}/${asset} (${res.rows.length} rows${count}, ${res.requests} requests)`);
     if (onMonthComplete && era.sources.every((s) => rawOf(ctx.idx, s, u.period.key))) onMonthComplete(u.period);
   }
 }
@@ -673,7 +674,7 @@ function sealOne(ctx: Ctx, p: Period, nb: ReturnType<typeof remergeNeighbour>): 
     `${tag}/${asset}: ${m.events} events on ${m.days.length} day(s) from ${m.rows.fetched} rows (${m.rows.written} written, ${m.rows.joined_newer} joined the newer neighbour, ` +
       `${m.rows.below_floor} below the floor, ${m.rows.bad_coords + m.rows.coordinateless} screened); context ${m.context?.label ?? 'none'}; ${(bytes / 1e6).toFixed(2)} MB`,
   );
-  console.log(`history: sealed ${tag}/${asset} (${m.events} events, ${m.rows.joined_newer} joined the newer neighbour)`);
+  logLine(`history: sealed ${tag}/${asset} (${m.events} events, ${m.rows.joined_newer} joined the newer neighbour)`);
 }
 
 const DAY_MS = 86_400_000;
@@ -842,7 +843,7 @@ export function remergePeriods(ctx: Ctx): void {
         `${tag}/${asset}: ${m.live_before} -> ${m.live_after} live (${m.merges.length} folded, ${m.into_newer.length} into the newer month, ${m.off_unit.length} off the month) ` +
           `from ${prevEntry.asset} in ${m.steps.windows} window(s), slowest ${res.steps.slowest_ms} ms, ${((Date.now() - started) / 1000).toFixed(1)} s in all; ${(bytes / 1e6).toFixed(2)} MB`,
       );
-      console.log(`history: re-merged ${p.key} -> ${tag}/${asset} (${m.live_before} -> ${m.live_after} live)`);
+      logLine(`history: re-merged ${p.key} -> ${tag}/${asset} (${m.live_before} -> ${m.live_after} live)`);
     } catch (e) {
       // One month's failure is that month's block (isolateMonth); the older months wait for it, the fetches go on.
       isolateMonth(ctx, skipOf(ctx), 're-merging', p.key, () => {
@@ -915,7 +916,7 @@ export async function runWalk(ctx: Ctx, state: HistoryState, maxUnits: number): 
   if (stallAtAlarm(state.stall)) r.blocked.push(stallMessage(ctx, state.stall!, pending, unsealed));
   else if (state.stall) {
     const st = state.stall;
-    console.log(`history: no progress this run: ${st.runs} run(s) in a row since ${st.since}, ${st.unexplained} of them unexplained${explained ? '' : ' (this one too)'}`);
+    logLine(`history: no progress this run: ${st.runs} run(s) in a row since ${st.since}, ${st.unexplained} of them unexplained${explained ? '' : ' (this one too)'}`);
   }
   r.blocked.push(...failingMonthBlocks(ctx.cfg, ctx.idx));
   // Every standing block was evaluated unless the run's time budget cut the re-merge short (a month it never reached
@@ -993,7 +994,7 @@ async function main(): Promise<void> {
     ...(remergeOnly ? { remergeOnly } : {}),
     ...(remergeNoWait ? { remergeNoWait } : {}),
   };
-  console.log(
+  logLine(
     `history: ${ctx.store.label}; index from ${before ? indexIn : 'scratch'}; ${idx.raw.length} raw assets, ${idx.editions.length} editions; ` +
       `state from ${stateBefore ? stateIn : 'scratch'}: ${Object.keys(state.attempts).length} failing source month(s), ` +
       (state.stall ? `no progress for ${state.stall.runs} run(s) since ${state.stall.since}` : 'no stall'),
@@ -1024,7 +1025,7 @@ async function main(): Promise<void> {
     state_bytes: Buffer.byteLength(files.state),
   };
   writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(
+  logLine(
     `history: fetched=${ctx.report.fetched.length} sealed=${ctx.report.sealed.length} remerged=${ctx.report.remerged.length} adopted=${ctx.report.adopted.length} failed=${ctx.report.failed.length} ` +
       `held=${ctx.report.held.length} rate_limited=${ctx.report.rate_limited.length} budget=${ctx.report.budget.length} ` +
       `unused=${ctx.report.unused.length} empty_after_rows=${ctx.report.empty_after_rows.length} gaps=${ctx.report.gaps.length} pending_units=${pending} unsealed_months=${unsealed} ` +
@@ -1036,13 +1037,13 @@ async function main(): Promise<void> {
   // history.yml uploads a '#' marker (nothing blocked) only after a run that evaluated every standing block.
   setOutput('complete', String(complete));
   if (blocked.length) {
-    for (const m of blocked) console.error(`::error::${m}`);
+    for (const m of blocked) console.error(annotate('error', m));
     // Marker, not a failing step: the index of the uploaded work must still reach the commit job.
-    writeFileSync('history-blocked.txt', blocked.join('\n') + '\n');
+    writeFileSync('history-blocked.txt', markerText(blocked));
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((err) => {
-  console.error('history failed:', err);
+  console.error(crashText('history failed:', err));
   process.exit(1);
 });

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs
 import { join, relative, resolve, sep } from 'node:path';
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
+import { annotate } from './actions-log.js';
 import { DOMAIN, SCHEMA_DIR, SCHEMA_VERSION } from './config.js';
 import { eventDayKey, writeIfChanged } from './bitemporal.js';
 import { dayPartitionFile } from './partitions.js';
@@ -268,7 +269,7 @@ export function writeStats(
 ): StatsWrite {
   const started = performance.now();
   const { publicDir, dataDir, nowMs, headSeq, config } = opts;
-  const warn = opts.warn ?? ((m: string) => console.warn(`::warning::${m}`));
+  const warn = opts.warn ?? ((m: string) => console.warn(annotate('warning', m)));
   const written = new Set<string>();
   const put = (path: string, body: string | Buffer): void => {
     const file = join(publicDir, path);
@@ -636,7 +637,7 @@ export function safeStats<T extends { errors: string[]; ms: number }>(
   run: () => T,
   opts: { root: string; budgetMs: number; spentMs?: number; warn?: (m: string) => void },
 ): { result: T | null; reason: string | null } {
-  const warn = opts.warn ?? ((m: string) => console.warn(`::warning::${m}`));
+  const warn = opts.warn ?? ((m: string) => console.warn(annotate('warning', m)));
   let reason: string | null = null;
   let result: T | null = null;
   try {

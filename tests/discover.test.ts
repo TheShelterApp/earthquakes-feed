@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DECLINED, type RegistryDatacenter, candidateId, candidateServices, suggestedEntry } from '../src/discover.js';
+import { DECLINED, type RegistryDatacenter, candidateHeading, candidateId, candidateServices, suggestedEntry } from '../src/discover.js';
 
 // Round 20 (issue #38): the monthly discovery suggested GeoShake with `license: "CC-BY-4.0"`, a value the script wrote for
 // every candidate without reading any terms, and the id `api` (the host's first label). A reviewed and declined host must
@@ -64,4 +64,20 @@ test('discover: a declined host is never probed again, from the FDSN registry or
   assert.equal(cand.get('ws.newdc.example')!.url, 'https://ws.newdc.example/fdsnws/event/1/query');
   // Without DECLINED, GeoShake comes back as it did on 2026-10-01 (the registry's host, then the curated map host).
   assert.deepEqual([...candidateServices(registry, curated, known, new Set()).keys()], ['api.geoshake.org', 'ws.newdc.example', 'map.geoshake.org', 'lead.example']);
+});
+
+test('discover: the name of a candidate is one line of plain text in the heading of the report', () => {
+  const h = candidateHeading({ dc: 'New\n## Centre @someone [x](https://a.example) <img> | #12', fmt: 'text', n: 3 });
+  assert.equal(h.split('\n').length, 1);
+  assert.match(h, /^### New ## Centre @\u200bsomeone &#91;x&#93;\(https:\u200b\/\/a\.example\) &lt;img&gt; \\\| #\u200b12 — probe returned 3 event\(s\) as `text`$/);
+  assert.ok(candidateHeading({ dc: 'x'.repeat(5_000), fmt: 'geojson', n: 1 }).length < 200);
+  assert.equal(candidateHeading({ dc: 'Schweizerischer Erdbebendienst (SED), ETH Zürich', fmt: 'text', n: 1 }), '### Schweizerischer Erdbebendienst (SED), ETH Zürich — probe returned 1 event(s) as `text`');
+});
+
+test('discover: a service whose name or address is no text is left out, the others stay; a centre without a name goes by its host', () => {
+  const service = (name: unknown, url: unknown) => ({ name, url }) as { name?: string; url?: string };
+  const registry = [
+    { name: 7, fullName: { a: 1 }, repositories: [{ services: [service(12, 'https://a.example/fdsnws/event/1/'), service('fdsnws-event-1', 12), service(null, null), service('fdsnws-event-1', 'https://b.example/fdsnws/event/1/')] }] },
+  ] as unknown as RegistryDatacenter[];
+  assert.deepEqual([...candidateServices(registry, [], new Set(), new Set()).entries()], [['b.example', { dc: 'b.example', url: 'https://b.example/fdsnws/event/1/query' }]]);
 });

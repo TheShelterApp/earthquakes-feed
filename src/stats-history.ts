@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { annotate, crashText, errorLine, logLine, logSafe, markerText } from './actions-log.js';
 import type { ArchiveEntry, Archives } from './archive.js';
 import { extractTarball } from './archive-io.js';
 import { eventDayKey, featureToNode, nodeToFeature } from './bitemporal.js';
@@ -997,7 +998,7 @@ export async function runStatsHistory(o: RunOptions): Promise<RunResult> {
   // A named year with nothing to build would otherwise be a silent no-op.
   for (const y of [...o.forced].sort((a, b) => a - b)) {
     if (plans.has(y)) continue;
-    log(`::warning::STATS_YEARS: ${y} ${y > lastYear ? `is after the last year with frozen days (${lastYear}, through ${through})` : 'has no input on any day'}; nothing to rebuild`);
+    log(annotate('warning', `STATS_YEARS: ${y} ${y > lastYear ? `is after the last year with frozen days (${lastYear}, through ${through})` : 'has no input on any day'}; nothing to rebuild`));
   }
   const stale: number[] = [];
   const reasons = new Map<number, string>();
@@ -1038,9 +1039,9 @@ export async function runStatsHistory(o: RunOptions): Promise<RunResult> {
     try {
       built = buildYear(plan, o.reader, { builder, detailed, registry: o.registry, lookup: o.lookup, through, log });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      log(`::warning::stats: ${y}: build failed, the previous files stay: ${msg}`);
-      state.years[key] = { ...(prev ?? { inputs_digest: '', through: plan.through, complete: plan.complete, remerged_in_memory: false, inputs }), error: msg.slice(0, 500) };
+      const msg = errorLine(e);
+      log(annotate('warning', `stats: ${y}: build failed, the previous files stay: ${msg}`));
+      state.years[key] = { ...(prev ?? { inputs_digest: '', through: plan.through, complete: plan.complete, remerged_in_memory: false, inputs }), error: msg };
       reports.push({ year: y, reason, result: 'error', error: msg });
       blocked.push(`stats ${y}: build failed: ${msg.slice(0, 200)}`);
       continue;
@@ -1073,7 +1074,7 @@ export async function runStatsHistory(o: RunOptions): Promise<RunResult> {
       const keepFail = check.gate === 'error' && prev?.check?.gate === 'fail';
       const stands = check.gate === 'error' && prev?.failed_digest === plan.digest;
       const suffix = check.gate !== 'error' ? '' : stands ? ', the earlier gate failure on these inputs stands' : ', retried on the next run';
-      log(`::warning::stats: ${y}: ComCat gate ${check.gate}: ${check.message ?? ''}; the previous files stay${suffix}`);
+      log(annotate('warning', `stats: ${y}: ComCat gate ${check.gate}: ${check.message ?? ''}; the previous files stay${suffix}`));
       state.years[key] = {
         ...(prev ?? { inputs_digest: '', through: plan.through, complete: plan.complete, remerged_in_memory: false, inputs }),
         check: keepFail ? prev.check! : check,
@@ -1093,7 +1094,7 @@ export async function runStatsHistory(o: RunOptions): Promise<RunResult> {
     }
     state.years[key] = base;
     reports.push(rep);
-    log(`stats: ${y}: ${check.gate}${check.gate === 'warn' && check.message ? ` (${check.message})` : ''}; ${acc.area.size} cells, M6+ ${feed.m6}, M4.5+ ${feed.m45}${check.comcat ? ` (ComCat ${check.comcat.m6} / ${check.comcat.m45})` : ''}, ${built.ms} ms`);
+    log(`stats: ${y}: ${check.gate}${check.gate === 'warn' && check.message ? ` (${logSafe(check.message)})` : ''}; ${acc.area.size} cells, M6+ ${feed.m6}, M4.5+ ${feed.m45}${check.comcat ? ` (ComCat ${check.comcat.m6} / ${check.comcat.m45})` : ''}, ${built.ms} ms`);
   }
 
   // Year files outside the last year with frozen days and the two before it go.
@@ -1125,7 +1126,7 @@ export function downloadAsset(tag: string, asset: string, out: string): void {
     ghRetry(['release', 'download', tag, '-R', REPO, '-p', asset, '-O', out, '--clobber']);
     return;
   } catch (e) {
-    console.error(`stats: gh release download ${tag}/${asset} failed (${String(e).replace(/\s+/g, ' ').slice(0, 160)}); trying the API asset endpoint`);
+    console.error(`stats: gh release download ${tag}/${asset} failed (${logSafe(e, 160)}); trying the API asset endpoint`);
   }
   const id = ghRetry(['api', `repos/${REPO}/releases/tags/${tag}`, '--jq', `.assets[] | select(.name == "${asset}") | .id`]).trim();
   if (!/^\d+$/.test(id)) throw new Error(`${tag}/${asset}: no such asset`);
@@ -1178,7 +1179,7 @@ export function ghStatsIo(dataDir: string, work: string): StatsIo {
         try {
           execFileSync('git', ['-C', dataDir, '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', 'origin', ...chunk], { stdio: ['ignore', 'ignore', 'pipe'] });
         } catch (e) {
-          console.error(`stats: prefetching ${chunk.length} partition blob(s) failed (${String(e).replace(/\s+/g, ' ').slice(0, 160)}); reading them one by one`);
+          console.error(`stats: prefetching ${chunk.length} partition blob(s) failed (${logSafe(e, 160)}); reading them one by one`);
         }
       }
     },
@@ -1303,7 +1304,7 @@ async function main(): Promise<void> {
   const comcat = comcatCounter(usgs);
   const work = mkdtempSync(join(tmpdir(), 'efd-stats-'));
   const reader = new InputReader(ghStatsIo(DATA_DIR, work));
-  console.log(`stats: through ${through}; epoch ${STATS_REMERGE_EPOCH} (config REMERGE_EPOCH ${REMERGE_EPOCH}); ${idx.partitions.size} frozen partition(s), ${idx.archives.length} archive month(s), ${idx.remediation.editions.length} remediation edition(s) (${editionReasons(idx.remediation)}), ${idx.history?.editions.length ?? 0} history edition(s); max ${maxYears} year(s)${dryRun ? '; dry run' : ''}`);
+  logLine(`stats: through ${through}; epoch ${STATS_REMERGE_EPOCH} (config REMERGE_EPOCH ${REMERGE_EPOCH}); ${idx.partitions.size} frozen partition(s), ${idx.archives.length} archive month(s), ${idx.remediation.editions.length} remediation edition(s) (${editionReasons(idx.remediation)}), ${idx.history?.editions.length ?? 0} history edition(s); max ${maxYears} year(s)${dryRun ? '; dry run' : ''}`);
   let res: RunResult;
   try {
     res = await runStatsHistory({
@@ -1344,7 +1345,7 @@ async function main(): Promise<void> {
         const settling = dayShift(eventDayKey(e - DAY), LATE_USGS_MAX_AGE_DAYS) > res.through;
         verify.push(verifyRow(m, counts.get(m)!, c, bands, m === openMonth, settling));
       } catch (err) {
-        verify.push({ month: m, feed: counts.get(m)!, comcat: null, ratio45: null, ok: false, note: `ComCat: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}` });
+        verify.push({ month: m, feed: counts.get(m)!, comcat: null, ratio45: null, ok: false, note: `ComCat: ${errorLine(err, 120)}` });
       }
     }
     const bad = verify.filter((v) => !v.ok);
@@ -1370,14 +1371,14 @@ async function main(): Promise<void> {
   const md = reportMarkdown(res, { dryRun, verify, ms: Date.now() - t0, downloads: reader.downloads });
   writeFileSync(join(out, 'report.md'), md);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + '\n');
-  if (res.blocked.length) writeFileSync('stats-blocked.txt', res.blocked.join('\n') + '\n');
+  if (res.blocked.length) writeFileSync('stats-blocked.txt', markerText(res.blocked));
   setOutput('changed', String(res.changed));
-  console.log(`stats: ${res.changed ? 'changed' : 'nothing to do'}; ${res.writes.size} file(s) written, ${res.removes.length} removed, ${res.blocked.length} blocked line(s), ${res.deferred.length} deferred, ${Math.round((Date.now() - t0) / 1000)} s`);
+  logLine(`stats: ${res.changed ? 'changed' : 'nothing to do'}; ${res.writes.size} file(s) written, ${res.removes.length} removed, ${res.blocked.length} blocked line(s), ${res.deferred.length} deferred, ${Math.round((Date.now() - t0) / 1000)} s`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
-    console.error('stats builder failed:', err);
+    console.error(crashText('stats builder failed:', err));
     process.exit(1);
   });
 }

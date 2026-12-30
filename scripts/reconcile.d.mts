@@ -214,7 +214,7 @@ export function scheduleGate(opts: {
   dispatchedRuns: Array<{ created_at?: unknown; status?: unknown; conclusion?: unknown }> | null;
   nowMs: number;
 }): { run: boolean; selftest: boolean; reason: string };
-export function markdownText(x: unknown): string;
+export { markdownText } from './lib/findings.mjs';
 export function annotation(level: 'error' | 'warning' | 'notice', title: string | null, message: string): string;
 export function parseArgs(argv: string[]): { gate: boolean; findingsDir: string | null; dryRun: boolean };
 

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
+import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
 import { DATA_DIR, DOMAIN, MAX_PUBLISHED_BYTES, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
 import { deltaBoundViolations, readSilentLog } from './live-sync.js';
 import { hasPagesPartition, loadPartitionFormat, partitionFormatProblems } from './partitions.js';
@@ -31,10 +32,10 @@ const PAGES_MAX_FILE_BYTES = 25 * 1024 * 1024;
 let errors = 0;
 const fail = (msg: string): void => {
   errors++;
-  console.error(`✗ ${msg}`);
+  console.error(`✗ ${logSafe(msg, LOG_LINE_CHARS)}`);
 };
 /** A problem in an extra of the share links (`moved`, share pages) that must not stop the live feed's deploy. */
-const warn = (msg: string): void => console.warn(`::warning::${msg}`);
+const warn = (msg: string): void => console.warn(annotate('warning', msg));
 
 function walk(dir: string, match: (f: string) => boolean): string[] {
   const out: string[] = [];
@@ -94,7 +95,7 @@ for (const file of walk(publicV1, (f) => f.endsWith('.geojson'))) {
   // no prior signal and 51 consecutive derive runs failed for ~4h before anyone noticed.
   if (bytes > MAX_PUBLISHED_BYTES) fail(`${file}: ${bytes} bytes exceeds ${MAX_PUBLISHED_BYTES}`);
   else if (bytes > MAX_PUBLISHED_BYTES * 0.75) {
-    console.warn(`::warning::${file}: ${bytes} bytes — ${((bytes / MAX_PUBLISHED_BYTES) * 100).toFixed(1)}% of the ${MAX_PUBLISHED_BYTES}-byte budget`);
+    console.warn(annotate('warning', `${file}: ${bytes} bytes — ${((bytes / MAX_PUBLISHED_BYTES) * 100).toFixed(1)}% of the ${MAX_PUBLISHED_BYTES}-byte budget`));
   }
   const fc = JSON.parse(readFileSync(file, 'utf8')) as {
     metadata?: { generated?: unknown };
@@ -373,8 +374,8 @@ if (existsSync(liveMonthFile)) {
       const floor = new Date(m.generated - 20 * 86_400_000).toISOString().slice(0, 10);
       // Before the builder is switched on (history_enabled) a null `through` is expected: a plain line, not 288 warnings a day.
       if (idx.through == null && loadStatsConfig().config?.history_enabled !== true) console.log('validate: stats through is null (the year and area builder is off)');
-      else if (idx.through == null) console.warn('::warning::stats: through is null (the year and area builder has not run): the year view has no year files');
-      else if (idx.through < floor) console.warn(`::warning::stats: through ${idx.through} is older than ${floor}: the year and area files lag`);
+      else if (idx.through == null) console.warn(annotate('warning', 'stats: through is null (the year and area builder has not run): the year view has no year files'));
+      else if (idx.through < floor) console.warn(annotate('warning', `stats: through ${idx.through} is older than ${floor}: the year and area files lag`));
     }
   } else if (m?.stats) fail(`stats: the manifest points at ${m.stats.path}, which is not deployed`);
 }
@@ -393,7 +394,7 @@ try {
 const deployed = walk(PUBLIC_DIR, () => true);
 if (deployed.length) {
   if (deployed.length > PAGES_MAX_FILES) fail(`Pages: ${deployed.length} files, over the ${PAGES_MAX_FILES}-file limit`);
-  else if (deployed.length > PAGES_MAX_FILES * 0.75) console.warn(`::warning::Pages: ${deployed.length} files, ${((deployed.length / PAGES_MAX_FILES) * 100).toFixed(1)}% of the ${PAGES_MAX_FILES}-file limit`);
+  else if (deployed.length > PAGES_MAX_FILES * 0.75) console.warn(annotate('warning', `Pages: ${deployed.length} files, ${((deployed.length / PAGES_MAX_FILES) * 100).toFixed(1)}% of the ${PAGES_MAX_FILES}-file limit`));
   let total = 0;
   for (const f of deployed) {
     const size = statSync(f).size;
@@ -403,7 +404,7 @@ if (deployed.length) {
   // The share pages grow with a busy month up to their cap: the deploy must have room for all of them.
   const atCap = deployed.length - sharePages.length + SHARE_PAGE_CAP;
   if (atCap > PAGES_MAX_FILES * 0.75) {
-    console.warn(`::warning::Pages: ${deployed.length - sharePages.length} files besides the share pages + their cap of ${SHARE_PAGE_CAP} = ${atCap}, ${((atCap / PAGES_MAX_FILES) * 100).toFixed(1)}% of the ${PAGES_MAX_FILES}-file limit`);
+    console.warn(annotate('warning', `Pages: ${deployed.length - sharePages.length} files besides the share pages + their cap of ${SHARE_PAGE_CAP} = ${atCap}, ${((atCap / PAGES_MAX_FILES) * 100).toFixed(1)}% of the ${PAGES_MAX_FILES}-file limit`));
   }
   console.log(`validate: Pages deploy ${deployed.length} files (limit ${PAGES_MAX_FILES}; ${sharePages.length} share page(s), cap ${SHARE_PAGE_CAP}), ${(total / 1e6).toFixed(1)} MB, ${pagesNdjson.length} NDJSON partition(s)`);
 }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { annotate } from './actions-log.js';
 import { DATA_DIR, PUBLIC_DIR } from './config.js';
 import { R2Publisher, cacheControlFor, contentTypeFor, r2Settings, type PutObject } from './r2.js';
 
@@ -30,7 +31,7 @@ if (settings.state === 'off') {
   process.exit(0);
 }
 if (settings.state === 'incomplete') {
-  console.log(`::warning::R2 settings incomplete (set: ${settings.set.join(', ')}; blank: ${settings.missing.join(', ')}) — skipping the R2 publish (the Pages origin is unaffected)`);
+  console.log(annotate('warning', `R2 settings incomplete (set: ${settings.set.join(', ')}; blank: ${settings.missing.join(', ')}) — skipping the R2 publish (the Pages origin is unaffected)`));
   process.exit(0);
 }
 const r2 = settings.config;

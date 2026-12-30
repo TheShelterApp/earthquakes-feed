@@ -40,7 +40,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { STATUS_URL, annotation, fetchJson } from './alerts-watchdog.mjs';
-import { RULES, ageText, findingsDocument, makeFinding, oneLine, utcText } from './lib/findings.mjs';
+import { RULES, ageText, findingsDocument, makeFinding, markdownText, oneLine, utcText } from './lib/findings.mjs';
 
 export const API_HEALTH_URL = 'https://api.theshelter.app/v1/health';
 export const CONFIG_HEALTH_URL = 'https://config.theshelter.app/healthz';
@@ -411,8 +411,8 @@ export async function main({
   for (const s of summaries) log(s);
   for (const n of notes) log(`note: ${n}`);
   for (const s of summaries) summaryLines.push(`- \`${s}\``);
-  for (const f of findings) summaryLines.push(`- **${f.severity}** \`${f.key}\`: ${f.text}`);
-  for (const n of notes) summaryLines.push(`- note: ${n}`);
+  for (const f of findings) summaryLines.push(`- **${f.severity}** \`${f.key}\`: ${markdownText(f.text)}`);
+  for (const n of notes) summaryLines.push(`- note: ${markdownText(n)}`);
 
   if (opts.findingsPath !== null) {
     for (const f of findings) log(`${f.severity} ${f.key}: ${f.text}`);

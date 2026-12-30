@@ -33,6 +33,8 @@ jobs:
         env:
           REPORT_FILE: discovery-report.md
         run: |
+          # The step fails when the script does, not only when tee does.
+          set -o pipefail
           npx --no-install tsx src/discover.ts | tee disc.out
           echo "count=$(grep -oE 'candidates=[0-9]+' disc.out | tail -1 | cut -d= -f2)" >> "$GITHUB_OUTPUT"
       - name: Open / refresh discovery issue
@@ -42,7 +44,9 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           TITLE="🛰️ FDSN source discovery: ${{ steps.disc.outputs.count }} new candidate(s)"
-          EXISTING=$(gh issue list --repo "$REPO" --state open --search "FDSN source discovery in:title" --json number --jq '.[0].number // empty')
+          # Only the issue this workflow opened, the oldest one: a title is free text, so the author decides. The search
+          # already filters by it; the jq filter reads it again from the answer. No such issue: a new one.
+          EXISTING=$(gh issue list --repo "$REPO" --state open --search "FDSN source discovery in:title author:app/github-actions sort:created-asc" --json number,author --jq '[.[] | select(.author.is_bot and .author.login == "app/github-actions")][0].number // empty')
           if [ -n "$EXISTING" ]; then
             gh issue edit "$EXISTING" --repo "$REPO" --title "$TITLE" --body-file discovery-report.md
           else

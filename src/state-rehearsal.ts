@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { annotate, logLine } from './actions-log.js';
 import { saveEventMap } from './bitemporal.js';
 import { dataPaths } from './config.js';
 import { blobSizes, dayFileName, eventMapFiles, hydrate, persist, readCanonicalDay, readGeneration } from './event-map-store.js';
@@ -565,15 +566,15 @@ export function observationsMarkdown(obs: Observation[]): string {
 
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   if (!/staging/.test(env.FEED_STATE_URL ?? '') || !/staging/.test(env.FEED_STATE_AUDIENCE ?? '')) {
-    console.error('::error::the rehearsal runs against the staging store only (FEED_STATE_URL and FEED_STATE_AUDIENCE naming staging)');
+    console.error(annotate('error', 'the rehearsal runs against the staging store only (FEED_STATE_URL and FEED_STATE_AUDIENCE naming staging)'));
     return 3;
   }
   const backend = backendFromEnv(env);
   if (!backend) {
-    console.error('::error::FEED_STATE_BACKEND is not set');
+    console.error(annotate('error', 'FEED_STATE_BACKEND is not set'));
     return 3;
   }
-  const steps = await rehearse(backend, { log: (l) => console.log(l) });
+  const steps = await rehearse(backend, { log: logLine });
   if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `### State store rehearsal (staging)\n\n${steps.map((s) => `- ${s}`).join('\n')}\n`, { flag: 'a' });
   if (!(backend instanceof WorkerBackend)) return 0;
   const obs = await rehearseRefs({
@@ -583,10 +584,10 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
       return b;
     },
     writer: (step) => writerFromEnv(step, env),
-    log: (l) => console.log(l),
+    log: logLine,
   });
   if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `\n### Protocol 2: lane refs (staging)\n\n${observationsMarkdown(obs)}\n`, { flag: 'a' });
-  for (const o of obs) if (o.verdict === 'warn' || o.verdict === 'fail') console.log(`::${o.verdict === 'fail' ? 'error' : 'warning'}::state rehearsal: ${o.check}: ${o.observed}`);
+  for (const o of obs) if (o.verdict === 'warn' || o.verdict === 'fail') console.log(annotate(o.verdict === 'fail' ? 'error' : 'warning', `state rehearsal: ${o.check}: ${o.observed}`));
   return obs.some((o) => o.verdict === 'fail') ? 1 : 0;
 }
 
@@ -596,7 +597,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exitCode = code;
     },
     (e) => {
-      console.error(`::error::state rehearsal: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(annotate('error', `state rehearsal: ${e instanceof Error ? e.message : String(e)}`));
       process.exitCode = 1;
     },
   );

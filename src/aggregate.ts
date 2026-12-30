@@ -1,3 +1,4 @@
+import { annotate, crashText, errorLine, logLine } from './actions-log.js';
 import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
   const correction = correctedEpoch(DATA_DIR) < CORRECTION_EPOCH
     ? runCorrection(DATA_DIR, state.eventMap, priorityMap(all), configMap(all), log, { nowMs, ingestTime })
     : null;
-  if (correction) console.log(`aggregate: correction epoch ${correction.epoch}: ${JSON.stringify(correction)}`);
+  if (correction) logLine(`aggregate: correction epoch ${correction.epoch}: ${JSON.stringify(correction)}`);
   const resolver = new Resolver(state.eventMap, priorityMap(all), configMap(all), nowMs, LIVE_RESOLVER_OPTIONS);
 
   // The sweeps (updatedafter revisions, includedeleted deletes) ask from cursors of their own
@@ -93,7 +94,7 @@ async function main(): Promise<void> {
   // is not asked until its back-off has passed, then probed once; its status is a failure with `skipped: "breaker"`.
   const paths = dataPaths(DATA_DIR);
   const loadedBreakers = loadBreakers(paths.providerBreakers);
-  if (loadedBreakers.dropped.length) console.warn(`::warning title=Breaker state::unreadable entries of ${relative(DATA_DIR, paths.providerBreakers)} read as closed: ${loadedBreakers.dropped.join(', ')}`);
+  if (loadedBreakers.dropped.length) console.warn(annotate('warning', `unreadable entries of ${relative(DATA_DIR, paths.providerBreakers)} read as closed: ${loadedBreakers.dropped.join(', ')}`, 'Breaker state'));
   const plan = breakerPlan(loadedBreakers.index, active, nowMs);
   const { live: outcomes, sweeps: sweepRuns } = await fetchRunInputs(active, specs, cursors, {
     nowMs,
@@ -101,19 +102,19 @@ async function main(): Promise<void> {
     skipLive: plan.skipped,
   });
   const breakers = updateBreakers(loadedBreakers.index, outcomes, plan, active, nowMs, state.head.seq);
-  for (const id of Object.keys(plan.skipped)) console.log(`  breaker skipped ${id}: ${plan.skipped[id]!.error}; next probe ${plan.skipped[id]!.breaker?.next_probe}`);
-  for (const id of breakers.opened) console.log(`  breaker opened ${id}: ${breakers.index[id]!.failures} runs without an answer (last: ${breakers.index[id]!.lastError}); next probe ${breakerStatus(breakers.index[id]!)?.next_probe}`);
-  for (const id of breakers.reopened) console.log(`  breaker re-opened ${id}: the probe got no answer (${breakers.index[id]!.lastError}); next probe ${breakerStatus(breakers.index[id]!)?.next_probe}`);
+  for (const id of Object.keys(plan.skipped)) logLine(`  breaker skipped ${id}: ${plan.skipped[id]!.error}; next probe ${plan.skipped[id]!.breaker?.next_probe}`);
+  for (const id of breakers.opened) logLine(`  breaker opened ${id}: ${breakers.index[id]!.failures} runs without an answer (last: ${breakers.index[id]!.lastError}); next probe ${breakerStatus(breakers.index[id]!)?.next_probe}`);
+  for (const id of breakers.reopened) logLine(`  breaker re-opened ${id}: the probe got no answer (${breakers.index[id]!.lastError}); next probe ${breakerStatus(breakers.index[id]!)?.next_probe}`);
   for (const id of breakers.closed) {
     const st = outcomes.find((o) => o.provider === id)?.status;
-    console.log(`  breaker closed ${id}: the probe got an answer (${st?.ok ? `ok, ${st.events_returned ?? 0} rows` : st?.error})`);
+    logLine(`  breaker closed ${id}: the probe got an answer (${st?.ok ? `ok, ${st.events_returned ?? 0} rows` : st?.error})`);
   }
-  if (breakers.massFailure) console.warn(`::warning title=Breaker::most sources got no answer this run (a runner or network outage?): no breaker counted it`);
+  if (breakers.massFailure) console.warn(annotate('warning', `most sources got no answer this run (a runner or network outage?): no breaker counted it`, 'Breaker'));
   const updateRuns = sweepRuns.filter((r) => r.spec.kind === 'updated');
   const deleteRuns = sweepRuns.filter((r) => r.spec.kind === 'deleted');
   for (const r of sweepRuns) {
     const st = r.status;
-    console.log(
+    logLine(
       `  sweep ${r.key}${r.catchUp ? ' (catch-up)' : ''}: since ${st.since} pages=${st.pages} rows=${st.events_returned} ${Math.round((st.latency_ms ?? 0) / 100) / 10} s ` +
         (r.complete ? `complete, cursor -> ${st.through}` : `UNFINISHED (${st.error}), cursor stays ${st.through ?? 'unset'}`),
     );
@@ -128,8 +129,8 @@ async function main(): Promise<void> {
   const recovery = recoverSpec ? await recoverReports(recoverSpec, active, state.eventMap, hotFloor) : null;
   if (recovery) {
     const line = recoverSummary(recovery);
-    if (recovery.error || recovery.failed.length || recovery.unasked.length) console.warn(`::warning title=Recovery::${line}`);
-    else console.log(line);
+    if (recovery.error || recovery.failed.length || recovery.unasked.length) console.warn(annotate('warning', line, 'Recovery'));
+    else logLine(line);
   }
   const recovered = new Set<RawObs>(recovery?.rows ?? []);
   const futureCeil = nowMs + FUTURE_LEEWAY_MS;
@@ -140,7 +141,7 @@ async function main(): Promise<void> {
   // `row_cap`. Recovered rows come from a hand-dispatched run's own short list of ids and do not count.
   const answeredHot = answered.filter(hot);
   const capped = capRows(answeredHot, configMap(all));
-  if (capped.total) console.warn(`::warning title=Row cap::aggregate: left out the oldest ${capped.total} rows of answers over their source's row cap: ${JSON.stringify(capped.byProvider)}`);
+  if (capped.total) console.warn(annotate('warning', `aggregate: left out the oldest ${capped.total} rows of answers over their source's row cap: ${JSON.stringify(capped.byProvider)}`, 'Row cap'));
   const recoveredHot = [...recovered].filter(hot);
   const inWindow = [...capped.rows, ...recoveredHot];
   const staleDropped = fetchedRows - answeredHot.length - recoveredHot.length;
@@ -173,7 +174,7 @@ async function main(): Promise<void> {
     log.recordIngest(raw, r, 'observe', page ? recoveredReason(page, (Date.parse(ingestTime) - raw.eventTimeMs) / 86_400_000) : undefined);
     if (recovered.has(raw)) {
       const where = r.changed && r.revision === 1 && r.node.provenance.length === 1 ? 'new event' : r.changed ? 'joined' : 'unchanged';
-      console.log(
+      logLine(
         `  recovered ${raw.provider}:${raw.providerEventId} M${raw.mag ?? '?'} ${isoFromMs(raw.eventTimeMs)}: ${where} ${r.node.feedId} [${[...new Set(r.node.provenance.map((p) => p.provider))].sort().join(',')}]`,
       );
     }
@@ -183,7 +184,7 @@ async function main(): Promise<void> {
       );
     }
   }
-  for (const w of twinWithheld) console.log(`  twin withheld ${w}`);
+  for (const w of twinWithheld) logLine(`  twin withheld ${w}`);
 
   // Revision sweep (H2, src/sweep.ts): updatedafter results revise KNOWN events; an unknown row
   // is skipped, not duped, except that a LATE_MINT_PROVIDERS row (ComCat publishes events days
@@ -196,8 +197,12 @@ async function main(): Promise<void> {
   const { updates, belowFloor, floorMs } = sweepRowsAboveDeriveFloor(screenedUpdates, state.watermarks, nowMs);
   if (belowFloor.length) {
     console.log(
-      `::notice title=Sweep below the derive floor::${belowFloor.length} revision(s) with an origin before ${isoFromMs(floorMs)} not applied: ` +
-        belowFloor.slice(0, 10).map((r) => `${r.provider}:${r.providerEventId} ${isoFromMs(r.eventTimeMs)}`).join(', '),
+      annotate(
+        'notice',
+        `${belowFloor.length} revision(s) with an origin before ${isoFromMs(floorMs)} not applied: ` +
+          belowFloor.slice(0, 10).map((r) => `${r.provider}:${r.providerEventId} ${isoFromMs(r.eventTimeMs)}`).join(', '),
+        'Sweep below the derive floor',
+      ),
     );
   }
   const sweep = revisionSweep(resolver, log, updates, state.watermarks, ingestTime, undefined, nowMs);
@@ -205,10 +210,10 @@ async function main(): Promise<void> {
   const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
   for (const m of sweep.lateMinted) {
-    console.log(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
+    logLine(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
   }
   for (const w of sweep.lateWithheld) {
-    console.log(`  late withheld ${w.provider}:${w.providerEventId} M${w.mag ?? '?'} ${w.eventTime}: beside ${w.nearFeedId} [${w.nearProviders.join(',')}] ${w.km.toFixed(1)} km ${w.dtS.toFixed(1)} s`);
+    logLine(`  late withheld ${w.provider}:${w.providerEventId} M${w.mag ?? '?'} ${w.eventTime}: beside ${w.nearFeedId} [${w.nearProviders.join(',')}] ${w.km.toFixed(1)} km ${w.dtS.toFixed(1)} s`);
   }
 
   // Provider withdrawals by zeroing (live and revision paths): a coordinate-less report of a
@@ -242,14 +247,14 @@ async function main(): Promise<void> {
   const preliminarySuperseded = resolver.withdrawSupersededPreliminaries(correctionFloor(nowMs).floorMs, ingestTime);
   for (const w of preliminarySuperseded) {
     log.record(w.raw, w.result, 'tombstone', PRELIMINARY_SUPERSEDED_REASON);
-    console.log(`  preliminary superseded ${w.raw.provider}:${w.raw.providerEventId} by ${w.by} (${w.result.node.state === 'tombstoned' ? 'event tombstoned' : `event ${w.result.node.feedId} keeps ${w.result.node.provenance.length} row(s)`})`);
+    logLine(`  preliminary superseded ${w.raw.provider}:${w.raw.providerEventId} by ${w.by} (${w.result.node.state === 'tombstoned' ? 'event tombstoned' : `event ${w.result.node.feedId} keeps ${w.result.node.provenance.length} row(s)`})`);
   }
-  for (const r of preliminarySkipped) console.log(`  preliminary skipped ${r.provider}:${r.providerEventId} (its reviewed solution is known)`);
+  for (const r of preliminarySkipped) logLine(`  preliminary skipped ${r.provider}:${r.providerEventId} (its reviewed solution is known)`);
 
   // Rolling-file ids that vanished (PF-5b, log only; src/absence.ts).
   const absent = vanishedIds(state.eventMap, outcomes, nowMs);
   for (const [p, a] of Object.entries(absent)) {
-    if (a.count) console.log(`  absent ${p}: ${a.count} live id(s) younger than the watch window no longer listed: ${a.ids.join(', ')}${a.count > a.ids.length ? ', …' : ''}`);
+    if (a.count) logLine(`  absent ${p}: ${a.count} live id(s) younger than the watch window no longer listed: ${a.ids.join(', ')}${a.count > a.ids.length ? ', …' : ''}`);
   }
 
   // Feed-side steps (heal.ts): the coordinate-less retraction of rows published before the ingest
@@ -258,29 +263,29 @@ async function main(): Promise<void> {
   // marker, in the same commit as its lines, so it runs exactly once.
   const feedSide = runFeedSideSteps(DATA_DIR, resolver, log, { healDue, loadDays, ingestTime });
   const heal = feedSide.heal;
-  if (heal) console.log(`aggregate: heal epoch ${heal.epoch}: ${JSON.stringify(heal)}`);
-  for (const l of log.lines) if (l.op === 'merge' && heal && l.seq >= (heal.first_seq ?? Infinity)) console.log(`  heal op:merge ${l.feed_id} -> ${l.superseded_by} (${l.reason})`);
-  if (feedSide.regularHeal?.merged) console.log(`aggregate: regular heal folded ${feedSide.regularHeal.merged} into ${feedSide.regularHeal.survivors} events${feedSide.regularHeal.capped ? ' (capped, more next run)' : ''}`);
-  if (feedSide.regularHeal?.stoppedAt) console.warn(`::warning title=Regular heal::stopped at its time limit after ${feedSide.regularHeal.stoppedAt.feed_id}; the next run goes on from there`);
+  if (heal) logLine(`aggregate: heal epoch ${heal.epoch}: ${JSON.stringify(heal)}`);
+  for (const l of log.lines) if (l.op === 'merge' && heal && l.seq >= (heal.first_seq ?? Infinity)) logLine(`  heal op:merge ${l.feed_id} -> ${l.superseded_by} (${l.reason})`);
+  if (feedSide.regularHeal?.merged) logLine(`aggregate: regular heal folded ${feedSide.regularHeal.merged} into ${feedSide.regularHeal.survivors} events${feedSide.regularHeal.capped ? ' (capped, more next run)' : ''}`);
+  if (feedSide.regularHeal?.stoppedAt) console.warn(annotate('warning', `stopped at its time limit after ${feedSide.regularHeal.stoppedAt.feed_id}; the next run goes on from there`, 'Regular heal'));
   // EMSC copies that left their event for the one holding the agency row they copy (the reports' path and the
   // feed-side pass; Resolver.rehomeCopy, FEED-2): status `copies_rehomed`.
-  for (const c of resolver.rehomedCopies) console.log(`  copy re-homed ${c}`);
+  for (const c of resolver.rehomedCopies) logLine(`  copy re-homed ${c}`);
   // EMSC rows moved by the re-point guard (Resolver.rehomeStranded, round 14): status `rows_rehomed`.
-  for (const c of resolver.rehomedStranded) console.log(`  re-pointed row re-homed ${c}`);
+  for (const c of resolver.rehomedStranded) logLine(`  re-pointed row re-homed ${c}`);
 
   if (tally.bad_coords) {
     console.warn(
-      `::warning::aggregate: dropped ${tally.bad_coords} obs with out-of-range coordinates: ${JSON.stringify(tally.byProvider.bad_coords)}`,
+      annotate('warning', `aggregate: dropped ${tally.bad_coords} obs with out-of-range coordinates: ${JSON.stringify(tally.byProvider.bad_coords)}`),
     );
   }
-  if (zeroedOut.withdrawn) console.log(`aggregate: withdrew ${zeroedOut.withdrawn} rows whose provider zeroed a known id: ${JSON.stringify(zeroedOut.byProvider)}`);
-  if (feedSide.retracted) console.log(`aggregate: retracted ${feedSide.retracted} coordinate-less rows: ${JSON.stringify(feedSide.retractedByProvider)}`);
+  if (zeroedOut.withdrawn) logLine(`aggregate: withdrew ${zeroedOut.withdrawn} rows whose provider zeroed a known id: ${JSON.stringify(zeroedOut.byProvider)}`);
+  if (feedSide.retracted) logLine(`aggregate: retracted ${feedSide.retracted} coordinate-less rows: ${JSON.stringify(feedSide.retractedByProvider)}`);
   // A regional agency's solutions outside its own region that no event takes (config REGION_RULES, round 26): status
   // `held_retracted`.
-  if (feedSide.held) console.log(`aggregate: held ${feedSide.held} solutions outside their agency's region: ${JSON.stringify(feedSide.heldByProvider)}`);
+  if (feedSide.held) logLine(`aggregate: held ${feedSide.held} solutions outside their agency's region: ${JSON.stringify(feedSide.heldByProvider)}`);
   // Events whose stored representative the current rules outrank, re-derived (Resolver.rederiveOutranked, round 27):
   // status `rederived`.
-  if (feedSide.rederived) console.log(`aggregate: re-derived the representative of ${feedSide.rederived} events`);
+  if (feedSide.rederived) logLine(`aggregate: re-derived the representative of ${feedSide.rederived} events`);
 
   const seq = log.seq;
   const newObs = log.lines;
@@ -306,7 +311,7 @@ async function main(): Promise<void> {
   // FEED-3: a source that keeps answering with no rows past its activity budget is silent, listed in `silent` and
   // counted in `degraded` (src/activity.ts). The first run seeds the index from the status history.
   const loadedActivity = loadActivity(paths.providerActivity, paths.statusHistoryDir);
-  if (loadedActivity.seeded) console.log(`aggregate: provider activity seeded from the status history (${Object.keys(loadedActivity.index).length} sources)`);
+  if (loadedActivity.seeded) logLine(`aggregate: provider activity seeded from the status history (${Object.keys(loadedActivity.index).length} sources)`);
   // Pinned sources (FEED-SEC-1): the leaf each host presented in this run, kept in the index with the others it presented
   // in the last week (one host, several leaves behind geo-DNS) so a failed handshake still shows when it expired;
   // status.json carries the first to expire per source (`tls_leaf`) and in `tls_leaves`, health warns under 7 days.
@@ -357,17 +362,17 @@ async function main(): Promise<void> {
   const sweepsFailed = sweepRuns.filter((r) => !r.complete).map((r) => r.key);
   const sweepsCatchUp = sweepRuns.filter((r) => r.catchUp).map((r) => r.key);
   const slow = Object.fromEntries(outcomes.filter((o) => (o.status.parse_ms ?? 0) > PARSE_WARN_MS).map((o) => [o.provider, o.status.parse_ms]));
-  if (Object.keys(slow).length) console.warn(`::warning::aggregate: reading the answer took over ${PARSE_WARN_MS} ms: ${JSON.stringify(slow)}`);
+  if (Object.keys(slow).length) console.warn(annotate('warning', `aggregate: reading the answer took over ${PARSE_WARN_MS} ms: ${JSON.stringify(slow)}`));
   // Rows not admitted (src/admit.ts) or left out for a parser's size limit (src/custom.ts), and `fields` members left out
   // for a limit (ProviderStatus.fields_dropped): never silent.
   const fetches = [...outcomes, ...sweepRuns.map((r) => ({ provider: r.spec.provider.id, status: r.status }))];
   const rejected = admissionTotals(fetches, 'rows_rejected');
-  if (rejected.total) console.warn(`::warning::aggregate: left out ${rejected.total} rows (an unusable id or origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`);
+  if (rejected.total) console.warn(annotate('warning', `aggregate: left out ${rejected.total} rows (an unusable id or origin time, or over a size limit): ${JSON.stringify(rejected.byProvider)}`));
   const dropped = admissionTotals(fetches, 'fields_dropped');
-  if (dropped.total) console.warn(`::warning::aggregate: removed ${dropped.total} fields over a size limit: ${JSON.stringify(dropped.byProvider)}`);
+  if (dropped.total) console.warn(annotate('warning', `aggregate: removed ${dropped.total} fields over a size limit: ${JSON.stringify(dropped.byProvider)}`));
   // Reports under a new id that found their event full (config MAX_PROVIDER_ROWS_PER_EVENT): status `rows_held`.
   const rowsHeld = resolver.rowsHeld.size;
-  if (rowsHeld) console.warn(`::warning title=Rows held::aggregate: ${rowsHeld} rows not stored, their event holds the most rows of one source: ${[...resolver.rowsHeld].slice(0, 10).join(', ')}${rowsHeld > 10 ? ', …' : ''}`);
+  if (rowsHeld) console.warn(annotate('warning', `aggregate: ${rowsHeld} rows not stored, their event holds the most rows of one source: ${[...resolver.rowsHeld].slice(0, 10).join(', ')}${rowsHeld > 10 ? ', …' : ''}`, 'Rows held'));
   const status = {
     generated: ingestTime,
     head_seq: seq,
@@ -418,7 +423,7 @@ async function main(): Promise<void> {
   const history = saveMeta(DATA_DIR, state.head, state.watermarks, status);
   if (history.historyBytes > HISTORY_FILE_WARN_BYTES) {
     console.warn(
-      `::warning title=Status history size::${relative(DATA_DIR, history.historyFile)} is ${(history.historyBytes / 1e6).toFixed(1)} MB, over ${HISTORY_FILE_WARN_BYTES / 1e6} MB (a day is about 1.3 MB): the status line has grown, and every aggregate commit rewrites the day file and the month asset it rolls into grows with it (APIs.md Run logs)`,
+      annotate('warning', `${relative(DATA_DIR, history.historyFile)} is ${(history.historyBytes / 1e6).toFixed(1)} MB, over ${HISTORY_FILE_WARN_BYTES / 1e6} MB (a day is about 1.3 MB): the status line has grown, and every aggregate commit rewrites the day file and the month asset it rolls into grows with it (APIs.md Run logs)`, 'Status history size'),
     );
   }
   saveActivity(paths.providerActivity, activity);
@@ -431,13 +436,13 @@ async function main(): Promise<void> {
   // the critical aggregate run. derive rebuilds the touched partitions on its next run.
   try {
     const ob = await onboardStep(DATA_DIR, all, active, liveFloor(DATA_DIR, nowMs), nowMs, ingestTime);
-    if (ob.provider) console.log(`onboard: ${JSON.stringify(ob)}`);
-    if (ob.screened?.bad_coords) console.warn(`::warning::onboard: dropped ${ob.screened.bad_coords} obs with out-of-range coordinates from ${ob.provider}`);
+    if (ob.provider) logLine(`onboard: ${JSON.stringify(ob)}`);
+    if (ob.screened?.bad_coords) console.warn(annotate('warning', `onboard: dropped ${ob.screened.bad_coords} obs with out-of-range coordinates from ${ob.provider}`));
   } catch (err) {
-    console.error(`onboard: step failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`onboard: step failed (non-fatal): ${errorLine(err)}`);
   }
 
-  console.log(
+  logLine(
     `aggregate: seq=${seq} indexed=${state.eventMap.size} fetched=${fetchedRows} stale_dropped=${staleDropped} new=${newObs.length} revisions=${revisions} late_minted=${lateMinted} late_withheld=${lateWithheld} tombstoned=${tombstoned} merged=${log.merged} ` +
       (comcatTwinsWithdrawn ? `comcat_twins_withdrawn=${comcatTwinsWithdrawn} ` : '') +
       (twinWithheld.length ? `twin_withheld=${twinWithheld.length} ` : '') +
@@ -473,6 +478,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('aggregate failed:', err);
+  console.error(crashText('aggregate failed:', err));
   process.exit(1);
 });

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findTrustedArtifacts } from '../scripts/lib/trusted-runs.mjs';
+import { annotate, logLine } from './actions-log.js';
 import { REPO } from './config.js';
 import { parseGeneration, type Generation } from './event-map-store.js';
 import { ghApiJson, ghRetryNet } from './gh.js';
@@ -305,7 +306,7 @@ export function dryRunOf(raw: string | undefined): boolean {
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const token = env.GH_TOKEN;
   if (!token) {
-    console.error('::error::state GC: GH_TOKEN is not set');
+    console.error(annotate('error', 'state GC: GH_TOKEN is not set'));
     return 3;
   }
   const backend = backendFromEnv(env);
@@ -322,15 +323,15 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   }
   const plan = await planKeep(githubSources(token), nowMs);
   const dryRun = dryRunOf(env.STATE_GC_DRY_RUN) || plan.holdReason != null;
-  if (plan.holdReason) console.log(`::warning title=State GC::${plan.holdReason}`);
+  if (plan.holdReason) console.log(annotate('warning', plan.holdReason, 'State GC'));
   const withGen = plan.boundaries.filter((b) => b.blobs > 0);
   console.log(
     `state GC: keep ${plan.keep.length} blob(s): the current generation (${plan.current.length}) and the generations at ${withGen.length} of ${plan.boundaries.length} UTC midnight(s) from ${plan.windowFrom}; ` +
       `min age ${GC_MIN_AGE_DAYS} days, at most ${GC_MAX_DELETES} deletions a page${dryRun ? ', DRY RUN' : ''} (${backend.label})`,
   );
-  const r = await collect(backend, plan, { dryRun, log: (l) => console.log(l) });
+  const r = await collect(backend, plan, { dryRun, log: logLine });
   const summary = r.skipped ? `skipped: ${r.skipped}` : `${r.pages} page(s): ${gcCounts(r)}`;
-  if (r.skipped && !plan.holdReason?.startsWith(r.skipped)) console.log(`::warning title=State GC::${r.skipped}`);
+  if (r.skipped && !plan.holdReason?.startsWith(r.skipped)) console.log(annotate('warning', r.skipped, 'State GC'));
   console.log(`state GC: ${summary}`);
   const out = env.STATE_GC_MARKER_DIR;
   if (out) {
@@ -354,7 +355,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exitCode = code;
     },
     (e) => {
-      console.error(`::error::state GC: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(annotate('error', `state GC: ${e instanceof Error ? e.message : String(e)}`));
       process.exitCode = 1;
     },
   );

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { annotate } from './actions-log.js';
 import { DATA_DIR, EVENT_MAP_HORIZON_DAYS, JSDELIVR_BASE, PUBLIC_DIR, REPO, SCHEMA_VERSION, dataPaths } from './config.js';
 import { loadState, pruneEventMapShards, writeIfChanged } from './bitemporal.js';
 import { pruneGeneration } from './event-map-store.js';
@@ -78,9 +79,12 @@ function main(): void {
     );
     if (previous.missing.length) {
       console.warn(
-        `::warning::silent-change baseline: no verified previous partition for ${previous.missing.join(', ')}` +
-          (previous.recordUnused ? ` (${previous.recordUnused})` : '') +
-          ': a feature of those days changed without a new seq since the previous run is not in this run\'s deltas (the day files and their sha256 still carry it)',
+        annotate(
+          'warning',
+          `silent-change baseline: no verified previous partition for ${previous.missing.join(', ')}` +
+            (previous.recordUnused ? ` (${previous.recordUnused})` : '') +
+            ': a feature of those days changed without a new seq since the previous run is not in this run\'s deltas (the day files and their sha256 still carry it)',
+        ),
       );
     }
   }
@@ -104,7 +108,7 @@ function main(): void {
   // taken here from the features the partition writer already made (no feature is kept); writeStats reconciles the
   // window and writes the tables. A failure only drops the stats.
   const statsCfg = loadStatsConfig();
-  if (statsCfg.warning) console.warn(`::warning::${statsCfg.warning}`);
+  if (statsCfg.warning) console.warn(annotate('warning', statsCfg.warning));
   const statsOn = statsCfg.mode !== 'off' && statsCfg.config != null;
   const statsDaySet = new Set(statsOn ? statsDays(nowMs) : []);
   const statsTables = new Map<string, DayRows>();

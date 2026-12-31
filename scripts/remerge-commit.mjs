@@ -130,11 +130,12 @@ export function archivesText(a) {
   a.list.sort((x, y) => (x.period < y.period ? -1 : 1));
   return JSON.stringify(a, null, 2) + '\n';
 }
-/** remediation.json: src/remediation.ts indexText (the order of raw and editions, the refill queue as it is). */
+/** remediation.json: src/remediation.ts indexText (the order of raw, editions and attempts, the refill queue as it is). */
 export function remediationText(idx) {
   const raw = [...(idx.raw ?? [])].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.provider < b.provider ? -1 : 1));
   const editions = [...(idx.editions ?? [])].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.edition - b.edition));
-  return JSON.stringify({ version: 1, raw, editions, refill_queue: idx.refill_queue ?? [] }, null, 2) + '\n';
+  const attempts = Object.entries(idx.attempts ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
+  return JSON.stringify({ version: 1, raw, editions, refill_queue: idx.refill_queue ?? [], ...(attempts.length ? { attempts: Object.fromEntries(attempts) } : {}) }, null, 2) + '\n';
 }
 /** history.json: src/history-index.ts indexText (one line per entry). */
 export function historyText(idx) {

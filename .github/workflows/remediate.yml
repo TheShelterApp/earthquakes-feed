@@ -10,8 +10,10 @@ name: remediate
 # A dispatch with `refill` adds the range to the PERSISTENT refill queue (remediation.json `refill_queue`); the queue's
 # days are taken once their month is archived (archive.yml), by any later run and by the daily scheduled run, which
 # also takes the saturated days no edition has completed yet (SHLTR-151; backfill's marker names each of them until
-# then; a saturated day is asked in hour windows). A run does at most `max_days` days, one request at a time, at least
-# 1.1 s apart.
+# then; a saturated day is asked in hour windows). A run does at most `max_days` of those days, one request at a time,
+# at least 1.1 s apart; days whose last run failed come after the others, the one that failed longest ago first. No such
+# day starts after 15 minutes, a day's requests end after 6 (and at 30 minutes of the run), and the index is written
+# after every day.
 # The late-ComCat refresh (`late_usgs`, SHLTR-150): ComCat publishes and upgrades many M4.5+ solutions days or weeks
 # after the origin, after the live day froze. The scheduled run asks ComCat again for every frozen, unarchived day of the
 # last 45 and publishes a `late_usgs` edition, built on the day's frozen partition, for each day whose M4.5+ set changed;
@@ -62,7 +64,8 @@ jobs:
     # Outside the writer group: fetching and building take minutes and must not hold up the 5-minute aggregate.
     # It writes nothing to the data branch, only Release assets (immutable, never --clobber).
     runs-on: ubuntu-24.04
-    # The late-ComCat refresh starts no day after 20 minutes (REMEDIATION_DEADLINE_S); the queue's days come first.
+    # The queue's days come first and none starts after 15 minutes; the late-ComCat refresh starts no day after 30
+    # minutes (REMEDIATION_DEADLINE_S). The Remediate step's own limit is below this one.
     timeout-minutes: 45
     permissions:
       contents: write
@@ -95,6 +98,8 @@ jobs:
       - run: npm ci
       - name: Remediate
         id: run
+        # Below the job's limit: a step stopped here leaves the time to upload the index of the days it finished.
+        timeout-minutes: 38
         env:
           DATA_DIR: .data
           REMEDIATION_OUT: remediation-out

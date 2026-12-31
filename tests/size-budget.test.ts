@@ -907,23 +907,26 @@ globalThis.fetch = async (url) => {
   }
 });
 
-test('aggregate: a source that fills every loaded day and withdraws every row the same day, with all the text its answers hold, keeps the hour file under 80 MiB', async () => {
+test('aggregate: a source that fills every loaded day and withdraws every row the same day, with all the text its answers hold, keeps the hour file under 85 MiB', async () => {
   const root = mkdtempSync(join(tmpdir(), 'efd-log-day-'));
   try {
     const data = join(root, 'data');
     mkdirSync(dataPaths(data).indexDir, { recursive: true });
-    // The most rows a source can have: events of 16 small ones, as many as its budget takes on each of the days a run loads.
+    // The most rows a source can have: 16 small ones in each event, as many events as its budget takes on each of the days
+    // a run loads. Another source represents the events, so its budget holds rows only.
     const today = Math.floor(Date.now() / DAY) * DAY;
     const DAYS = LIVE_INDEX_DAYS + 1;
-    const PER_DAY = 640;
+    const PER_DAY = 776;
     const EVENTS = DAYS * PER_DAY;
     const ROWS = EVENTS * MAX_PROVIDER_ROWS_PER_EVENT;
+    const HEAD = 9_000_000; // one digit more than the live log's seq (434,268 on 2026-12-31)
     const map = new Map<string, EventNode>();
     for (let e = 0; e < EVENTS; e++) {
-      const t = today - (e % DAYS) * DAY + Math.floor(e / DAYS) * 128_000;
+      const t = today - (e % DAYS) * DAY + Math.floor(e / DAYS) * 110_000;
       const at = { lat: ((e * 13) % 1600) / 10 - 80, lon: ((e * 37) % 3500) / 10 - 175, mag: 3, magType: null, place: null };
-      const provenance = Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT }, (_, j) => row('usgs', `u${e * MAX_PROVIDER_ROWS_PER_EVENT + j}`, t, { ...at, chosen: j === 0 }));
-      const n = event(`e${e}`, ['usgs'], { feedId: numberedId(e + 1), eventTimeMs: t, ...at, provenance, aliases: provenance.map((p) => `usgs:${p.nativeId}`), firstSeenSeq: e + 1, lastSeq: e + 1 });
+      const own = Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT }, (_, j) => row('usgs', (e * MAX_PROVIDER_ROWS_PER_EVENT + j).toString(36), t, { ...at, chosen: false }));
+      const provenance = [row('emsc', `e${e}`, t, at), ...own];
+      const n = event(`e${e}`, ['emsc'], { feedId: numberedId(e + 1), eventTimeMs: t, ...at, provenance, aliases: provenance.map((p) => `${p.provider}:${p.nativeId}`), firstSeenSeq: e + 1, lastSeq: e + 1 });
       map.set(n.feedId, n);
     }
     const seededBudget = new DayBudget(map.values());
@@ -932,25 +935,26 @@ test('aggregate: a source that fills every loaded day and withdraws every row th
       assert.ok(used > MOST * 0.98 && used <= MOST, `setup: ${used} bytes on day ${d}`);
     }
     saveEventMap(data, map);
-    writeGeneration(data, { ...emptyGeneration(), head_seq: EVENTS });
+    writeGeneration(data, { ...emptyGeneration(), head_seq: HEAD });
     const seedTime = iso(today - DAY);
-    writeFileSync(dataPaths(data).head, `${JSON.stringify({ seq: EVENTS, ingest_time: seedTime })}\n`);
+    writeFileSync(dataPaths(data).head, `${JSON.stringify({ seq: HEAD, ingest_time: seedTime })}\n`);
     const seeded = join(dataPaths(data).observationsDir, 'ingest=2000', '01', '01', '00.ndjson');
     mkdirSync(join(seeded, '..'), { recursive: true });
-    writeFileSync(seeded, `${JSON.stringify({ seq: EVENTS })}\n`);
+    writeFileSync(seeded, `${JSON.stringify({ seq: HEAD })}\n`);
     writeFileSync(dataPaths(data).watermarks, '{}\n');
     writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: registry.filter((p) => p.id === 'usgs') }));
     // Run 1: all a run can read, each answer near the 16 MiB it may have. Eight full pages of deletes withdraw 39,300
     // rows, eight pages of the revision sweep zero 39,300 others and the live answer 4,900 more, with their text in the
-    // members that identify a report. Run 2: the rest is deleted, and the live answer has a revision and a new report.
+    // members that identify a report and numbers of every digit. Run 2: the rest, zeroed as
+    // far as the sweep reads (the longer line) and then deleted, and the live answer has a revision and a new report.
     writeFileSync(
       join(root, 'answer.mjs'),
       `const second = process.env.TEST_RUN === '2';
-const row = (i, over, at) => ({ type: 'Feature', id: 'u' + i, geometry: { type: 'Point', coordinates: at ?? [10, 10, 10] },
+const row = (i, over, at) => ({ type: 'Feature', id: typeof i === 'string' ? i : i.toString(36), geometry: { type: 'Point', coordinates: at ?? [10, 10, 10] },
   properties: { time: ${today} - 3600000, updated: ${today} - 3600000, mag: 3, magType: 'ml', place: 'x', status: 'automatic', type: 'earthquake', ...over } });
 const rows = (from, to, make) => Array.from({ length: Math.max(0, Math.min(to, ${ROWS}) - from) }, (_, k) => make(from + k));
-const deleted = (i) => row(i, { note: 'n'.repeat(2900) });
-const zeroed = (i) => row(i, { mag: 0, ids: 'i'.repeat(1450), auth: 'a'.repeat(1450) }, [0, 0, 0]);
+const deleted = (i) => row(i, { note: 'n'.repeat(2900), mag: 1.234567890123456 }, [-100.1234567890123, -10.12345678901234, 10.12345678901234]);
+const zeroed = (i) => row(i, { mag: 0, ids: 'i'.repeat(1450), auth: 'a'.repeat(1450) }, [0, 0, 10.12345678901234]);
 const collection = (features) => {
   const body = JSON.stringify({ type: 'FeatureCollection', metadata: { count: features.length }, features });
   if (body.length > 16 * 1024 * 1024) throw new Error('setup: an answer over 16 MiB');
@@ -960,9 +964,9 @@ globalThis.fetch = async (url) => {
   const q = new URL(String(url)).searchParams;
   const from = Number(q.get('offset') ?? 1) - 1;
   const to = from + Number(q.get('limit'));
-  if (q.has('includedeleted')) return collection(second ? rows(83500 + from, 83500 + to, deleted) : rows(from, to, deleted));
-  if (q.has('updatedafter')) return collection(second ? [] : rows(39300 + from, 39300 + to, zeroed));
-  return collection(second ? [row(${ROWS - 1}, { mag: 4 }), row('new', { note: 'n' }, [50, 60, 10])] : rows(78600, 83500, zeroed));
+  if (q.has('includedeleted')) return collection(second ? rows(122800 + from, 122800 + to, deleted) : rows(from, to, deleted));
+  if (q.has('updatedafter')) return collection(second ? rows(83500 + from, 83500 + to, zeroed) : rows(39300 + from, 39300 + to, zeroed));
+  return collection(second ? [row(${ROWS - 1}, { mag: 4 }), row('newest', { note: 'n' }, [50, 60, 10])] : rows(78600, 83500, zeroed));
 };
 `,
     );
@@ -991,10 +995,13 @@ globalThis.fetch = async (url) => {
     const both = await run(2);
     if (eventDayKey(Date.now()) !== day) return;
     assert.equal(withdrawn(both.lines), ROWS, 'and those of the next run');
-    assert.ok([...loadEventMap(data, { nowMs: Date.now() }).values()].every((n) => n.state !== 'live'));
+    assert.ok([...loadEventMap(data, { nowMs: Date.now() }).values()].every((n) => n.state === 'live' && n.provenance.every((r) => r.provider !== 'usgs')), 'the other source keeps its events');
     assert.equal(inFull(both.lines).length, inFull(first.lines).length, 'no more text that day');
     assert.ok(both.lines.slice(first.lines.length).every((l) => logBytes([l]) <= SHORT_LINE));
-    assert.ok(both.bytes <= 80 * MiB, `${both.bytes} bytes in the day`);
+    assert.ok(both.bytes <= 85 * MiB, `${both.bytes} bytes in the day`);
+    // Runs that zero every row, none of them deleted, write the longest of these lines for each.
+    const longest = Math.max(...both.lines.slice(first.lines.length).map((l) => logBytes([l])));
+    assert.ok(SOURCE_LOG_BYTES_PER_DAY + ROWS * longest <= 85 * MiB, `${longest} bytes a line`);
     assert.deepEqual([both.status['revisions_held'], both.status['budget_dropped']], [1, 1], 'the revision and the new report wait');
     assert.equal(loadLogCounts(dataPaths(data).logCounts).counts.bytes['usgs'], both.bytes);
   } finally {

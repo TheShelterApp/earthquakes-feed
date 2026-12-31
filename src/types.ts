@@ -18,7 +18,8 @@ export interface RawObs {
   magType: string | null;
   place: string | null;
   knownAliasIds: string[];
-  /** The provider's COMPLETE original field vocabulary: no allowlist, only the size limits of admit.ts. */
+  /** The provider's COMPLETE original field vocabulary: no allowlist, only the size limits of admit.ts; a new report over
+   *  its source's day budget keeps only the members the identity rules read (budget.ts). */
   fields: Extra;
 }
 

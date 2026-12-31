@@ -129,7 +129,9 @@ from the other providers, core geometry/magnitude is never mixed across solution
 **No allowlist of source fields:** each provider's *complete* original vocabulary is
 preserved verbatim under `provenance[].fields` (dedup is field-addressable, not a
 lowest-common-denominator subset); only size limits remove a member, and each removal is
-counted ([APIs.md](APIs.md), *Row admission*). Top-level values have fixed types and ranges. Feed-specific data lives under `properties.feed`:
+counted ([APIs.md](APIs.md), *Row admission*, and *What a source may answer* for a source over its budget for an event
+day). Top-level values have fixed types and ranges.
+Feed-specific data lives under `properties.feed`:
 
 ```jsonc
 {

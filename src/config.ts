@@ -946,11 +946,13 @@ export const PROVIDER_DAY_EXTRA = 1.5;
 export const REVISIONS_PER_RUN = 2_000;
 export const REVISIONS_PER_DAY = 20_000;
 /** The bytes one source may write to the observation log in a UTC day, all its lines counted. Past them its reports wait
- *  for the next day, and what is still written (withdrawals, folds) goes without its text, usually at 370 to 480 bytes a
- *  line (budget.ts LogLimit). A row leaves its event once, and the day budgets above leave a source at most 10,800 rows
- *  in an event day. So a source that filled each of the 11 days a run loads and withdrew every row within the hour would
- *  bring that hour's file to 60 to 75 MiB (tests/size-budget.test.ts); GitHub takes no file over 100 MiB. On 2026-12-20
- *  and 12-29 the most any source wrote is 0.5 MB in the day (EMSC) and 16 KB in a run. */
+ *  for the next day, and what is still written (withdrawals, folds) goes without its text, usually at 350 to 480 bytes a
+ *  line (budget.ts LogLimit). A row leaves its event once, and the day budgets above leave a source at most about 12,400
+ *  rows in an event day: small rows, MAX_PROVIDER_ROWS_PER_EVENT to an event, in events another source represents, which
+ *  cost it no EVENT_BYTES (about 10,400 in events of its own). So a source that filled each of the 11 days a run loads and
+ *  withdrew every row within the hour would bring that hour's file to 60 to 82 MiB (tests/size-budget.test.ts); GitHub
+ *  takes no file over 100 MiB. On 2026-12-20 and 12-29 the most any source wrote is 0.5 MB in the day (EMSC) and 16 KB in
+ *  a run. */
 export const SOURCE_LOG_BYTES_PER_DAY = 20 * 1024 * 1024;
 /** Revisions of known reports wait from this share of SOURCE_LOG_BYTES_PER_DAY on: the rest is for new reports. */
 export const REVISION_LOG_SHARE = 0.75;

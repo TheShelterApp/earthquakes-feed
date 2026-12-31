@@ -734,8 +734,9 @@ absent) when none fits. A value out of range is never moved to the limit. Intege
 `sig` 0 to 10,000, `tsunami` 0 or 1. Numbers: `cdi` and `mmi` 0 to 12, `gap` 0 to 360, `dmin` 0 to 40,000, `rms` 0 to
 1,000, `tz` -1,440 to 1,440. A numeric string counts. Text is at most 512 characters (`ids`, `sources` and `types`
 2,048), a number under a text key is written out, and `url` and `detail` are `https:` links only. The row's own value
-stays in `provenance[].fields` as the source sent it (within *Row admission*'s limits). **`review_status`**
-(`"automatic"` | `"reviewed"`, absent when the source does not say) tells whether the event's solution is its source's
+stays in `provenance[].fields` as the source sent it (within the limits of *Row admission* and *What a source may
+answer*).
+**`review_status`** (`"automatic"` | `"reviewed"`, absent when the source does not say) tells whether the event's solution is its source's
 automatic one or one a seismologist reviewed — the same on each `provenance[]` row for that row (see *Review status*:
 on the rolling summaries, the live and month indexes and the detail hours since 2026-10, on the Pages day files
 `/v1/events/<day>.geojson` of every day since 2026-11-08, and on the NDJSON day partitions of the event days from
@@ -752,7 +753,7 @@ every day). Feed data is under `properties.feed`:
 | `superseded_by` | on a `superseded` feature: the feed id it folded into (`op:merge`); the survivor carries this feature's `aliases[]` |
 | `chosen_provider` | which provenance row won the top-level fields |
 | `aliases[]` | every `provider:native_id` for this event (for realtime dedup) |
-| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (no allowlist; only *Row admission*'s size limits remove a member). Present in day files + partitions; omitted from the compact rolling summaries |
+| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (no allowlist; *Row admission*'s size limits remove single members, and a new row stored while its source is over its budget for an event day keeps only `ids`, `auth`, `Author`, `unid` and `source_id`, see *What a source may answer*). Present in day files + partitions; omitted from the compact rolling summaries |
 
 **Row admission.** Every report passes one check ([`src/admit.ts`](src/admit.ts)) between the parsers and identity
 resolution, on the live path, the sweeps, backfill, onboarding, deep history and recovered reports alike. A report
@@ -770,7 +771,9 @@ other value over its limit is removed or cut, and the report is kept:
 
 A member of `fields` whose name or string is over its limit is removed. While the map still has too many members or
 bytes, its largest member goes (ties by name), and `ids`, `auth`, `Author`, `unid` and `source_id` go last. Every
-removal counts in `fields_dropped`. The same report is admitted to the same bytes every run.
+removal counts in `fields_dropped`. The same report is admitted to the same bytes every run. On the live path and in the
+sweeps a second rule can apply after this check: a new row of a source over its budget for an event day is stored with
+those five members only (`budget_trimmed`, *What a source may answer*).
 
 A source record is bounded while it is flattened into `fields` (`flattenScalars`, [`src/util.ts`](src/util.ts)): a
 dotted name of at most 96 characters (checked before the name is built), nesting to a depth of 8, at most 512 members
@@ -1455,24 +1458,25 @@ request like any other error; the other sources go on.
   retired ones too. A row counts on the day of the event that holds it, not on the day of its own origin time: a new row
   on the day of the event its ids lead to, a revision on the day of the event it is stored in. A live event with rows
   from more than one day counts on each of them, since it moves when another row comes to represent it. A row equal to
-  the stored one costs nothing. Over the budget, new rows lose their `fields` first (but
-  not the members the identity rules read) and are then left out, the smallest magnitudes before the larger ones; new
-  rows from M3 on of an https source, and revisions of stored rows, may use half as much again. A revision past that
-  leaves the stored row as it is. A row left out withdraws nothing and does not move the source's watermark, and is
-  judged again when the source lists it again (`budget_dropped`, `budget_trimmed`). Two events do not fold while the
-  fold, which leaves a copy of the retired event's rows on its day, would take a source over one and a half times its
-  budget. The largest share of a source in a
-  day of 2026-12-20 was about 0.7 MB.
+  the stored one costs nothing. Over the budget, new rows lose their `fields` first (but not the members the identity
+  rules read: `ids`, `auth`, `Author`, `unid` and `source_id`) and are then left out, the smallest magnitudes before the
+  larger ones; new rows from M3 on of an https source, and revisions of stored rows, may use half as much again. A
+  revision past that leaves the stored row as it is. A row left out withdraws nothing and does not move the source's watermark, and is
+  judged again when the source lists it again (`budget_dropped`). A row stored without its other `fields`
+  (`budget_trimmed`) is so in the event map, the partitions, the day files and its log line, until its source revises
+  the solution and the day has room; the same solution reported again does not bring them back. Two events do not fold
+  while the fold, which leaves a copy of the retired event's rows on its day, would take a source over one and a half
+  times its budget. The largest share of a source in a day of 2026-12-20 was about 0.7 MB.
 - **Observation-log lines of one source** (same file; the bytes are counted per UTC day in
   `knowledge/index/log_counts.json`): 20 MiB since 00:00 UTC. Every line counts when it is written, whatever its `op` and
   whichever step it comes from, for the source it names. Past the limit the source's reports wait for the next day (a new
   id counts in `budget_dropped`, a revision in `revisions_held`). Its withdrawals never wait: they, and the folds and
   corrections of its events, are applied and logged as usual, but such a line has empty `fields`, no `place`, `status` or
   `magType`, and at most 256 characters of `reason` (`log_lines_shortened`). It still names the event, the source's id
-  and the solution, so a replay withdraws the same row. Such a line usually has 370 to 480 bytes, so a source that filled
-  every day a run loads up to its day budget and withdrew all of it within an hour would bring the hour's file to 60 to
-  75 MiB; GitHub takes at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in
-  a run.
+  and the solution, so a replay withdraws the same row. Such a line usually has 350 to 480 bytes. The day budgets leave a
+  source at most about 12,400 rows in an event day (small rows in events another source represents), so one that filled
+  every day a run loads and withdrew all of it within an hour would bring the hour's file to 60 to 82 MiB; GitHub takes
+  at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in a run.
 - **Revisions of one source** (same file and counts): once the revisions of its known reports have brought 2,000 log
   lines in a run or 20,000 since 00:00 UTC, or all its lines of the day come to three quarters of the 20 MiB, its further
   revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with

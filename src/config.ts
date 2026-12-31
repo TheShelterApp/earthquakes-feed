@@ -945,14 +945,15 @@ export const PROVIDER_DAY_EXTRA = 1.5;
  *  on 2026-12-29, new reports included, is 652 in the day (EMSC) and 21 in a run. */
 export const REVISIONS_PER_RUN = 2_000;
 export const REVISIONS_PER_DAY = 20_000;
-/** The most bytes those lines may have, a run and a UTC day: a line holds the whole report, usually about 750 bytes and up
- *  to about 25 KiB. */
-export const REVISION_BYTES_PER_RUN = 2 * 1024 * 1024;
-export const REVISION_BYTES_PER_DAY = 16 * 1024 * 1024;
-/** The most bytes one source writes to the observation log in a UTC day, new reports included; past it only withdrawals
- *  are written. GitHub takes no file over 100 MiB and the log has one an hour, so one source alone never fills it. On
- *  2026-12-20 and 12-29 the most any source wrote is 0.5 MB in the day (EMSC) and 16 KB in a run. */
-export const SOURCE_LOG_BYTES_PER_DAY = 40 * 1024 * 1024;
+/** The bytes one source may write to the observation log in a UTC day, all its lines counted. Past them its reports wait
+ *  for the next day, and what is still written (withdrawals, folds) goes without its text, usually at 370 to 480 bytes a
+ *  line (budget.ts LogLimit). A row leaves its event once, and the day budgets above leave a source at most 10,800 rows
+ *  in an event day. So a source that filled each of the 11 days a run loads and withdrew every row within the hour would
+ *  bring that hour's file to 60 to 75 MiB (tests/size-budget.test.ts); GitHub takes no file over 100 MiB. On 2026-12-20
+ *  and 12-29 the most any source wrote is 0.5 MB in the day (EMSC) and 16 KB in a run. */
+export const SOURCE_LOG_BYTES_PER_DAY = 20 * 1024 * 1024;
+/** Revisions of known reports wait from this share of SOURCE_LOG_BYTES_PER_DAY on: the rest is for new reports. */
+export const REVISION_LOG_SHARE = 0.75;
 
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
 /** Sources whose `updatedafter` revision sweep runs every aggregate: the two FDSN nodes whose rows
@@ -1071,7 +1072,7 @@ export function dataPaths(root = DATA_DIR) {
     providerHealth: join(root, 'knowledge', 'index', 'provider_health.json'),
     providerActivity: join(root, 'knowledge', 'index', 'provider_activity.json'),
     providerBreakers: join(root, 'knowledge', 'index', 'provider_breakers.json'),
-    revisionCounts: join(root, 'knowledge', 'index', 'revision_counts.json'),
+    logCounts: join(root, 'knowledge', 'index', 'log_counts.json'),
     changesCursor: join(root, 'knowledge', 'index', 'changes.json'),
     changesDir: join(root, 'changes'),
     eventsDir: join(root, 'events'),

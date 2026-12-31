@@ -1,7 +1,6 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { annotate } from './actions-log.js';
-import type { RevisionLimit } from './budget.js';
 import { HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HEAL_TIME_LIMIT_MS, dataPaths } from './config.js';
 import { type FoldResult, HELD_REASON, type HealLimit, type HealPosition, type IngestResult, type Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
@@ -84,15 +83,14 @@ export interface ZeroedResult {
  *  through Resolver.withdrawZeroed, logged as op:tombstone with ZEROED_REASON (a replay feeds it
  *  back to tombstoneProvider, which finds the same row by the same id); an unknown placeholder
  *  changes nothing and writes nothing. Deterministic order (byIngestOrder), and a report repeated
- *  across the live and revision paths withdraws once. `limit` is the run's limit on a source's log lines
- *  (RevisionLimit.withdrawal). */
-export function withdrawZeroedReports(resolver: Resolver, log: LogBuffer, zeroed: RawObs[], ingestTime: string, limit?: RevisionLimit): ZeroedResult {
+ *  across the live and revision paths withdraws once. */
+export function withdrawZeroedReports(resolver: Resolver, log: LogBuffer, zeroed: RawObs[], ingestTime: string): ZeroedResult {
   const byProvider: Record<string, number> = {};
   let withdrawn = 0;
   for (const raw of [...zeroed].sort(byIngestOrder)) {
     const r = resolver.withdrawZeroed(raw, ingestTime);
     if (!r?.changed) continue;
-    log.record(limit?.withdrawal(raw) ?? raw, r, 'tombstone', ZEROED_REASON);
+    log.record(raw, r, 'tombstone', ZEROED_REASON);
     withdrawn++;
     byProvider[raw.provider] = (byProvider[raw.provider] ?? 0) + 1;
   }

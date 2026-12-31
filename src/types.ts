@@ -192,7 +192,7 @@ export interface ProviderStatus {
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
   /** Rows left out because the source is over its budget for an event day (budget.ts DayBudget) or for the day's log
-   *  lines, and revisions left out over its limit on revisions (RevisionLimit); absent when none was. Either puts the
+   *  lines, and revisions left out over its limits on log lines (LogLimit); absent when none was. Either puts the
    *  source in `degraded`. */
   budget_dropped?: number;
   revisions_held?: number;

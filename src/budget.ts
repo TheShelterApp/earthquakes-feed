@@ -9,8 +9,7 @@ import {
   PROVIDER_DAY_EXTRA_MAG,
   REVISIONS_PER_DAY,
   REVISIONS_PER_RUN,
-  REVISION_BYTES_PER_DAY,
-  REVISION_BYTES_PER_RUN,
+  REVISION_LOG_SHARE,
   SOURCE_LOG_BYTES_PER_DAY,
 } from './config.js';
 import { Resolver, comcatKeysOf, namedKeys } from './dedup.js';
@@ -22,8 +21,9 @@ import { IDENTITY_FIELDS, isRecord } from './util.js';
  *
  * - DayBudget: the bytes its events and rows take up in one UTC event day. The row cap (row-cap.ts) bounds one answer;
  *   this bounds what the answers of many runs add up to.
- * - RevisionLimit: the log lines the revisions of its known reports bring a run and a UTC day, and their bytes, so the
- *   change log and the observation log do not grow with how often a source changes its mind.
+ * - LogLimit: the bytes of all its lines in the observation log in a UTC day, and how many of them revisions of its
+ *   known reports may bring, so the change log and the observation log do not grow with how often a source changes its
+ *   mind.
  *
  * A report left out changes nothing: it withdraws no event and does not advance the source's watermark, and a later
  * answer that lists it is judged again. derive has a limit of its own for a whole day, whichever sources fill it
@@ -327,26 +327,25 @@ export class DayBudget {
 
 type ReportKind = ReturnType<Resolver['reportKind']>;
 
-/** knowledge/index/revision_counts.json: what each source brought to the observation log on one UTC day (`day`). */
-export interface RevisionCounts {
+/** knowledge/index/log_counts.json: what each source brought to the observation log on one UTC day (`day`). */
+export interface LogCounts {
   day: string;
-  /** The log lines its revisions brought, and their bytes. */
-  lines: Record<string, number>;
+  /** The bytes of all its lines, of every op. */
   bytes: Record<string, number>;
-  /** The bytes of all its log lines: new reports, revisions, withdrawals and folds. */
-  logged: Record<string, number>;
+  /** The lines the revisions of its known reports brought. */
+  revisions: Record<string, number>;
 }
 
-const noCounts = (day = ''): RevisionCounts => ({ day, lines: {}, bytes: {}, logged: {} });
+const noCounts = (day = ''): LogCounts => ({ day, bytes: {}, revisions: {} });
 
 /** The counts in `path`; none when the file is missing. One that cannot be read counts as none and says so. */
-export function loadRevisionCounts(path: string): { counts: RevisionCounts; unreadable: boolean } {
+export function loadLogCounts(path: string): { counts: LogCounts; unreadable: boolean } {
   if (!existsSync(path)) return { counts: noCounts(), unreadable: false };
   try {
     const raw: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (!isRecord(raw) || typeof raw['day'] !== 'string') return { counts: noCounts(), unreadable: true };
     const counts = noCounts(raw['day']);
-    for (const part of ['lines', 'bytes', 'logged'] as const) {
+    for (const part of ['bytes', 'revisions'] as const) {
       const map = raw[part];
       if (!isRecord(map)) return { counts: noCounts(), unreadable: true };
       counts[part] = Object.fromEntries(Object.entries(map).filter((e): e is [string, number] => Number.isSafeInteger(e[1]) && (e[1] as number) > 0));
@@ -357,89 +356,99 @@ export function loadRevisionCounts(path: string): { counts: RevisionCounts; unre
   }
 }
 
-export function saveRevisionCounts(path: string, counts: RevisionCounts): void {
+export function saveLogCounts(path: string, counts: LogCounts): void {
   mkdirSync(dirname(path), { recursive: true });
   const sorted = (map: Record<string, number>): Record<string, number> => Object.fromEntries(Object.entries(map).sort(([a], [b]) => (a < b ? -1 : 1)));
-  writeFileSync(path, JSON.stringify({ day: counts.day, lines: sorted(counts.lines), bytes: sorted(counts.bytes), logged: sorted(counts.logged) }, null, 1) + '\n');
+  writeFileSync(path, JSON.stringify({ day: counts.day, bytes: sorted(counts.bytes), revisions: sorted(counts.revisions) }, null, 1) + '\n');
 }
 
-const lineBytes = (l: Observation): number => Buffer.byteLength(JSON.stringify(l)) + 1;
 const bump = (map: Record<string, number>, provider: string, n: number): void => void (map[provider] = (map[provider] ?? 0) + n);
+const total = (map: Readonly<Record<string, number>>): number => Object.values(map).reduce((n, h) => n + h, 0);
+
+/** The most characters of a `reason` on a line without its text. */
+const SHORT_REASON_CHARS = 256;
+
+/** The line without the text its source or the feed wrote into it. What is left names the event, the report and its
+ *  solution, which is what a replay of a withdrawal or a fold needs, and is at most about 1.5 KB (usually 400 to 500
+ *  bytes). */
+function withoutText(line: Observation): Observation {
+  return { ...line, status: null, magType: null, place: null, fields: {}, ...(line.reason ? { reason: line.reason.slice(0, SHORT_REASON_CHARS) } : {}) };
+}
 
 /**
- * The limit on what one source writes to the observation log, for one run.
+ * The limit on what one source writes to the observation log in a UTC day (SOURCE_LOG_BYTES_PER_DAY). LogBuffer passes
+ * it every line it writes (`fit`), so a report, a withdrawal, a fold and a feed-side step all count alike, under the
+ * source the line names, at the moment they are written.
  *
- * A source whose revisions have brought REVISIONS_PER_RUN lines or REVISION_BYTES_PER_RUN bytes in the run, or
- * REVISIONS_PER_DAY lines or REVISION_BYTES_PER_DAY bytes since 00:00 UTC, has its further reports of known ids left out
- * (`held`); its reports of new ids are ingested as usual (the day budget bounds those), so a source that revises without
- * end still brings new earthquakes. Only a source all of whose lines of the day come to SOURCE_LOG_BYTES_PER_DAY has its
- * new reports left out too (`heldNew`), and its withdrawals written without their `fields`.
+ * Past the limit a line is still written, since the log has one for every change of an event, but without its text
+ * (withoutText), and the source's reports are left out before they are ingested (`holds`), so what is left to write are
+ * the withdrawals and folds of rows the feed holds already. Withdrawals never wait.
+ *
+ * Reports of known ids wait earlier: from REVISION_LOG_SHARE of the limit on, or once they have brought
+ * REVISIONS_PER_RUN lines in the run or REVISIONS_PER_DAY in the day, so a source that revises without end still brings
+ * new earthquakes.
  */
-export class RevisionLimit {
-  private readonly run = noCounts();
-  private readonly day: string;
-  private readonly before: RevisionCounts;
+export class LogLimit {
+  private readonly day: LogCounts;
+  private readonly runRevisions: Record<string, number> = {};
   /** Changed reports of known ids left out, per source. */
   readonly held: Record<string, number> = {};
   /** Reports of new ids left out, per source. */
   readonly heldNew: Record<string, number> = {};
+  /** Lines written without their text, per source. */
+  readonly shortened: Record<string, number> = {};
 
-  constructor(counts: RevisionCounts, nowMs: number) {
-    this.day = eventDayKey(nowMs);
-    this.before = counts.day === this.day ? counts : noCounts(this.day);
+  constructor(before: LogCounts, nowMs: number) {
+    const day = eventDayKey(nowMs);
+    this.day = before.day === day ? { day, bytes: { ...before.bytes }, revisions: { ...before.revisions } } : noCounts(day);
   }
 
-  private soFar(part: 'lines' | 'bytes' | 'logged', provider: string): { run: number; day: number } {
-    const run = this.run[part][provider] ?? 0;
-    return { run, day: (this.before[part][provider] ?? 0) + run };
+  private bytesOf(provider: string): number {
+    return this.day.bytes[provider] ?? 0;
   }
 
-  /** Whether the source's log lines of the day are at their limit. */
-  private full(provider: string): boolean {
-    return this.soFar('logged', provider).day >= SOURCE_LOG_BYTES_PER_DAY;
+  /** The line to write, counted. */
+  fit(line: Observation): Observation {
+    const p = line.provider;
+    const over = this.bytesOf(p) >= SOURCE_LOG_BYTES_PER_DAY;
+    const out = over ? withoutText(line) : line;
+    if (over) bump(this.shortened, p, 1);
+    bump(this.day.bytes, p, Buffer.byteLength(JSON.stringify(out)) + 1);
+    return out;
   }
 
   /** Whether a report of this kind (Resolver.reportKind) must be left out, and counts it when it would have changed
    *  something. Asked before the report is ingested. */
   holds(raw: RawObs, kind: ReportKind): boolean {
     const p = raw.provider;
+    const bytes = this.bytesOf(p);
     if (kind === 'new') {
-      if (!this.full(p)) return false;
+      if (bytes < SOURCE_LOG_BYTES_PER_DAY) return false;
       bump(this.heldNew, p, 1);
       return true;
     }
-    const lines = this.soFar('lines', p);
-    const bytes = this.soFar('bytes', p);
-    if (lines.run < REVISIONS_PER_RUN && lines.day < REVISIONS_PER_DAY && bytes.run < REVISION_BYTES_PER_RUN && bytes.day < REVISION_BYTES_PER_DAY && !this.full(p)) return false;
+    if (bytes < SOURCE_LOG_BYTES_PER_DAY * REVISION_LOG_SHARE && (this.runRevisions[p] ?? 0) < REVISIONS_PER_RUN && (this.day.revisions[p] ?? 0) < REVISIONS_PER_DAY) return false;
     if (kind === 'revised') bump(this.held, p, 1);
     return true;
   }
 
-  /** Counts the log lines a report of this kind brought. */
-  count(raw: RawObs, kind: ReportKind, lines: readonly Observation[]): void {
-    if (!lines.length) return;
-    const bytes = lines.reduce((n, l) => n + lineBytes(l), 0);
-    bump(this.run.logged, raw.provider, bytes);
-    if (kind === 'new') return;
-    bump(this.run.lines, raw.provider, lines.length);
-    bump(this.run.bytes, raw.provider, bytes);
-  }
-
-  /** The report to write on the line of a withdrawal: without its `fields` once the source's lines are at their limit (a
-   *  withdrawal is never left out). */
-  withdrawal(raw: RawObs): RawObs {
-    return this.full(raw.provider) ? withoutFields(raw) : raw;
+  /** Counts the lines a report of this kind brought against the limits on revisions. */
+  countRevision(raw: RawObs, kind: ReportKind, lines: number): void {
+    if (kind === 'new' || !lines) return;
+    bump(this.runRevisions, raw.provider, lines);
+    bump(this.day.revisions, raw.provider, lines);
   }
 
   get heldTotal(): number {
-    return Object.values(this.held).reduce((n, h) => n + h, 0);
+    return total(this.held);
   }
 
-  /** What to store for the next run, given every line this run wrote. */
-  counts(lines: readonly Observation[]): RevisionCounts {
-    const out: RevisionCounts = { day: this.day, lines: { ...this.before.lines }, bytes: { ...this.before.bytes }, logged: { ...this.before.logged } };
-    for (const part of ['lines', 'bytes'] as const) for (const [p, n] of Object.entries(this.run[part])) bump(out[part], p, n);
-    for (const l of lines) bump(out.logged, l.provider, lineBytes(l));
-    return out;
+  get shortenedTotal(): number {
+    return total(this.shortened);
+  }
+
+  /** What to store for the next run. */
+  counts(): LogCounts {
+    return this.day;
   }
 }

@@ -22,7 +22,7 @@ import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
 import { capRows } from './row-cap.js';
-import { DayBudget, RevisionLimit, loadRevisionCounts, saveRevisionCounts } from './budget.js';
+import { DayBudget, LogLimit, loadLogCounts, saveLogCounts } from './budget.js';
 import type { ProviderStatus, RawObs } from './types.js';
 import { isoFromMs } from './util.js';
 
@@ -80,9 +80,14 @@ async function main(): Promise<void> {
   const loadDays = healDue ? Math.max(LIVE_INDEX_DAYS, EVENT_MAP_HORIZON_DAYS) : LIVE_INDEX_DAYS;
   const state = loadState(DATA_DIR, { sinceDays: loadDays, nowMs });
   assertHeadMatchesLog(DATA_DIR, state.head.seq);
+  // What one source may write to the log in a UTC day (src/budget.ts LogLimit): the buffer gives it every line.
+  const paths = dataPaths(DATA_DIR);
+  const loadedCounts = loadLogCounts(paths.logCounts);
+  if (loadedCounts.unreadable) console.warn(annotate('warning', `unreadable ${relative(DATA_DIR, paths.logCounts)}: the log lines of the day are counted from this run on`, 'Log limit'));
+  const logLimit = new LogLimit(loadedCounts.counts, nowMs);
   // Every line this run appends, and the seq clock (LogBuffer.record: the op:merge lines an
   // ingest caused before the report's own line, so seq order reads cause → effect).
-  const log = new LogBuffer(state.head.seq, ingestTime);
+  const log = new LogBuffer(state.head.seq, ingestTime, logLimit);
   // The one-time correction (config CORRECTION_EPOCH, src/correction.ts) goes first, over the days
   // the manifest does not call frozen, with a Resolver of its own, making the steps of the epochs
   // after the data branch's marker; this run's Resolver is built on the corrected event map.
@@ -103,7 +108,6 @@ async function main(): Promise<void> {
   const specs = sweepSpecs(active);
   // The live-fetch circuit breaker (src/breaker.ts, SHLTR-147): a source that has not answered for BREAKER_TRIP_RUNS runs
   // is not asked until its back-off has passed, then probed once; its status is a failure with `skipped: "breaker"`.
-  const paths = dataPaths(DATA_DIR);
   const loadedBreakers = loadBreakers(paths.providerBreakers);
   if (loadedBreakers.dropped.length) console.warn(annotate('warning', `unreadable entries of ${relative(DATA_DIR, paths.providerBreakers)} read as closed: ${loadedBreakers.dropped.join(', ')}`, 'Breaker state'));
   const plan = breakerPlan(loadedBreakers.index, active, nowMs);
@@ -175,16 +179,13 @@ async function main(): Promise<void> {
   const raws = inBudget.rows;
   // Deterministic ingest order (idempotency, design §8.10).
   raws.sort(byIngestOrder);
-  // The log lines a source's revisions may bring a run and a day (src/budget.ts): status `revisions_held`.
-  const loadedCounts = loadRevisionCounts(paths.revisionCounts);
-  if (loadedCounts.unreadable) console.warn(annotate('warning', `unreadable ${relative(DATA_DIR, paths.revisionCounts)}: the revisions of the day are counted from this run on`, 'Revision limit'));
-  const revisionLimit = new RevisionLimit(loadedCounts.counts, nowMs);
 
   // AEC reports not minted beside another agency's event (Resolver.ingest, PF-5b): status `twin_withheld`.
   const twinWithheld: string[] = [];
   for (const raw of raws) {
     const kind = resolver.reportKind(raw);
-    if (!recovered.has(raw) && revisionLimit.holds(raw, kind)) continue;
+    // Over its source's limit on log lines: status `revisions_held`, or `budget_dropped` for a new id.
+    if (!recovered.has(raw) && logLimit.holds(raw, kind)) continue;
     const linesBefore = log.lines.length;
     const r = resolver.ingest(raw, ingestTime);
     if (raw.providerUpdatedMs != null && !r.overBudget) {
@@ -193,7 +194,7 @@ async function main(): Promise<void> {
     // A change, or a revision of a row that represents nothing (its own line since round 15, status `rows_revised`).
     const page = recovery?.pages.get(raw);
     log.recordIngest(raw, r, 'observe', page ? recoveredReason(page, (Date.parse(ingestTime) - raw.eventTimeMs) / 86_400_000) : undefined);
-    revisionLimit.count(raw, kind, log.lines.slice(linesBefore));
+    logLimit.countRevision(raw, kind, log.lines.length - linesBefore);
     if (recovered.has(raw)) {
       const where = r.changed && r.revision === 1 && r.node.provenance.length === 1 ? 'new event' : r.changed ? 'joined' : 'unchanged';
       logLine(
@@ -229,20 +230,20 @@ async function main(): Promise<void> {
   }
   // The day budget again, with this run's live reports in it.
   const sweepInBudget = budget.admit(updates);
-  const heldLive = sumCounts(revisionLimit.held, revisionLimit.heldNew);
-  const sweep = revisionSweep(resolver, log, sweepInBudget.rows, state.watermarks, ingestTime, undefined, nowMs, revisionLimit);
-  const heldAll = sumCounts(revisionLimit.held, revisionLimit.heldNew);
+  const heldLive = sumCounts(logLimit.held, logLimit.heldNew);
+  const sweep = revisionSweep(resolver, log, sweepInBudget.rows, state.watermarks, ingestTime, undefined, nowMs);
+  const heldAll = sumCounts(logLimit.held, logLimit.heldNew);
   // A sweep with reports held asks for the same window again next run.
   for (const r of updateRuns) {
     const id = r.spec.provider.id;
     if ((heldAll[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
   }
-  const budgetDropped = [sweepInBudget.droppedBy, budget.refused, revisionLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
+  const budgetDropped = [sweepInBudget.droppedBy, budget.refused, logLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
   const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
   const budgetTrimmed = inBudget.trimmed + sweepInBudget.trimmed;
   if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day or for the day's log: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
   if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
-  if (revisionLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${revisionLimit.heldTotal} revisions of sources over the limit on revisions: ${JSON.stringify(revisionLimit.held)}`, 'Revision limit'));
+  if (logLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${logLimit.heldTotal} revisions of sources over their limit on revisions: ${JSON.stringify(logLimit.held)}`, 'Revision limit'));
   const revisions = sweep.revisions;
   const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
@@ -261,7 +262,7 @@ async function main(): Promise<void> {
       state.watermarks[raw.provider] = advanceWatermark(state.watermarks[raw.provider], raw.providerUpdatedMs, nowMs);
     }
   }
-  const zeroedOut = withdrawZeroedReports(resolver, log, zeroed, ingestTime, revisionLimit);
+  const zeroedOut = withdrawZeroedReports(resolver, log, zeroed, ingestTime);
 
   // Delete sweep: tombstone events retracted upstream (op:tombstone; never mints). A ComCat delete also withdraws
   // the AEC row of the same id (COMCAT_ID_PROVIDERS, PF-5b), one op:tombstone line with a reason each.
@@ -271,7 +272,7 @@ async function main(): Promise<void> {
   for (const raw of deletes) {
     const r = resolver.tombstoneProvider(raw, ingestTime);
     if (r?.changed) {
-      log.record(revisionLimit.withdrawal(raw), r, 'tombstone');
+      log.record(raw, r, 'tombstone');
       tombstoned++;
     }
     for (const w of resolver.withdrawComcatTwins(raw, ingestTime)) {
@@ -327,6 +328,7 @@ async function main(): Promise<void> {
   const seq = log.seq;
   const newObs = log.lines;
   if (newObs.length) appendObservations(DATA_DIR, newObs);
+  if (logLimit.shortenedTotal) console.warn(annotate('warning', `aggregate: wrote ${logLimit.shortenedTotal} log lines without their text, their source is over its limit for the day's log: ${JSON.stringify(logLimit.shortened)}`, 'Log limit'));
   state.head = { seq, ingest_time: ingestTime };
 
   // The newest origin each answer lists (future rows excluded): status `newest_origin`, and the frozen check below.
@@ -344,7 +346,7 @@ async function main(): Promise<void> {
     if (open && !o.status.breaker) providers[o.provider] = { ...providers[o.provider]!, breaker: open };
     if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
     const left = budgetDropped[o.provider] ?? 0;
-    const held = revisionLimit.held[o.provider] ?? 0;
+    const held = logLimit.held[o.provider] ?? 0;
     if (left) providers[o.provider] = { ...providers[o.provider]!, budget_dropped: left };
     if (held) providers[o.provider] = { ...providers[o.provider]!, revisions_held: held };
     if (!o.status.ok || left || held) degraded.push(o.provider);
@@ -428,7 +430,8 @@ async function main(): Promise<void> {
     rows_held: rowsHeld,
     budget_dropped: budgetDroppedTotal,
     budget_trimmed: budgetTrimmed,
-    revisions_held: revisionLimit.heldTotal,
+    revisions_held: logLimit.heldTotal,
+    log_lines_shortened: logLimit.shortenedTotal,
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -472,7 +475,7 @@ async function main(): Promise<void> {
   }
   saveActivity(paths.providerActivity, activity);
   saveBreakers(paths.providerBreakers, breakers.index);
-  saveRevisionCounts(paths.revisionCounts, revisionLimit.counts(newObs));
+  saveLogCounts(paths.logCounts, logLimit.counts());
   saveSweepCursors(DATA_DIR, nextCursors(cursors, sweepRuns));
 
   // Onboard a newly-added source's recent live window [liveDay, now-lookback] into the
@@ -504,7 +507,8 @@ async function main(): Promise<void> {
       (rowsHeld ? ` rows_held=${rowsHeld}` : '') +
       (budgetDroppedTotal ? ` budget_dropped=${budgetDroppedTotal}` : '') +
       (budgetTrimmed ? ` budget_trimmed=${budgetTrimmed}` : '') +
-      (revisionLimit.heldTotal ? ` revisions_held=${revisionLimit.heldTotal}` : '') +
+      (logLimit.heldTotal ? ` revisions_held=${logLimit.heldTotal}` : '') +
+      (logLimit.shortenedTotal ? ` log_lines_shortened=${logLimit.shortenedTotal}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

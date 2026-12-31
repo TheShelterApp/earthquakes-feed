@@ -1,4 +1,3 @@
-import type { RevisionLimit } from './budget.js';
 import { EVENT_MAP_HORIZON_DAYS, LATE_MINT_PROVIDERS } from './config.js';
 import type { IngestResult, Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
@@ -119,9 +118,6 @@ export function revisionSweep(
   lateMintProviders: ReadonlySet<string> = LATE_MINT_PROVIDERS,
   /** The run clock the watermark ceiling is measured from (advanceWatermark); the ingest time by default. */
   nowMs: number = Date.parse(ingestTime),
-  /** The run's limit on revisions (budget.ts); without it every row is applied. A row it holds does not advance the
-   *  watermark. */
-  limit?: RevisionLimit,
 ): SweepResult {
   let revisions = 0;
   const lateMinted: LateMint[] = [];
@@ -186,12 +182,13 @@ export function revisionSweep(
     });
   };
   for (const raw of updates) {
+    // A row its source's limit on log lines holds (budget.ts LogLimit) is not applied and does not advance the watermark.
     // A row older than the stored copy is no revision (skipped as stale), whatever the limit says.
     const kind = resolver.isOlderThanStored(raw) ? 'same' : resolver.reportKind(raw);
-    if (limit?.holds(raw, kind)) continue;
+    if (log.limit?.holds(raw, kind)) continue;
     const before = log.lines.length;
     apply(raw);
-    limit?.count(raw, kind, log.lines.slice(before));
+    log.limit?.countRevision(raw, kind, log.lines.length - before);
   }
   return { revisions, lateMinted, lateWithheld, stale };
 }

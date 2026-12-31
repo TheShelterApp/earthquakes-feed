@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { eventDayKey, loadEventMap, saveEventMap } from '../src/bitemporal.js';
-import { DayBudget, EVENT_BYTES, RevisionLimit, loadRevisionCounts, saveRevisionCounts, type RevisionCounts } from '../src/budget.js';
+import { DayBudget, EVENT_BYTES, LogLimit, loadLogCounts, saveLogCounts, type LogCounts } from '../src/budget.js';
 import { appendChanges, type ChangeRecord } from '../src/changes.js';
 import {
   CHANGE_LOG_PUBLISHED_BYTES,
@@ -15,14 +15,14 @@ import {
   CLEARTEXT_PROVIDER_DAY_BYTES,
   DAY_BYTES_LIMIT,
   FETCH_LIMIT,
+  LIVE_INDEX_DAYS,
   LIVE_RESOLVER_OPTIONS,
   MAX_PROVIDER_ROWS_PER_EVENT,
   PROVIDER_DAY_BYTES,
   PROVIDER_DAY_EXTRA,
   REVISIONS_PER_DAY,
   REVISIONS_PER_RUN,
-  REVISION_BYTES_PER_DAY,
-  REVISION_BYTES_PER_RUN,
+  REVISION_LOG_SHARE,
   SOURCE_LOG_BYTES_PER_DAY,
   dataPaths,
 } from '../src/config.js';
@@ -31,13 +31,14 @@ import { dayFileName, emptyGeneration, writeGeneration } from '../src/event-map-
 import { fitDay, fitDays } from '../src/fit-days.js';
 import { partitionTexts, readBaselineRecord, sha256Hex } from '../src/live-baseline.js';
 import { LIVE_SILENT_FILE, nextSilentLog, silentChangesAgainst, writeLiveIndex } from '../src/live-sync.js';
-import { LogBuffer } from '../src/oplog.js';
+import { withdrawZeroedReports } from '../src/heal.js';
+import { LogBuffer, observationToRaw } from '../src/oplog.js';
 import { NO_PARTITION_FORMAT, dayPartitionFile, dayPartitionText, loadPartitionFormat } from '../src/partitions.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
 import { summaryFeats } from '../src/summaries.js';
 import { revisionSweep } from '../src/sweep.js';
 import { keepCursor, nextCursors, type SweepRun } from '../src/sweep-cursor.js';
-import type { EventNode, ProvenanceRow, RawObs } from '../src/types.js';
+import type { EventNode, Observation, ProvenanceRow, RawObs } from '../src/types.js';
 
 // How much one source may add (src/budget.ts: bytes per event day, revisions per run and day) and how large a published
 // day gets (src/fit-days.ts), up to a whole aggregate, derive and validate run.
@@ -62,7 +63,7 @@ const many = (provider: string, n: number, over: (i: number) => Partial<RawObs> 
 const resolverAt = (map: Map<string, EventNode>, nowMs: number): Resolver => new Resolver(map, prio, cfg, nowMs, LIVE_RESOLVER_OPTIONS);
 /** A Resolver that asks and tells the budget, as aggregate's does. */
 const budgetedAt = (map: Map<string, EventNode>, nowMs: number, budget: DayBudget): Resolver => new Resolver(map, prio, cfg, nowMs, { ...LIVE_RESOLVER_OPTIONS, budget });
-const NO_COUNTS: RevisionCounts = { day: '', lines: {}, bytes: {}, logged: {} };
+const NO_COUNTS: LogCounts = { day: '', bytes: {}, revisions: {} };
 const ids = (rows: readonly RawObs[]): string[] => rows.map((r) => r.providerEventId).sort();
 
 const row = (provider: string, id: string, timeMs: number, over: Partial<ProvenanceRow> = {}): ProvenanceRow => ({
@@ -332,19 +333,19 @@ test('revisions: 300 reports changing their magnitude in each of 288 runs keep t
     let counts = NO_COUNTS;
     let held = 0;
     let lines = 0;
-    const run = (nowMs: number, reports: RawObs[]): RevisionLimit => {
+    const run = (nowMs: number, reports: RawObs[]): LogLimit => {
       const resolver = resolverAt(map, nowMs);
-      const log = new LogBuffer(seq, iso(nowMs));
-      const limit = new RevisionLimit(counts, nowMs);
+      const limit = new LogLimit(counts, nowMs);
+      const log = new LogBuffer(seq, iso(nowMs), limit);
       for (const r of reports) {
         const kind = resolver.reportKind(r);
         if (limit.holds(r, kind)) continue;
         const before = log.lines.length;
         log.recordIngest(r, resolver.ingest(r, iso(nowMs)));
-        limit.count(r, kind, log.lines.slice(before));
+        limit.countRevision(r, kind, log.lines.length - before);
       }
       seq = log.seq;
-      counts = limit.counts(log.lines);
+      counts = limit.counts();
       lines += log.lines.length;
       cursor = appendChanges(file, [...map.values()], cursor).cursor;
       return limit;
@@ -360,14 +361,20 @@ test('revisions: 300 reports changing their magnitude in each of 288 runs keep t
     assert.ok([...map.values()].some((n) => n.aliases.includes('koeri:new')));
     const tomorrow = run(T + DAY, rows.map((r) => ({ ...r, mag: 2.7 })));
     assert.equal(tomorrow.heldTotal, 0);
-    assert.deepEqual([counts.day, counts.lines, counts.bytes], ['2026-12-21', { koeri: 300 }, counts.logged]);
+    assert.deepEqual([counts.day, counts.revisions], ['2026-12-21', { koeri: 300 }]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
+const logBytes = (lines: readonly Observation[]): number => lines.reduce((n, l) => n + Buffer.byteLength(JSON.stringify(l)) + 1, 0);
+/** A line of the largest report, with room for what the fields leave out. */
+const LINE = 26 * 1024;
+/** The most a line has once its source is at the limit of a day. */
+const SHORT_LINE = 1_024;
+
 /** The observation-log lines and counts of runs over `answer`, one every five minutes, as aggregate makes them. */
-function logRuns(map: Map<string, EventNode>, runs: number, startMs: number, answer: (run: number) => RawObs[]): { bytes: number[]; held: number; heldNew: number; counts: RevisionCounts } {
+function logRuns(map: Map<string, EventNode>, runs: number, startMs: number, answer: (run: number) => RawObs[]): { bytes: number[]; held: number; heldNew: number; counts: LogCounts } {
   let counts = NO_COUNTS;
   let seq = 0;
   let held = 0;
@@ -377,62 +384,123 @@ function logRuns(map: Map<string, EventNode>, runs: number, startMs: number, ans
     const nowMs = startMs + run * 300_000;
     const budget = new DayBudget(map.values());
     const resolver = budgetedAt(map, nowMs, budget);
-    const log = new LogBuffer(seq, iso(nowMs));
-    const limit = new RevisionLimit(counts, nowMs);
+    const limit = new LogLimit(counts, nowMs);
+    const log = new LogBuffer(seq, iso(nowMs), limit);
     for (const r of budget.admit(answer(run)).rows) {
       const kind = resolver.reportKind(r);
       if (limit.holds(r, kind)) continue;
       const before = log.lines.length;
       log.recordIngest(r, resolver.ingest(r, iso(nowMs)));
-      limit.count(r, kind, log.lines.slice(before));
+      limit.countRevision(r, kind, log.lines.length - before);
     }
     seq = log.seq;
-    counts = limit.counts(log.lines);
+    counts = limit.counts();
     held += limit.heldTotal;
     heldNew += limit.heldNew['emsc'] ?? 0;
-    bytes.push(log.lines.reduce((n, l) => n + Buffer.byteLength(JSON.stringify(l)) + 1, 0));
+    bytes.push(logBytes(log.lines));
   }
+  assert.equal(counts.bytes['emsc'], bytes.reduce((n, b) => n + b, 0), 'every line is counted');
   return { bytes, held, heldNew, counts };
 }
-/** A line of the largest report, with room for what the fields leave out. */
-const LINE = 26 * 1024;
 
-test('revisions: large reports that change in every run of an hour stay within the bytes of a run, a day and an hour file', () => {
+test('log of a day: large reports that change in every run stop at the share of revisions, and new reports still come in up to the limit', () => {
   const map = new Map<string, EventNode>();
-  // 1,260 reports of about 23 KB on seven days, all within the day budgets.
+  // 600 reports of about 23 KB on seven days, all within the day budgets, then 100 new ones.
   const text = { a: 'a'.repeat(11_500), b: 'b'.repeat(11_500) };
-  const answer = (run: number): RawObs[] => many('emsc', 1_260, (i) => ({ eventTimeMs: T + (i % 7) * DAY + i * 8_000, mag: 3 + run / 100, fields: text }));
-  const out = logRuns(map, 12, T + 7 * DAY, answer);
-  assert.equal(map.size, 1_260, 'setup: all stored');
-  assert.ok(out.bytes[0]! > 25 * 1024 * 1024, 'setup: the first run brings them all');
-  for (const b of out.bytes.slice(1)) assert.ok(b <= REVISION_BYTES_PER_RUN + LINE, `${b} bytes in a run`);
-  assert.ok(out.counts.bytes['emsc']! <= REVISION_BYTES_PER_DAY + LINE);
-  const hour = out.bytes.reduce((n, b) => n + b, 0);
-  assert.equal(out.counts.logged['emsc'], hour);
-  assert.ok(hour <= SOURCE_LOG_BYTES_PER_DAY + LINE, `${hour} bytes in the hour`);
-  assert.equal(out.held + out.counts.lines['emsc']!, 11 * 1_260, 'every other revision is counted');
-
-  // Smaller ones reach the bytes of the day: 600 of 8 KB, about 4.7 MB a run.
-  const day = logRuns(new Map(), 15, T + 7 * DAY, (run) => many('emsc', 600, (i) => ({ eventTimeMs: T + (i % 7) * DAY + i * 8_000, mag: 3 + run / 100, fields: { a: 'a'.repeat(8_000) } })));
-  assert.ok(day.counts.bytes['emsc']! >= REVISION_BYTES_PER_DAY && day.counts.bytes['emsc']! <= REVISION_BYTES_PER_DAY + LINE);
-  assert.equal(day.bytes.at(-1), 0, 'nothing more that day');
+  const rows = (run: number): RawObs[] => many('emsc', 600, (i) => ({ eventTimeMs: T + (i % 7) * DAY + i * 8_000, mag: 3 + run / 100, fields: text }));
+  const late = many('emsc', 100, (i) => ({ providerEventId: `late${i}`, eventTimeMs: T + (i % 7) * DAY + 80_000_000 + i * 8_000, mag: 3, fields: text }));
+  const share = SOURCE_LOG_BYTES_PER_DAY * REVISION_LOG_SHARE;
+  const out = logRuns(map, 12, T + 7 * DAY, (run) => [...rows(run), ...(run === 11 ? late : [])]);
+  assert.equal(map.size, 700, 'every new report is stored');
+  const revised = out.bytes.slice(0, 11).reduce((n, b) => n + b, 0);
+  assert.ok(revised >= share && revised <= share + LINE, `${revised} bytes with the revisions`);
+  assert.equal(out.held + out.counts.revisions['emsc']!, 11 * 600, 'every other revision is counted');
+  assert.ok(out.bytes[11]! > 100 * 23_000 && out.counts.bytes['emsc']! <= SOURCE_LOG_BYTES_PER_DAY);
 });
 
-test('log of a day: a source that makes room for new reports in every run stops at the bytes of a day, and its withdrawals are written without their fields', () => {
+test('log of a day: a source that makes room for new reports in every run stops at the limit', () => {
   const map = new Map<string, EventNode>();
-  const text = { ids: 'none', a: 'a'.repeat(11_500), b: 'b'.repeat(11_500) };
-  // Each run lists 600 new large reports, and those of the run before without their text.
-  const batch = (run: number, over: Partial<RawObs>): RawObs[] => many('emsc', 600, (i) => ({ providerEventId: `n${run}_${i}`, eventTimeMs: T + (i % 7) * DAY + i * 8_000 + run * 700, mag: 3, ...over }));
+  const text = { a: 'a'.repeat(11_500), b: 'b'.repeat(11_500) };
+  // Each run lists 300 new large reports, and those of the run before without their text.
+  const batch = (run: number, over: Partial<RawObs>): RawObs[] => many('emsc', 300, (i) => ({ providerEventId: `n${run}_${i}`, eventTimeMs: T + (i % 7) * DAY + i * 8_000 + run * 700, mag: 3, ...over }));
   const out = logRuns(map, 6, T + 7 * DAY, (run) => [...(run ? batch(run - 1, { mag: 3.1 }) : []), ...batch(run, { fields: text })]);
   assert.ok(out.heldNew > 0, `${out.heldNew} new reports left out`);
-  assert.ok(out.counts.logged['emsc']! >= SOURCE_LOG_BYTES_PER_DAY && out.counts.logged['emsc']! <= SOURCE_LOG_BYTES_PER_DAY + LINE);
+  assert.ok(out.counts.bytes['emsc']! >= SOURCE_LOG_BYTES_PER_DAY && out.counts.bytes['emsc']! <= SOURCE_LOG_BYTES_PER_DAY + LINE);
   assert.equal(out.bytes.at(-1), 0);
+});
 
-  const limit = new RevisionLimit(out.counts, T + 7 * DAY + 3_600_000);
-  const gone = obs('emsc', 'n0_0', T, { fields: text });
-  assert.deepEqual(limit.withdrawal(gone), { ...gone, fields: { ids: 'none' } });
-  assert.equal(limit.withdrawal({ ...gone, provider: 'usgs' }).fields, text, 'another source');
-  assert.equal(new RevisionLimit(out.counts, T + 8 * DAY).withdrawal(gone), gone, 'the next day');
+test('log of a day: 5,000 withdrawals of large reports are all applied, by deletes and by zeroed reports, and past the limit their lines have no text', () => {
+  const now = T + 5 * DAY;
+  const big = (names: [string, string]): Partial<RawObs> => ({ place: '\u5b57'.repeat(500), status: '\u5b57'.repeat(64), magType: '\u5b57'.repeat(32), fields: { [names[0]]: 'x'.repeat(15_000), [names[1]]: 'y'.repeat(8_000) } });
+  const rows = (over: Partial<RawObs> = {}): RawObs[] => many('usgs', 5_000, (i) => ({ eventTimeMs: T + (i % 5) * DAY + i * 10_000, ...over }));
+  const ways = {
+    deletes: (resolver: Resolver, log: LogBuffer, names: [string, string]) => {
+      for (const raw of rows(big(names))) {
+        const r = resolver.tombstoneProvider(raw, iso(now));
+        if (r?.changed) log.record(raw, r, 'tombstone');
+      }
+    },
+    zeroed: (resolver: Resolver, log: LogBuffer, names: [string, string]) => {
+      withdrawZeroedReports(resolver, log, rows({ ...big(names), lat: 0, lon: 0, mag: 0 }), iso(now));
+    },
+  };
+  for (const [way, withdraw] of Object.entries(ways)) {
+    for (const before of [0, SOURCE_LOG_BYTES_PER_DAY]) {
+      for (const names of [['a', 'b'], ['ids', 'auth']] as [string, string][]) {
+        const what = `${way}, ${before} bytes before, ${names.join()}`;
+        const map = new Map<string, EventNode>();
+        const resolver = resolverAt(map, now);
+        for (const r of rows()) resolver.ingest(r, iso(now));
+        const limit = new LogLimit({ day: eventDayKey(now), bytes: { usgs: before }, revisions: {} }, now);
+        const log = new LogBuffer(0, iso(now), limit);
+        withdraw(resolver, log, names);
+        const gone = log.lines.filter((l) => l.op === 'tombstone');
+        assert.equal(gone.length, 5_000, what);
+        assert.ok([...map.values()].every((n) => n.state !== 'live'), what);
+        const full = log.lines.filter((l) => Object.keys(l.fields).length);
+        const short = gone.filter((l) => !Object.keys(l.fields).length);
+        assert.ok(before + logBytes(full) <= SOURCE_LOG_BYTES_PER_DAY + LINE, `${what}: ${logBytes(full)} bytes in full`);
+        assert.equal(full.length > 0, before === 0, what);
+        assert.equal(limit.shortenedTotal, log.lines.length - full.length, what);
+        for (const l of short) assert.ok(logBytes([l]) <= SHORT_LINE && l.place === null && l.status === null && l.magType === null, what);
+        assert.equal(limit.counts().bytes['usgs'], before + logBytes(log.lines), what);
+
+        // A replay of the lines withdraws the same rows.
+        const again = new Map<string, EventNode>();
+        const replay = resolverAt(again, now);
+        for (const r of rows()) replay.ingest(r, iso(now));
+        for (const l of log.lines) if (l.op === 'tombstone') replay.tombstoneProvider(observationToRaw(l), iso(now));
+        assert.ok([...again.values()].every((n) => n.state !== 'live'), what);
+      }
+    }
+  }
+});
+
+test('log of a day: every kind of line passes the limit of the source it names; another source and the next day are not touched', () => {
+  const now = T + DAY;
+  const full: LogCounts = { day: eventDayKey(now), bytes: { usgs: SOURCE_LOG_BYTES_PER_DAY }, revisions: {} };
+  const node = event('a', ['usgs'], { place: 'here', status: 'reviewed' });
+  const other = event('b', ['usgs'], { place: 'there', status: 'reviewed' });
+  const raw = obs('usgs', 'a', T, { place: 'here', fields: { ids: 'a', note: 'n' } });
+  const done = { node, changed: true, revision: 2, merges: [] };
+  const write = (log: LogBuffer, r: RawObs): void => {
+    log.record(r, { ...done, merges: [{ loser: other, survivor: node, reason: 'r'.repeat(5_000) }], rehomed: { from: done, old: r, reason: 're-homed' } });
+    log.recordRow(r, done);
+    log.recordCorrections([node], 'c'.repeat(5_000));
+    log.recordFolds([{ loser: other, survivor: node, reason: 'fold' }], [node], 'heal');
+  };
+  const log = new LogBuffer(0, iso(now), new LogLimit(full, now));
+  write(log, raw);
+  assert.deepEqual(log.lines.map((l) => l.op), ['tombstone', 'merge', 'observe', 'observe', 'correction', 'merge', 'correction']);
+  for (const l of log.lines) {
+    assert.deepEqual([l.fields, l.place, l.status, l.magType], [{}, null, null, null], l.op);
+    assert.ok(logBytes([l]) <= SHORT_LINE && l.feed_id && l.provider_event_id, l.op);
+  }
+  for (const [at, provider] of [[now, 'emsc'], [now + DAY, 'usgs']] as const) {
+    const free = new LogBuffer(0, iso(at), new LogLimit(full, at));
+    free.record({ ...raw, provider }, done);
+    assert.deepEqual([free.lines[0]!.fields, free.lines[0]!.place], [raw.fields, 'here']);
+  }
 });
 
 test('revisions: a sweep stops at the limit of a run, keeps its watermark and cursor, and goes on in the next run', () => {
@@ -442,11 +510,10 @@ test('revisions: a sweep stops at the limit of a run, keeps its watermark and cu
   for (const r of rows) seed.ingest(r, iso(T + DAY));
   const now = T + DAY + 300_000;
   const updates = rows.map((r, i) => ({ ...r, mag: 2.4, providerUpdatedMs: T + DAY + i }));
-  const sweepOnce = (counts: RevisionCounts, watermarks: Record<string, number>): { held: Record<string, number>; counts: RevisionCounts } => {
-    const limit = new RevisionLimit(counts, now);
-    const log = new LogBuffer(0, iso(now));
-    revisionSweep(resolverAt(map, now), log, updates, watermarks, iso(now), undefined, now, limit);
-    return { held: limit.held, counts: limit.counts(log.lines) };
+  const sweepOnce = (counts: LogCounts, watermarks: Record<string, number>): { held: Record<string, number>; counts: LogCounts } => {
+    const limit = new LogLimit(counts, now);
+    revisionSweep(resolverAt(map, now), new LogBuffer(0, iso(now), limit), updates, watermarks, iso(now), undefined, now);
+    return { held: limit.held, counts: limit.counts() };
   };
   const marks: Record<string, number> = {};
   const first = sweepOnce(NO_COUNTS, marks);
@@ -466,14 +533,14 @@ test('revisions: a sweep stops at the limit of a run, keeps its watermark and cu
 test('revisions: the counts are stored by day; a missing or unreadable file counts as none', () => {
   const root = mkdtempSync(join(tmpdir(), 'efd-counts-'));
   try {
-    const path = dataPaths(root).revisionCounts;
-    assert.deepEqual(loadRevisionCounts(path), { counts: NO_COUNTS, unreadable: false });
-    const counts: RevisionCounts = { day: DAY_KEY, lines: { usgs: 3, afad: 1 }, bytes: { usgs: 2_400, afad: 700 }, logged: { usgs: 9_000, afad: 700, koeri: 500 } };
-    saveRevisionCounts(path, counts);
-    assert.deepEqual(loadRevisionCounts(path), { counts, unreadable: false });
-    for (const bad of ['{', '[]', '{"day":1,"lines":{},"bytes":{},"logged":{}}', '{"day":"2026-12-20","lines":{}}']) {
+    const path = dataPaths(root).logCounts;
+    assert.deepEqual(loadLogCounts(path), { counts: NO_COUNTS, unreadable: false });
+    const counts: LogCounts = { day: DAY_KEY, bytes: { usgs: 9_000, afad: 700, koeri: 500 }, revisions: { usgs: 3, afad: 1 } };
+    saveLogCounts(path, counts);
+    assert.deepEqual(loadLogCounts(path), { counts, unreadable: false });
+    for (const bad of ['{', '[]', '{"day":1,"bytes":{},"revisions":{}}', '{"day":"2026-12-20","bytes":{}}']) {
       writeFileSync(path, bad);
-      assert.deepEqual(loadRevisionCounts(path), { counts: NO_COUNTS, unreadable: true }, bad);
+      assert.deepEqual(loadLogCounts(path), { counts: NO_COUNTS, unreadable: true }, bad);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -819,8 +886,8 @@ globalThis.fetch = async (url) => {
     await run(1);
     const before = cursors();
     const today = eventDayKey(Date.now());
-    assert.deepEqual(loadRevisionCounts(dataPaths(data).revisionCounts).counts.lines, {}, 'new reports are no revisions');
-    saveRevisionCounts(dataPaths(data).revisionCounts, { day: today, lines: { usgs: REVISIONS_PER_DAY }, bytes: {}, logged: {} });
+    assert.deepEqual(loadLogCounts(dataPaths(data).logCounts).counts.revisions, {}, 'new reports are no revisions');
+    saveLogCounts(dataPaths(data).logCounts, { day: today, bytes: {}, revisions: { usgs: REVISIONS_PER_DAY } });
     const log = await run(2);
     if (eventDayKey(Date.now()) !== today) return; // midnight UTC passed: the count started again
 
@@ -835,6 +902,101 @@ globalThis.fetch = async (url) => {
     assert.equal(nodes.filter((n) => n.mag === 2).length, 11, 'the 10 stored reports as they were, and the new one');
     assert.deepEqual(cursors()['usgs:updated'], before['usgs:updated'], 'the sweep asks for its window again');
     assert.notDeepEqual(cursors()['usgs:deleted'], before['usgs:deleted']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('aggregate: a source that fills every loaded day and withdraws every row the same day, with all the text its answers hold, keeps the hour file under 80 MiB', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-log-day-'));
+  try {
+    const data = join(root, 'data');
+    mkdirSync(dataPaths(data).indexDir, { recursive: true });
+    // The most rows a source can have: events of 16 small ones, as many as its budget takes on each of the days a run loads.
+    const today = Math.floor(Date.now() / DAY) * DAY;
+    const DAYS = LIVE_INDEX_DAYS + 1;
+    const PER_DAY = 640;
+    const EVENTS = DAYS * PER_DAY;
+    const ROWS = EVENTS * MAX_PROVIDER_ROWS_PER_EVENT;
+    const map = new Map<string, EventNode>();
+    for (let e = 0; e < EVENTS; e++) {
+      const t = today - (e % DAYS) * DAY + Math.floor(e / DAYS) * 128_000;
+      const at = { lat: ((e * 13) % 1600) / 10 - 80, lon: ((e * 37) % 3500) / 10 - 175, mag: 3, magType: null, place: null };
+      const provenance = Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT }, (_, j) => row('usgs', `u${e * MAX_PROVIDER_ROWS_PER_EVENT + j}`, t, { ...at, chosen: j === 0 }));
+      const n = event(`e${e}`, ['usgs'], { feedId: numberedId(e + 1), eventTimeMs: t, ...at, provenance, aliases: provenance.map((p) => `usgs:${p.nativeId}`), firstSeenSeq: e + 1, lastSeq: e + 1 });
+      map.set(n.feedId, n);
+    }
+    const seededBudget = new DayBudget(map.values());
+    for (let d = 0; d < DAYS; d++) {
+      const used = seededBudget.usedBy('usgs', eventDayKey(today - d * DAY));
+      assert.ok(used > MOST * 0.98 && used <= MOST, `setup: ${used} bytes on day ${d}`);
+    }
+    saveEventMap(data, map);
+    writeGeneration(data, { ...emptyGeneration(), head_seq: EVENTS });
+    const seedTime = iso(today - DAY);
+    writeFileSync(dataPaths(data).head, `${JSON.stringify({ seq: EVENTS, ingest_time: seedTime })}\n`);
+    const seeded = join(dataPaths(data).observationsDir, 'ingest=2000', '01', '01', '00.ndjson');
+    mkdirSync(join(seeded, '..'), { recursive: true });
+    writeFileSync(seeded, `${JSON.stringify({ seq: EVENTS })}\n`);
+    writeFileSync(dataPaths(data).watermarks, '{}\n');
+    writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: registry.filter((p) => p.id === 'usgs') }));
+    // Run 1: all a run can read, each answer near the 16 MiB it may have. Eight full pages of deletes withdraw 39,300
+    // rows, eight pages of the revision sweep zero 39,300 others and the live answer 4,900 more, with their text in the
+    // members that identify a report. Run 2: the rest is deleted, and the live answer has a revision and a new report.
+    writeFileSync(
+      join(root, 'answer.mjs'),
+      `const second = process.env.TEST_RUN === '2';
+const row = (i, over, at) => ({ type: 'Feature', id: 'u' + i, geometry: { type: 'Point', coordinates: at ?? [10, 10, 10] },
+  properties: { time: ${today} - 3600000, updated: ${today} - 3600000, mag: 3, magType: 'ml', place: 'x', status: 'automatic', type: 'earthquake', ...over } });
+const rows = (from, to, make) => Array.from({ length: Math.max(0, Math.min(to, ${ROWS}) - from) }, (_, k) => make(from + k));
+const deleted = (i) => row(i, { note: 'n'.repeat(2900) });
+const zeroed = (i) => row(i, { mag: 0, ids: 'i'.repeat(1450), auth: 'a'.repeat(1450) }, [0, 0, 0]);
+const collection = (features) => {
+  const body = JSON.stringify({ type: 'FeatureCollection', metadata: { count: features.length }, features });
+  if (body.length > 16 * 1024 * 1024) throw new Error('setup: an answer over 16 MiB');
+  return new Response(body);
+};
+globalThis.fetch = async (url) => {
+  const q = new URL(String(url)).searchParams;
+  const from = Number(q.get('offset') ?? 1) - 1;
+  const to = from + Number(q.get('limit'));
+  if (q.has('includedeleted')) return collection(second ? rows(83500 + from, 83500 + to, deleted) : rows(from, to, deleted));
+  if (q.has('updatedafter')) return collection(second ? [] : rows(39300 + from, 39300 + to, zeroed));
+  return collection(second ? [row(${ROWS - 1}, { mag: 4 }), row('new', { note: 'n' }, [50, 60, 10])] : rows(78600, 83500, zeroed));
+};
+`,
+    );
+    const day = eventDayKey(Date.now());
+    const run = async (n: number): Promise<{ bytes: number; lines: Observation[]; log: string; status: Record<string, unknown> }> => {
+      const env: NodeJS.ProcessEnv = { ...process.env, DATA_DIR: data, REGISTRY_PATH: join(root, 'registry.json'), TEST_RUN: String(n), SWEEP_TIMEOUT_MS: '240000' };
+      for (const k of ['FEED_RECOVER', 'RUN_INGEST_TIME', 'FETCH_LIMIT', 'LIVE_INDEX_DAYS']) delete env[k];
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(join(root, 'answer.mjs')).href, 'src/aggregate.ts'], { cwd: here('..'), env, maxBuffer: 1 << 28 });
+      const dir = join(dataPaths(data).observationsDir, `ingest=${day.slice(0, 4)}`, day.slice(5, 7), day.slice(8, 10));
+      const text = readdirSync(dir).sort().map((f) => readFileSync(join(dir, f), 'utf8')).join('');
+      return { bytes: Buffer.byteLength(text), lines: text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as Observation), log: stdout + stderr, status: JSON.parse(readFileSync(dataPaths(data).status, 'utf8')) as Record<string, unknown> };
+    };
+    const withdrawn = (lines: Observation[]): number => new Set(lines.filter((l) => l.op === 'tombstone').map((l) => l.provider_event_id)).size;
+    const inFull = (lines: Observation[]): Observation[] => lines.filter((l) => Object.keys(l.fields).length);
+
+    const first = await run(1);
+    if (eventDayKey(Date.now()) !== day) return; // midnight UTC passed: the lines are in two days
+    assert.equal(withdrawn(first.lines), 83_500, 'every withdrawal of the run is applied');
+    const MiB = 1024 * 1024;
+    assert.ok(logBytes(inFull(first.lines)) >= SOURCE_LOG_BYTES_PER_DAY * 0.99 && logBytes(inFull(first.lines)) <= SOURCE_LOG_BYTES_PER_DAY + LINE);
+    assert.ok(first.bytes <= 60 * MiB, `${first.bytes} bytes in the run`);
+    assert.match(first.log, /::warning title=Log limit::/);
+    assert.equal(first.status['log_lines_shortened'], first.lines.length - inFull(first.lines).length);
+    assert.equal(loadLogCounts(dataPaths(data).logCounts).counts.bytes['usgs'], first.bytes, 'counted as written');
+
+    const both = await run(2);
+    if (eventDayKey(Date.now()) !== day) return;
+    assert.equal(withdrawn(both.lines), ROWS, 'and those of the next run');
+    assert.ok([...loadEventMap(data, { nowMs: Date.now() }).values()].every((n) => n.state !== 'live'));
+    assert.equal(inFull(both.lines).length, inFull(first.lines).length, 'no more text that day');
+    assert.ok(both.lines.slice(first.lines.length).every((l) => logBytes([l]) <= SHORT_LINE));
+    assert.ok(both.bytes <= 80 * MiB, `${both.bytes} bytes in the day`);
+    assert.deepEqual([both.status['revisions_held'], both.status['budget_dropped']], [1, 1], 'the revision and the new report wait');
+    assert.equal(loadLogCounts(dataPaths(data).logCounts).counts.bytes['usgs'], both.bytes);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

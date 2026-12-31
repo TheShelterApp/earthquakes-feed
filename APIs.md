@@ -627,10 +627,12 @@ warning), `coordinateless_dropped`
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
 `rederived` when a run re-derived an event's representative (since round 27, same section);
-`budget_dropped` (rows left out over their source's budget for an event day, or for its log lines of the day), `budget_trimmed` (new rows stored without
-their `fields` for the same reason) and `revisions_held` (revisions left out over their source's limit), all three 0 on a
-usual day (see *What a source may answer*); the first and the last are also on the source's `providers.<id>` entry when
-not zero, and then the source is in `degraded[]` with `ok: true`;
+`budget_dropped` (rows left out over their source's budget for an event day, or over its limit for the day's log),
+`budget_trimmed` (new rows stored without their `fields`, their source being near its budget for an event day),
+`revisions_held` (revisions left out over their source's limit) and `log_lines_shortened` (log lines written without
+their text, their source being over its limit for the day), all four 0 on a usual day (see *What a source may answer*);
+`budget_dropped` and `revisions_held` are also on the source's `providers.<id>` entry when not zero, and then the source
+is in `degraded[]` with `ok: true`;
 the heal run also carries `heal`, and the one-time correction run `correction` (see *Turkey (AFAD)*,
 *California (NCEDC, SCEDC)* and *Canada (NRCan)*). `sweeps.updated` / `sweeps.deleted` hold the outcome (`ok`,
 `http_status`, `latency_ms`, `events_returned`, `error`) of each source's `updatedafter` revision
@@ -1461,14 +1463,20 @@ request like any other error; the other sources go on.
   fold, which leaves a copy of the retired event's rows on its day, would take a source over one and a half times its
   budget. The largest share of a source in a
   day of 2026-12-20 was about 0.7 MB.
-- **Revisions of one source** (same file): once the revisions of its known reports have brought 2,000 log lines or 2 MiB
-  of them in a run, or 20,000 lines or 16 MiB since 00:00 UTC (counted in `knowledge/index/revision_counts.json`), its
-  further revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep
-  with revisions held keeps its cursor and asks for the same window again.
-- **Observation-log lines of one source** (same file and counts): 40 MiB since 00:00 UTC, new reports included. Past it
-  its new reports wait for the next day too (`budget_dropped`), and its withdrawals are written without their `fields`,
-  so one source cannot fill an hour's file (*Run logs*: GitHub takes at most 100 MiB). On 2026-12-29 no source wrote more
-  than 652 lines or 0.5 MB, and at most 16 KB in a run.
+- **Observation-log lines of one source** (same file; the bytes are counted per UTC day in
+  `knowledge/index/log_counts.json`): 20 MiB since 00:00 UTC. Every line counts when it is written, whatever its `op` and
+  whichever step it comes from, for the source it names. Past the limit the source's reports wait for the next day (a new
+  id counts in `budget_dropped`, a revision in `revisions_held`). Its withdrawals never wait: they, and the folds and
+  corrections of its events, are applied and logged as usual, but such a line has empty `fields`, no `place`, `status` or
+  `magType`, and at most 256 characters of `reason` (`log_lines_shortened`). It still names the event, the source's id
+  and the solution, so a replay withdraws the same row. Such a line usually has 370 to 480 bytes, so a source that filled
+  every day a run loads up to its day budget and withdrew all of it within an hour would bring the hour's file to 60 to
+  75 MiB; GitHub takes at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in
+  a run.
+- **Revisions of one source** (same file and counts): once the revisions of its known reports have brought 2,000 log
+  lines in a run or 20,000 since 00:00 UTC, or all its lines of the day come to three quarters of the 20 MiB, its further
+  revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with
+  revisions held keeps its cursor and asks for the same window again.
 - **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
   attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
@@ -1506,7 +1514,8 @@ of 2026-09-29 is M5.3 in the event, M5.71 in its last line). A one-time correcti
 epoch 3) logged each live row of the 10 days not yet frozen whose stored version its newest line did not carry: one
 `op:observe` line each with a `reason` starting "correction epoch 3:", the event unchanged. Older days keep the gap. The
 log replays to the stored rows since then; it never did, and still does not, for rows that backfill or a new source's
-onboarding wrote (they have no line).
+onboarding wrote (they have no line). A line written while its source is over its limit for the day's log has no text
+(*What a source may answer*); the event map has the row in full.
 
 **Filled by backfill.** History before that, and the history of a source added later, comes from `backfill`: one
 window per source and run (hourly), walking each source that has a time-range query backwards into the day

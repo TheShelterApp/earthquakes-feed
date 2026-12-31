@@ -6,7 +6,9 @@ import {
   type BackfillCursorFile,
   type Job,
   type OpenDispatch,
+  ReadDays,
   applyWindowResult,
+  archivedReadDays,
   closeBeyondRetention,
   WINDOW_SLACK_MS,
   openDispatchLines,
@@ -21,7 +23,7 @@ import {
   windowDays,
 } from '../src/backfill-plan.js';
 import { loadRegistry } from '../src/providers.js';
-import type { ProviderConfig, RawObs } from '../src/types.js';
+import type { EventNode, ProviderConfig, RawObs } from '../src/types.js';
 
 // FEED-TEST-1: the backfill run's decisions (src/backfill-plan.ts, used by src/backfill.ts): which window each
 // provider is asked for, and how an answer, a failure, an overflow or an unreadable archive moves its cursor.
@@ -198,6 +200,61 @@ test('backfill home day (C6): an event a re-merged archive kept off its time-day
   // Read again on its own day: no longer off.
   rememberHomeDay(home, '2024-07-01', off);
   assert.equal(home.has('efd_off'), false);
+});
+
+const node = (feedId: string, iso: string, revision = 1): EventNode => ({ feedId, eventTimeMs: Date.parse(iso), revision }) as EventNode;
+
+test('read days: an event of an archived day stays in its file whatever its time becomes; one of an in-tree day moves into a day that was read, and its old day is written again', () => {
+  const r = new ReadDays(new Set(['2024-06-29', '2024-06-30']));
+  r.add('2024-06-29', []); // archived and not in the tree: not known yet
+  r.add('2024-06-30', []);
+  r.add('2024-07-01', [node('efd_tree', '2024-07-01T23:59:58Z'), node('efd_back', '2024-07-01T00:00:01Z')]);
+  r.add('2024-07-02', []);
+  r.add('2024-06-30', [node('efd_arch', '2024-06-30T23:59:58Z'), node('efd_stay', '2024-06-30T12:00:00Z')]);
+  assert.deepEqual([...r.leftDays()], []);
+  const move = (id: string, iso: string): string => {
+    const n = r.nodes.get(id)!;
+    n.eventTimeMs = Date.parse(iso);
+    return r.dayOf(n);
+  };
+  assert.equal(move('efd_arch', '2024-07-01T00:00:03Z'), '2024-06-30');
+  assert.deepEqual([...r.leftDays()], []);
+  assert.equal(move('efd_tree', '2024-07-02T00:00:03Z'), '2024-07-02');
+  assert.deepEqual([...r.leftDays()], ['2024-07-01']);
+  assert.equal(move('efd_back', '2024-06-30T23:59:59Z'), '2024-06-30', 'an archived day that was pulled');
+  // A day this run did not read (archived and not pulled, or the live pipeline's) is never written: the event stays.
+  assert.equal(move('efd_back', '2024-06-29T23:59:59Z'), '2024-07-01');
+  assert.equal(move('efd_tree', '2024-07-03T00:00:01Z'), '2024-07-01');
+  assert.deepEqual([...r.leftDays()], []);
+  assert.equal(r.dayOf(node('efd_new', '2024-07-02T08:00:00Z')), '2024-07-02', 'an event this run minted: its time');
+});
+
+test('read days: an event in two day files is the copy with the highest revision, and the other file is written again without it', () => {
+  for (const [first, second] of [[1, 2], [2, 1]] as const) {
+    const r = new ReadDays(new Set(['2024-06-11', '2024-06-12']));
+    r.add('2024-06-11', [node('efd_x', '2024-06-12T00:00:03Z', first)]);
+    r.add('2024-06-12', [node('efd_x', '2024-06-12T00:00:03Z', second)]);
+    assert.equal(r.nodes.get('efd_x')!.revision, 2);
+    const kept = first > second ? '2024-06-11' : '2024-06-12';
+    assert.equal(r.dayOf(r.nodes.get('efd_x')!), kept);
+    assert.deepEqual([...r.leftDays()], [kept === '2024-06-11' ? '2024-06-12' : '2024-06-11']);
+  }
+  // The tree's file of an archived day is read before the archive's: the same day, the tree's copy unless it is older.
+  const r = new ReadDays(new Set(['2024-06-11']));
+  const inTree = node('efd_x', '2024-06-11T10:00:00Z', 2);
+  r.add('2024-06-11', [inTree]);
+  r.add('2024-06-11', [node('efd_x', '2024-06-11T10:00:00Z', 1)]);
+  assert.equal(r.nodes.get('efd_x'), inTree);
+  assert.deepEqual([...r.leftDays()], []);
+});
+
+test('archivedReadDays: the archived day of each row and, within a minute of midnight, the archived day across it; never a live day', () => {
+  const archived = new Set(['2024-06-10', '2024-06-11', '2024-06-12', '2026-09-20']);
+  const days = (...iso: string[]): string[] => [...archivedReadDays(iso.map((t) => Date.parse(t)), archived, LIVE_DAY)].sort();
+  assert.deepEqual(days('2024-06-12T00:00:03Z'), ['2024-06-11', '2024-06-12']);
+  assert.deepEqual(days('2024-06-11T23:59:30Z'), ['2024-06-11', '2024-06-12']);
+  assert.deepEqual(days('2024-06-11T12:00:00Z'), ['2024-06-11']);
+  assert.deepEqual(days('2024-06-20T12:00:00Z', '2026-09-20T12:00:00Z'), []);
 });
 
 // --- SHLTR-146: a source's retention (registry retentionDays). AFAD's event API answers from its newest 1,000 events

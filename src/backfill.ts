@@ -5,15 +5,15 @@ import { dayStartMs } from './backfill-cursor.js';
 import { backfillCfg } from './backfill-cfg.js';
 import {
   type BackfillCursorFile,
+  ReadDays,
   applyWindowResult,
+  archivedReadDays,
   closeBeyondRetention,
-  homeDayOf,
   openDispatchLines,
   partitionReadDays,
   planDays,
   planWindows,
   recordDispatchOutcome,
-  rememberHomeDay,
   saturatedReport,
   skipLine,
   sparseMonthPatterns,
@@ -200,50 +200,37 @@ async function main(): Promise<void> {
   const fieldsDropped = results.reduce((n, r) => n + (r.status.fields_dropped ?? 0), 0);
 
   // 3) Build a transient index from existing partitions across the union day range.
-  const transient = new Map<string, EventNode>();
+  // An event read from an archived day is written back to that day, and a day an event left is written again without it
+  // (backfill-plan.ts ReadDays), so no event is in two day files after the run.
+  const read = new ReadDays(archivedDays);
+  const transient = read.nodes;
   // Which days still have an in-tree partition (readDayPartitionNodes returns [] when the file
   // is absent). Such a day is fully in `transient`, so it stays writable even if its month's
   // archive is unreadable — see the write-back skip below.
   const inTreeDays = new Set<string>();
-  // An event kept off its time-day by the day file it is published in (a re-merged archive keeps an event whose time
-  // left the month in the member it was read from, src/remerge.ts `off_unit`): written back to that day, never moved, so
-  // a re-materialized day cannot lose it on the re-roll (C6).
-  const homeDay = new Map<string, string>();
-  const remember = (day: string, n: EventNode): void => rememberHomeDay(homeDay, day, n);
   // The fetch keeps rows up to a minute outside each window (src/providers.ts `inWindow`), so read the margin
   // days too: a row landing on the day before/after must merge into that day's events, never replace its partition
   // (partitionReadDays; never a live-owned day).
   for (const day of partitionReadDays(jobs, liveDay)) {
     const nodes = readDayPartitionNodes(root, day);
     if (nodes.length) inTreeDays.add(day);
-    for (const node of nodes) {
-      transient.set(node.feedId, node);
-      remember(day, node);
-    }
+    read.add(day, nodes);
   }
   // Pull the archived days this run's fetch actually lands on (from their Release tarballs)
   // into the transient BEFORE the Resolver is built, so their existing events are in its
   // identity index and the new source merges instead of re-minting. Bounded: only touched days.
-  const archivedTouched = new Set<string>();
-  for (const res of results) {
-    if (!res.status.ok) continue;
-    for (const o of res.obs) {
-      const day = eventDayKey(o.eventTimeMs);
-      if (day < liveDay && archivedDays.has(day)) archivedTouched.add(day);
-    }
-  }
+  const archivedTouched = archivedReadDays(
+    results.filter((r) => r.status.ok).flatMap((r) => r.obs.map((o) => o.eventTimeMs)),
+    archivedDays,
+    liveDay,
+  );
   // Months we could not read back: their archived, no-longer-in-tree days stay untouchable below —
   // `transient` holds only this run's fresh rows for those, so writing one truncates the day
   // (2026-07: −34.5k events).
   const failedMonths = new Set<string>();
   if (archivedTouched.size) {
     const arch = readArchivedDays(archives.list, archivedTouched);
-    for (const [day, nodes] of arch.days) {
-      for (const n of nodes) {
-        transient.set(n.feedId, n);
-        remember(day, n);
-      }
-    }
+    for (const [day, nodes] of arch.days) read.add(day, nodes);
     for (const m of arch.failedMonths) failedMonths.add(m);
     logLine(`backfill: pulled ${arch.days.size}/${archivedTouched.size} archived day(s) for merge`);
   }
@@ -333,13 +320,12 @@ async function main(): Promise<void> {
   const seqMarker = head.seq;
   let changedCount = 0;
   const changedDays = new Set<string>();
-  const dayOf = (n: EventNode): string => homeDayOf(homeDay, n);
   for (const raw of raws) {
     const r = resolver.ingest(raw, ingestTime);
     if (r.changed) {
       r.node.lastSeq = seqMarker;
       if (r.node.firstSeenSeq < 0) r.node.firstSeenSeq = seqMarker;
-      changedDays.add(dayOf(r.node));
+      changedDays.add(read.dayOf(r.node));
       changedCount++;
     }
   }
@@ -350,7 +336,7 @@ async function main(): Promise<void> {
     const r = resolver.withdrawZeroed(raw, ingestTime);
     if (r?.changed) {
       r.node.lastSeq = seqMarker;
-      changedDays.add(dayOf(r.node));
+      changedDays.add(read.dayOf(r.node));
       changedCount++;
       withdrawnCount++;
     }
@@ -359,9 +345,14 @@ async function main(): Promise<void> {
   // 5) Write back partitions for every touched day + update inventory.
   const byDay = new Map<string, EventNode[]>();
   for (const node of transient.values()) {
-    const day = dayOf(node);
+    const day = read.dayOf(node);
     if (day >= liveDay) continue;
     (byDay.get(day) ?? byDay.set(day, []).get(day)!).push(node);
+  }
+  // A day read that an event left is written with the events that remain, also when none does.
+  for (const day of read.leftDays()) {
+    changedDays.add(day);
+    if (!byDay.has(day)) byDay.set(day, []);
   }
   const inv: Inventory = loadInventory(root);
   let rewritten = 0;

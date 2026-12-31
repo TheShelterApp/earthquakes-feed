@@ -331,10 +331,65 @@ export function rememberHomeDay(homeDay: Map<string, string>, day: string, n: Pi
   else homeDay.delete(n.feedId);
 }
 
-/** The day backfill writes an event back to: the day file it was read from when that kept it off its time-day (so a
- *  re-materialized day never loses it on the re-roll), else its time-day (a repositioned event moves as before). */
+/** The day backfill writes an event back to: the day file it was read from when that keeps it (an archived day, or a day
+ *  file that already held it off its time-day), else its time-day (a repositioned event moves). */
 export const homeDayOf = (homeDay: ReadonlyMap<string, string>, n: Pick<EventNode, 'feedId' | 'eventTimeMs'>): string =>
   homeDay.get(n.feedId) ?? eventDayKey(n.eventTimeMs);
+
+/**
+ * The day files a run read into its transient index, and the day each event is written back to (src/backfill.ts):
+ *
+ *  - an event read from an archived day stays in that day's file whatever its time becomes, so the re-rolled month holds
+ *    it once; the next re-merge places it by its time (src/remerge.ts dayOf);
+ *  - an event read from a day that is only in the tree follows its time into another day that was read. It stays where it
+ *    is when that day was not (a live-owned day, an archived day that was not pulled): this run cannot write that file
+ *    with everything it holds;
+ *  - an event read from two day files is the copy with the highest revision, the first read on a tie.
+ *
+ * `leftDays` are the days read whose file holds an event that is written elsewhere now: they are written again without it.
+ */
+export class ReadDays {
+  readonly nodes = new Map<string, EventNode>();
+  private readonly homeDay = new Map<string, string>();
+  private readonly readFrom = new Map<string, string>();
+  private readonly olderCopies = new Set<string>();
+  private readonly known = new Set<string>();
+
+  constructor(private readonly archivedDays: ReadonlySet<string>) {}
+
+  /** The events of one day file; none for a day without one. */
+  add(day: string, nodes: readonly EventNode[]): void {
+    // An archived day that is not in the tree is known once its archive is read.
+    if (nodes.length || !this.archivedDays.has(day)) this.known.add(day);
+    for (const n of nodes) {
+      const kept = this.nodes.get(n.feedId);
+      const from = this.readFrom.get(n.feedId);
+      if (kept && kept.revision >= n.revision) {
+        if (from !== day) this.olderCopies.add(day);
+        continue;
+      }
+      if (from !== undefined && from !== day) this.olderCopies.add(from);
+      this.nodes.set(n.feedId, n);
+      this.readFrom.set(n.feedId, day);
+      if (this.archivedDays.has(day)) this.homeDay.set(n.feedId, day);
+      else rememberHomeDay(this.homeDay, day, n);
+    }
+  }
+
+  dayOf(n: Pick<EventNode, 'feedId' | 'eventTimeMs'>): string {
+    const day = homeDayOf(this.homeDay, n);
+    return this.known.has(day) ? day : (this.readFrom.get(n.feedId) ?? day);
+  }
+
+  leftDays(): Set<string> {
+    const left = new Set(this.olderCopies);
+    for (const [id, day] of this.readFrom) {
+      const n = this.nodes.get(id);
+      if (!n || this.dayOf(n) !== day) left.add(day);
+    }
+    return left;
+  }
+}
 
 /**
  * The days a run's windows read and write (SHLTR-149, the sparse checkout of backfill.yml): every day from the first
@@ -376,6 +431,22 @@ export function partitionReadDays(jobs: ReadonlyArray<Pick<Job, 'startMs' | 'end
     const d = eventDayKey(ms);
     if (d >= liveDay) break; // never touch live-owned days
     out.push(d);
+  }
+  return out;
+}
+
+/**
+ * The archived days whose events a run pulls back before it ingests rows with these origin times: each row's day and,
+ * for a row within WINDOW_SLACK_MS of midnight, the day across it (partitionReadDays reads the same margin in the tree):
+ * the row may be a new solution of an event archived on the other side.
+ */
+export function archivedReadDays(timesMs: Iterable<number>, archivedDays: ReadonlySet<string>, liveDay: string): Set<string> {
+  const out = new Set<string>();
+  for (const t of timesMs) {
+    for (const ms of [t - WINDOW_SLACK_MS, t, t + WINDOW_SLACK_MS]) {
+      const day = eventDayKey(ms);
+      if (day < liveDay && archivedDays.has(day)) out.add(day);
+    }
   }
   return out;
 }

@@ -15,13 +15,16 @@ import { loadRegistry } from './providers.js';
 import {
   type ContextMeta,
   type MergeMeta,
+  REPEATED_KEYS_LISTED,
   type RemergeResult,
   type UnitSnapshot,
   magnitudeCounts,
   mergeMeta,
+  newestCopies,
   remergeGateProblems,
   remergeNodes,
   remergedDayFiles,
+  repeatedLiveKeys,
   snapshotUnit,
   normalizeUnit,
   usgsResidual,
@@ -61,6 +64,10 @@ import type { EventNode, ProviderConfig } from './types.js';
  * merge of the newer month retires. A month whose remediated day was built on another asset than the entry's, or that
  * fails a gate, is blocked (remerge-blocked.txt, read by the health workflow as walk-blocked-remerge) and nothing of it
  * is uploaded.
+ *
+ * Two things a month can already hold are reported (a warning, the merge block) and do not block it: a source id that is
+ * live in two events (`merge.repeated_keys`; both stay, a source may use one id for two quakes), and one event in two
+ * day files (`merge.dropped_copies`; the copy with the highest revision is the unit's).
  */
 
 export const ARCHIVE_EDITION_KIND = 'earthquakes-feed/archive-edition';
@@ -141,6 +148,10 @@ export interface MonthReport {
   ms: number;
   /** Live M4.5+ earthquakes without a usgs row after the merge (remerge.ts usgsResidual). */
   residual?: { near: number; far: number };
+  /** Source ids live in two events before and after the merge, all of them (merge.repeated_keys lists the first). */
+  repeated_keys?: number;
+  /** Lines left out for a later revision of the event in another day file (remerge.ts newestCopies). */
+  dropped_copies?: number;
   /** The input normalization's counts (remerge.ts normalizeUnit). */
   normalized?: import('./remerge.js').NormalizeCounts;
   /** The unit's days, [first, last]. */
@@ -225,7 +236,7 @@ function readTreeDayDefault(root: string, day: string): string {
  *  current edition (before the 3-year layer), else the data branch's day partition. Also the `into_newer` survivors the
  *  sources' merge metadata name (an older unit's anchors). */
 function contextDays(ctx: RemergeArchivesCtx, cache: AssetCache, days: string[], merged: ReadonlyMap<string, { asset: string; members: Members }>): { nodes: EventNode[]; meta: ContextMeta | null; intoNewer: string[] } {
-  const nodes: EventNode[] = [];
+  const read: { day: string; node: EventNode }[] = [];
   const labels: string[] = [];
   const shas: string[] = [];
   const found: string[] = [];
@@ -260,12 +271,12 @@ function contextDays(ctx: RemergeArchivesCtx, cache: AssetCache, days: string[],
       label = text ? 'data:events' : '';
     }
     if (!text) continue;
-    for (const node of textNodes(text)) nodes.push(node);
+    for (const node of textNodes(text)) read.push({ day, node });
     found.push(day);
     if (label && !labels.includes(label)) labels.push(label);
     if (sha && !shas.includes(sha)) shas.push(sha);
   }
-  return { nodes, meta: found.length ? { label: labels.join(' + '), sha256: shas.length === 1 ? shas[0]! : null, days: found } : null, intoNewer };
+  return { nodes: newestCopies(read).nodes, meta: found.length ? { label: labels.join(' + '), sha256: shas.length === 1 ? shas[0]! : null, days: found } : null, intoNewer };
 }
 
 function writeAssetLocal(ctx: RemergeArchivesCtx, tag: string, file: string): void {
@@ -408,14 +419,9 @@ export function remergeMonth(
     memberText.set(day, text);
     remediated.push(ed);
   }
-  const own: EventNode[] = [];
-  const memberDay = new Map<string, string>();
-  for (const [day, text] of [...memberText].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    for (const n of textNodes(text)) {
-      own.push(n);
-      memberDay.set(n.feedId, day);
-    }
-  }
+  const { nodes: own, memberDay, dropped } = newestCopies(
+    [...memberText].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([day, text]) => textNodes(text).map((node) => ({ day, node }))),
+  );
   const days = [...memberText.keys()].sort();
   const first = days[0]!;
   const last = days[days.length - 1]!;
@@ -453,6 +459,7 @@ export function remergeMonth(
   }
   const gates = remergeGateProblems(before, own, res);
   if (gates.length) return { blocked: `${period}: gates: ${gates.slice(0, 5).join('; ')}` };
+  const repeated = repeatedLiveKeys(own);
   const dayFiles = remergedDayFiles(own, res);
   // 5. The archive asset: the day files and _archive.json, under the next free name after the indexed ones. The output is
   // deterministic, so an earlier run's upload of that name whose commit never landed has exactly these bytes and is
@@ -486,6 +493,8 @@ export function remergeMonth(
         newer: newer.meta,
         anchored,
         normalized,
+        repeated,
+        droppedCopies: dropped.length,
       }),
       count: own.length,
       live,
@@ -536,7 +545,7 @@ export function remergeMonth(
   for (const r of remediated) {
     const text = dayFiles.get(r.day) ?? '';
     const nodes = mergedDays.get(r.day) ?? [];
-    const problems = editionProblems(r.day, nodes, mergedDays);
+    const problems = editionProblems(r.day, nodes, mergedDays, new Set(repeated.map((x) => x.key)));
     if (problems.length) return { blocked: `${period}: the refreshed edition of ${r.day} fails its check: ${problems.slice(0, 3).join('; ')}` };
     refreshed.push(refreshedEdition(ctx, r, prevEditionText.get(r.asset) ?? '', r.day, text, nodes, res, { tag, asset, sha256: sum }));
   }
@@ -580,10 +589,19 @@ export function remergeMonth(
     slowest_ms: res.steps.slowest_ms,
     ms: Math.round(performance.now() - t0),
     residual: usgsResidual(own),
+    ...(repeated.length ? { repeated_keys: repeated.length } : {}),
+    ...(dropped.length ? { dropped_copies: dropped.length } : {}),
     normalized,
     first_day: first,
     last_day: last,
   }, meta, own);
+  const listed = <T>(list: readonly T[], text: (x: T) => string): string => list.slice(0, REPEATED_KEYS_LISTED).map(text).join('; ') + (list.length > REPEATED_KEYS_LISTED ? '; ...' : '');
+  if (repeated.length) {
+    console.log(annotate('warning', `remerge: ${period} is merged with ${repeated.length} source id(s) live in two events, as before the merge: ${listed(repeated, (x) => `${x.key} in ${x.events.join(' and ')}`)}`));
+  }
+  if (dropped.length) {
+    console.log(annotate('warning', `remerge: ${period} held ${dropped.length} event(s) in two day files, the highest revision is kept: ${listed(dropped, (x) => `${x.feedId} of ${x.keptDay}, not ${x.day}`)}`));
+  }
   return { period, base_sha256: entry.sha256, entry: next, remediation_editions: refreshed.map((r) => r.ref) };
 }
 

@@ -10,7 +10,7 @@ import { Resolver } from '../src/dedup.js';
 import { feedSideSteps, runFeedSideSteps } from '../src/heal.js';
 import { LogBuffer, observationToRaw } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import { anchorCounts, remergeGateProblems, remergeNodes, remergedDayFiles, snapshotUnit } from '../src/remerge.js';
+import { REPEATED_KEYS_LISTED, anchorCounts, mergeMeta, newestCopies, remergeGateProblems, remergeNodes, remergedDayFiles, repeatedLiveKeys, snapshotUnit } from '../src/remerge.js';
 import type { EventNode, Observation, RawObs } from '../src/types.js';
 
 // The offline re-merge (src/remerge.ts, C3) and the Resolver's context options (C1): pinned / frozen context, the pair
@@ -331,6 +331,52 @@ test('gates: a lost id, a lost row, a dangling pointer, a chain and a key live t
     ['live twice', (ns) => ns.map((n) => (n.feedId === loser.feedId ? { ...n, state: 'live' as const } : n)), /is live in/],
   ];
   for (const [label, mutate, re] of variants) assert.match(remergeGateProblems(before, mutate(own.map((n) => structuredClone(n))), res).join('\n'), re, label);
+});
+
+test('gates: a source id live in two events before the merge may stay so, also when one of them folds; one more event holding it is refused', () => {
+  // EMSC used one id for two quakes, on the 3rd and on the 11th; the second is part of a split M6.
+  const own = [...split([obs('emsc', '20240611_test', { eventTimeMs: START + 2 * DAY, lat: -30, mag: 4 }), ...m6Split()]).values()];
+  const held = own.filter((n) => n.chosenProvider === 'emsc').map((n) => n.feedId).sort();
+  assert.deepEqual(repeatedLiveKeys(own), [{ key: 'emsc:20240611_test', events: held }]);
+  const before = snapshotUnit(own);
+  const res = remerge(own);
+  const after = repeatedLiveKeys(own);
+  assert.equal(res.live_after, 2, 'the split M6 folds, the quake of the 3rd stays');
+  assert.equal(after.length, 1);
+  assert.equal(after[0]!.events.length, 2);
+  assert.notDeepEqual(after[0]!.events, held, 'the survivor of the fold holds the id now');
+  assert.deepEqual(remergeGateProblems(before, own, res), []);
+  // The same id live in one event more than before, or another id live in a second event: the merge made it.
+  const third = own.find((n) => n.state === 'superseded')!;
+  const withRow = (row: string): EventNode[] =>
+    clone(own).map((n) => (n.feedId === third.feedId ? { ...n, state: 'live' as const, provenance: [own.flatMap((x) => x.provenance).find((r) => r.nativeId === row)!] } : n));
+  assert.match(remergeGateProblems(before, withRow('20240611_test'), res).join('\n'), /emsc:20240611_test is live in efd_\w+ and efd_\w+ and efd_\w+/);
+  assert.match(remergeGateProblems(before, withRow('us6000test'), res).join('\n'), /usgs:us6000test is live in efd_\w+ and efd_\w+$/m);
+});
+
+test('merge metadata: the first repeated ids are listed, nothing is added when there is none', () => {
+  const own = [...split(m6Split()).values()];
+  const res = remerge(own);
+  const o = { epoch: 1, ingestTime: IT, from: null, older: null, newer: null, anchored: new Set<string>() };
+  const none = mergeMeta(res, { ...o, repeated: [], droppedCopies: 0 });
+  assert.deepEqual(none, mergeMeta(res, o));
+  assert.ok(!('repeated_keys' in none) && !('dropped_copies' in none));
+  const many = Array.from({ length: REPEATED_KEYS_LISTED + 5 }, (_, i) => ({ key: `emsc:${i}`, events: ['efd_a', 'efd_b'] }));
+  const meta = mergeMeta(res, { ...o, repeated: many, droppedCopies: 2 });
+  assert.deepEqual(meta.repeated_keys, many.slice(0, REPEATED_KEYS_LISTED));
+  assert.equal(meta.dropped_copies, 2);
+});
+
+test('newestCopies: an event read from two day files is the copy with the highest revision, whichever file comes first', () => {
+  const [a, b] = [...split([obs('usgs', 'us7000a'), obs('usgs', 'us7000b', { lat: 40 })]).values()] as [EventNode, EventNode];
+  const newer = { ...structuredClone(a), revision: a.revision + 1 };
+  const forward = newestCopies([{ day: '2024-06-11', node: a }, { day: '2024-06-11', node: b }, { day: '2024-06-12', node: newer }]);
+  assert.deepEqual(forward.nodes, [newer, b]);
+  assert.equal(forward.memberDay.get(a.feedId), '2024-06-12');
+  assert.deepEqual(forward.dropped, [{ feedId: a.feedId, day: '2024-06-11', keptDay: '2024-06-12' }]);
+  const back = newestCopies([{ day: '2024-06-11', node: newer }, { day: '2024-06-12', node: a }]);
+  assert.deepEqual(back.nodes, [newer]);
+  assert.deepEqual(back.dropped, [{ feedId: a.feedId, day: '2024-06-12', keptDay: '2024-06-11' }]);
 });
 
 test('normalization (REMERGE_RULES 3, row-normalize.ts): archived AFAD rows stored 3 h early are re-timed by the PF-5e rule in AFAD-only events, left in mixed ones; then they fold with the quake', async () => {

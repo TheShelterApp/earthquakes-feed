@@ -1483,7 +1483,9 @@ request like any other error; the other sources go on.
   revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with
   revisions held keeps its cursor and asks for the same window again.
 - **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
-  attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
+  attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them. One event holds at most
+  10,000 origins and 10,000 magnitudes (an answer with more is unreadable), and one day answer at most 20,000 events (a
+  day with more is handled as one over its byte cap).
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
   up to https); a redirect anywhere else fails the request and is not followed. A source with a pinned certificate
   follows none.
@@ -2720,7 +2722,7 @@ of the event), `created` (the source's creation time of the event, QuakeML), `ve
 `lat`, `lon`, `depth` km, `mag`, `magType`, `status` = ComCat `review-status` / GeoNet `quality` / QuakeML
 `evaluationMode`, `evaluation`, `source` = ComCat product source or QuakeML agency, `version`; oldest publication
 first), `deleted` (ComCat), `missing` (why there is no version: `http 404`, `no history`, `not in the day answer`,
-`answer too large`, …)
+`answer too large`, `id is not well-formed text`, …)
 and `collected` (a version published later is not in it). Each chunk's data carries its source's licence and
 attribution (registry, [ATTRIBUTIONS.md](ATTRIBUTIONS.md)).
 
@@ -2773,14 +2775,18 @@ the deep pilot era's 157,212 ComCat events, 2022-07-01 to 2023-07-06, as its edi
 day and a half, GeoNet's 22,000 about 13 hours, and the day sources (1–10 s per answer, about six months of days a run) six to eight
 hourly runs each; then each run
 takes the newly frozen day (about 400 ComCat requests). Failures: three retries per request (2, 8, 30 s, Retry-After
-honoured); a lane that still fails stops for the run and resumes there; a corrupt line of the day partition the lane
+honoured); a lane that still fails stops for the run and resumes there; a pause that would end after the run's 30
+minutes is not waited and no retry starts after them: the lane resumes there next run, with no failure counted; a lane
+that fails with an error of its own loses its work of the run and counts a failure, and the other lanes are uploaded;
+once a lane holds 200,000 records it takes no further day in that run; a stored id that is not well-formed text is not
+asked for and is recorded as missing (`id is not well-formed text`); a corrupt line of the day partition the lane
 reads its ids from is skipped with a warning, not a stop; 50 answers in a row without the event stop a
 lane (its streak is asked again); a day source's day answered with 204 or 404 is checked against the last day the node
 had content for: content there now means the node is up and the day's reports are recorded as missing at once (USP
 answered 204 for 2026-08-25, whose one report it no longer lists); with no such day yet, or with that day empty too (a
 node that is down), the day is asked again in the next two runs before it is recorded as missing; an answer over its cap
-(*What a source may answer*) is not retried within the run, and after three such runs the day, or for a one-event source
-that one report, is recorded as missing (`answer too large`) and the lane goes on; a one-off slice (`FIRST_SOLUTIONS_DAYS`)
+(*What a source may answer*: bytes, or events of a day) is not retried within the run, and after three such runs the
+day, or for a one-event source that one report, is recorded as missing (`answer too large`) and the lane goes on; a one-off slice (`FIRST_SOLUTIONS_DAYS`)
 asks such a day again; any other refusal stops the lane; a source failing 24 runs in a row warns, from 72 the run turns
 red about once a day. A run whose upload fails keeps that source's cursor where it was. A run whose commit job never
 lands (until round 14 GitHub cancelled a commit job waiting for the writer lock whenever another writer queued behind

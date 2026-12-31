@@ -1,5 +1,6 @@
 // GitHub's workflow runs and artifacts in memory, for the tests of scripts/lib/trusted-runs.mjs and of the jobs that use
-// it: `get` answers the four API paths the search reads the way GitHub does (newest first, pages of 100, total_count).
+// it, and of the heartbeat Worker: `get` answers the API paths they read the way GitHub does (newest first, pages of up
+// to 100, total_count).
 
 export const REPO_ID = 42;
 export const FORK_ID = 7;
@@ -11,6 +12,10 @@ export interface FakeRun {
   head_branch: string;
   created_at: string;
   conclusion: string | null;
+  /** Default: completed. */
+  status?: string;
+  /** When it ended, for a completed run. */
+  updated_at?: string;
   repository: { id: number };
   head_repository: { id: number } | null;
 }
@@ -93,10 +98,15 @@ export class FakeGitHub {
       const all = newest(this.artifacts.filter((a) => a.workflow_run?.id === Number(m![1]) && a.name === q.get('name')));
       return { total_count: all.length, artifacts: page(all) };
     }
+    const inStatus = (r: FakeRun): boolean => !q.has('status') || (r.status ?? 'completed') === q.get('status');
+    if (at === 'runs') {
+      const all = newest([...this.runs.values()].filter((r) => r.event === q.get('event') && inStatus(r)));
+      return { total_count: all.length, workflow_runs: page(all) };
+    }
     if ((m = /^workflows\/([^/]+)\/runs$/.exec(at))) {
       const since = q.get('created') ? Date.parse(q.get('created')!.replace(/^>=/, '')) : 0;
       const all = newest(
-        [...this.runs.values()].filter((r) => r.path === `.github/workflows/${m![1]}` && r.head_branch === q.get('branch') && r.event === q.get('event') && Date.parse(r.created_at) >= since),
+        [...this.runs.values()].filter((r) => r.path === `.github/workflows/${m![1]}` && r.head_branch === q.get('branch') && r.event === q.get('event') && inStatus(r) && Date.parse(r.created_at) >= since),
       );
       return { total_count: all.length, workflow_runs: page(all) };
     }

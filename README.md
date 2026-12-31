@@ -324,6 +324,9 @@ apart) queued ahead of every aggregate run and the live manifest went 1 h 47 min
   itself 0–2 s. `archive` (4 runs a day) and `derive` (by hand) keep the full checkout: each reads most of the tree.
 - **Health watches it.** `feed:writer-queue` (P2) opens when more than 3 writer runs wait, or when the live manifest is
   older than 15 minutes while any does ([Health watchdogs](#health-watchdogs-githubworkflowshealthyml)).
+- **The heartbeat frees it.** While `aggregate` runs wait and none has finished for 20 minutes, the heartbeat Worker
+  cancels unfinished pull request runs from other repositories
+  ([The heartbeat Worker](#the-heartbeat-worker-heartbeat)).
 
 **Pacing.** Dispatch at most 2 writer runs at a time and the next ones as those finish, e.g. a refill of many windows:
 
@@ -400,11 +403,22 @@ failed dispatch releases its claim so a later activation of the minute may retry
 skipped as stale, and an unreachable ledger never stops a dispatch. Each activation logs `dispatch …` or
 `skip …: duplicate|stale`; Workers Logs keep these lines for a few days (`[observability]` in `heartbeat/wrangler.toml`),
 and `wrangler tail` shows them live.
+
+After each `aggregate` dispatch the Worker looks whether the feed's own runs still finish (`releaseHeldGroups`). GitHub
+matches a concurrency group by name over every run of the repository, pull requests included, and the Worker is outside
+those groups. While dispatched `aggregate` runs have not finished for 20 minutes, or `health` runs for 45 (a cancelled
+run does not count as finished), it cancels the unfinished pull request runs that come from **other repositories**, the
+running ones first, at most 10 a tick, and logs `cancel run <id> …` for each and one `held: …` line. It never cancels a
+run of this repository, scheduled, dispatched or a pull request's. While both workflows finish on time it cancels
+nothing, and a workflow that is not being dispatched (a disabled one) is not held; when a read fails, it logs
+`release failed: …` and the next tick tries again. The step has its own 10-second limit and starts after the dispatch was sent. A pull request check
+cancelled this way can be run again.
+
 **Deploy it only from `main`:** `bash heartbeat/deploy.sh` refuses unless the checkout is exactly
-`origin/main` with no local change under `heartbeat/` and `wrangler whoami` names `FEED_HEARTBEAT_CF_EMAIL` (a
-heartbeat on another account would dispatch every workflow a second time), and tags the version with the main commit
-(`wrangler deployments list` lists oldest first; the active version is the last entry). A change
-to the Worker goes through a pull request like any other code and is deployed after the merge.
+`origin/main` with no local change under `heartbeat/` or in `scripts/lib/trusted-runs.mjs` (the one module it imports
+from elsewhere) and `wrangler whoami` names `FEED_HEARTBEAT_CF_EMAIL` (a heartbeat on another account would dispatch
+every workflow a second time), and tags the version with the main commit (`wrangler deployments list` lists oldest
+first; the active version is the last entry). A change to the Worker goes through a pull request like any other code and is deployed after the merge.
 
 ### The state Worker (`state/`)
 

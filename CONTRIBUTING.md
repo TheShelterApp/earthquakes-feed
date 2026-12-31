@@ -99,6 +99,8 @@ npm test          # identity / dedup / order-independence
 npm run typecheck
 ```
 
-Open a PR against `main`; `validate.yml` runs typecheck + tests. By contributing you
+Open a PR against `main`; `validate.yml` runs typecheck + tests. While the feed's own runs are held up, open runs of pull
+requests from forks are cancelled (README *The heartbeat Worker*): a cancelled check says nothing about your change and
+is run again later. By contributing you
 agree your contribution is licensed under [CDLA-Permissive-2.0](LICENSE) (data) and
 that any source you add is redistributable as factual data (see [TAKEDOWN.md](TAKEDOWN.md)).

@@ -7,7 +7,9 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ACCEPT_MINUTES, KEEP_MINUTES, SCHEMA, claimMinute, releaseMinute, type Sql } from '../heartbeat/src/ledger.js';
-import worker, { DAILY, inputsFor, workflowFor } from '../heartbeat/src/worker.js';
+import worker, { DAILY, HELD_AFTER_MINUTES, MAX_CANCELS, PULL_REQUEST_EVENTS, UNFINISHED_STATUSES, inputsFor, workflowFor } from '../heartbeat/src/worker.js';
+import { OPEN_RUN_STATUSES } from '../scripts/writer-queue.mjs';
+import { FORK_ID, FakeGitHub, REPO_ID } from './fixtures/github-runs.js';
 
 // The heartbeat Worker's fan-out (heartbeat/src/worker.js): one per-minute cron, at most one workflow per minute, and
 // exactly one dispatch per (workflow, intended minute) through the dispatch ledger (heartbeat/src/ledger.js).
@@ -199,7 +201,9 @@ type Status = number | 'network';
 /**
  * The Worker with its dispatch ledger on node:sqlite (claim and release go through async calls, as the Durable Object's
  * RPC does) and a fake GitHub answering `statuses` in order, then 204. `activate` runs one cron activation per
- * scheduledTime (in order, or all at once with `concurrent`), with the ledger's clock `lateMs` after the scheduledTime.
+ * scheduledTime (in order, or all at once with `concurrent`), with the clock (the ledger's and Date.now) `lateMs` after
+ * the scheduledTime. Its runs are read from `github` (none by default) and a cancel goes to `cancel`; both are apart from
+ * `calls`, which holds the dispatches.
  */
 function harness(statuses: Status[] = [], ledgerDown = false) {
   const sql = sqliteSql();
@@ -219,6 +223,12 @@ function harness(statuses: Status[] = [], ledgerDown = false) {
       },
     },
   };
+  const github = new FakeGitHub();
+  const cancelled: number[] = [];
+  const hooks: { cancel: (id: number) => Response; hang: RegExp | null } = {
+    cancel: () => new Response('{}', { status: 202 }),
+    hang: null,
+  };
   const calls: { url: string; workflow: string; body: unknown }[] = [];
   const logs: string[] = [];
   const failures: unknown[] = [];
@@ -226,7 +236,21 @@ function harness(statuses: Status[] = [], ledgerDown = false) {
     const realFetch = globalThis.fetch;
     const realLog = console.log;
     const realError = console.error;
-    globalThis.fetch = (async (url: string, init: { body: string }) => {
+    const realNow = Date.now;
+    Date.now = () => now;
+    globalThis.fetch = (async (url: string, init: { method?: string; body: string; headers: Record<string, string>; signal: AbortSignal }) => {
+      assert.equal(init.headers.authorization, 'Bearer test-token');
+      const path = String(url).replace('https://api.github.com', '');
+      if (!path.endsWith('/dispatches')) {
+        if (hooks.hang?.test(path)) {
+          return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted', 'AbortError'))));
+        }
+        const m = /\/actions\/runs\/(\d+)\/cancel$/.exec(path);
+        if (!m) return Response.json(await github.get(path));
+        assert.equal(init.method, 'POST');
+        cancelled.push(Number(m[1]));
+        return hooks.cancel(Number(m[1]));
+      }
       calls.push({ url: String(url), workflow: String(url).split('/').at(-2)!, body: JSON.parse(init.body) });
       const status = statuses.shift() ?? 204;
       if (status === 'network') throw new TypeError('fetch failed');
@@ -263,10 +287,11 @@ function harness(statuses: Status[] = [], ledgerDown = false) {
       globalThis.fetch = realFetch;
       console.log = realLog;
       console.error = realError;
+      Date.now = realNow;
     }
   };
   const dispatched = (workflow: string): number => calls.filter((c) => c.workflow === workflow).length;
-  return { sql, names, calls, logs, failures, activate, dispatched };
+  return { sql, names, calls, logs, failures, activate, dispatched, github, cancelled, hooks };
 }
 
 test('heartbeat: two activations of one minute dispatch once (2026-10-14: scheduledTime :22 and :51)', async () => {
@@ -365,6 +390,187 @@ test('heartbeat: a ledger that cannot be reached does not stop the feed (fail op
   assert.equal(h.dispatched('aggregate.yml'), 1);
   assert.match(h.logs[0]!, /^ledger unavailable, dispatching unguarded aggregate\.yml 2026-10-14T10:05Z /);
   assert.match(h.logs[1]!, /^dispatch aggregate\.yml 2026-10-14T10:05Z /);
+});
+
+// --- The feed's own runs held: unfinished pull request runs of other repositories are cancelled --------------------------
+
+const TICK = '2026-12-20T10:05:22Z';
+const MIN = 60_000;
+const DISPATCH_LINE = 'dispatch aggregate.yml 2026-12-20T10:05Z (scheduledTime 2026-12-20T10:05:22.000Z)';
+
+/**
+ * A harness at TICK whose feed dispatched aggregate every 5 minutes and health every 15 for 3 hours; the runs that began
+ * more than `aggregateMin` (`healthMin`) ago took 2 minutes, the later ones have not finished: aggregate runs wait, and a
+ * waiting health run is cancelled by the next one, as GitHub does in a group without `queue: max`.
+ */
+function held({ aggregateMin = 0, healthMin = 0 }: { aggregateMin?: number; healthMin?: number }) {
+  const h = harness();
+  const at = Date.parse(TICK);
+  let id = 1_000;
+  const add = (file: string, everyMin: number, offsetMin: number, stuckMin: number): void => {
+    for (let ago = 180 + offsetMin; ago >= 0; ago -= everyMin) {
+      const done = ago > stuckMin && ago >= 2;
+      const replaced = !done && file === 'health.yml' && ago >= everyMin;
+      const endMs = at - (ago - (done ? 2 : everyMin)) * MIN;
+      h.github.run(id++, file, at - ago * MIN, {
+        status: done || replaced ? 'completed' : 'pending',
+        conclusion: done ? 'success' : replaced ? 'cancelled' : null,
+        updated_at: new Date(done || replaced ? endMs : at - ago * MIN).toISOString(),
+      });
+    }
+  };
+  add('aggregate.yml', 5, 0, aggregateMin);
+  add('health.yml', 15, 13, healthMin);
+  const lists = (): string[] => h.github.calls.filter((c) => /\/actions\/runs\?/.test(c));
+  /** An unfinished pull request run of another repository, unless `over` says otherwise. */
+  const pull = (runId: number, over: Parameters<FakeGitHub['run']>[3] = {}): void => {
+    h.github.run(runId, 'validate.yml', at - 30 * MIN + runId, { event: 'pull_request', head_branch: 'change', status: 'in_progress', conclusion: null, head_repository: { id: FORK_ID }, ...over });
+  };
+  return { ...h, lists, pull, at };
+}
+
+test('heartbeat: while aggregate runs are held, the unfinished pull request runs of other repositories are cancelled and logged, no other run', async () => {
+  const h = held({ aggregateMin: 25 });
+  const own = { head_repository: { id: REPO_ID } };
+  h.pull(5_001);
+  h.pull(5_002, { event: 'pull_request_review', status: 'queued' });
+  h.pull(5_003, { event: 'pull_request_review_comment', status: 'pending', head_repository: null });
+  // This repository's own runs, whatever started them, a finished run, and one that does not say where it comes from.
+  h.pull(6_001, own);
+  h.pull(6_002, { ...own, event: 'pull_request_review' });
+  h.pull(6_003, { ...own, event: 'schedule', head_branch: 'main' });
+  h.pull(6_004, { ...own, event: 'workflow_dispatch', head_branch: 'main' });
+  h.pull(6_005, { status: 'completed', conclusion: 'success' });
+  h.pull(6_006, { head_repository: undefined });
+  await h.activate([TICK]);
+  assert.deepEqual(h.cancelled, [5_001, 5_002, 5_003]);
+  assert.deepEqual(h.logs, [
+    DISPATCH_LINE,
+    `cancel run 5001 (pull_request from repository ${FORK_ID})`,
+    `cancel run 5002 (pull_request_review from repository ${FORK_ID})`,
+    'cancel run 5003 (pull_request_review_comment from a deleted repository)',
+    'held: aggregate.yml last finished 28 min ago; 3 pull request run(s) of other repositories to cancel',
+  ]);
+  assert.equal(h.dispatched('aggregate.yml'), 1);
+  assert.deepEqual(h.failures, []);
+  // Every unfinished state the writer queue reads is looked at.
+  assert.deepEqual([...UNFINISHED_STATUSES].sort(), [...OPEN_RUN_STATUSES].sort());
+  for (const s of UNFINISHED_STATUSES) for (const e of PULL_REQUEST_EVENTS) assert.ok(h.lists().some((c) => c.includes(`event=${e}&status=${s}&`)), `${e} ${s}`);
+  assert.ok(h.calls.length + h.github.calls.length + h.cancelled.length <= 50, 'the Workers free plan: 50 requests per activation');
+});
+
+test('heartbeat: a held health group is released too, although its waiting runs end as cancelled', async () => {
+  const h = held({ healthMin: 60 });
+  h.pull(5_001);
+  await h.activate([TICK]);
+  assert.deepEqual(h.cancelled, [5_001]);
+  assert.match(h.logs.at(-1)!, /^held: health\.yml last finished \d+ min ago; 1 pull request run/);
+  assert.deepEqual(HELD_AFTER_MINUTES, { 'aggregate.yml': 20, 'health.yml': 45 });
+});
+
+test('heartbeat: while aggregate and health runs finish on time, no pull request run is listed or cancelled', async () => {
+  for (const wait of [{}, { aggregateMin: 14, healthMin: 30 }]) {
+    const h = held(wait);
+    h.pull(5_001);
+    await h.activate([TICK]);
+    assert.deepEqual(h.cancelled, []);
+    assert.deepEqual(h.lists(), []);
+    assert.deepEqual(h.logs, [DISPATCH_LINE]);
+  }
+  // Two small reads on a normal tick, and none on another workflow's minute.
+  const h = held({});
+  await h.activate([TICK]);
+  assert.equal(h.github.calls.length, 2);
+  for (const c of h.github.calls) assert.match(c, /&per_page=5$/);
+  await h.activate(['2026-12-20T10:07:22Z', '2026-12-20T10:26:22Z']);
+  assert.equal(h.github.calls.length, 2);
+});
+
+test("heartbeat: a failed run and one of the workflow's own cron count as finished; a pull request's run of the same file does not", async () => {
+  const recent = (h: ReturnType<typeof held>, over: Parameters<FakeGitHub['run']>[3]): void => {
+    h.pull(5_001);
+    h.github.run(9_000, 'aggregate.yml', h.at - 10 * MIN, { status: 'completed', updated_at: new Date(h.at - 5 * MIN).toISOString(), ...over });
+  };
+  for (const over of [{ conclusion: 'failure' }, { event: 'schedule', conclusion: 'success' }]) {
+    const h = held({ aggregateMin: 25 });
+    recent(h, over);
+    await h.activate([TICK]);
+    assert.deepEqual(h.cancelled, [], JSON.stringify(over));
+  }
+  for (const over of [{ conclusion: 'cancelled' }, { event: 'pull_request', head_repository: { id: FORK_ID } }]) {
+    const h = held({ aggregateMin: 25 });
+    recent(h, over);
+    await h.activate([TICK]);
+    assert.deepEqual(h.cancelled, [5_001], JSON.stringify(over));
+  }
+});
+
+test('heartbeat: a workflow that is not being dispatched is not held (health disabled, or the first tick after an outage of the Worker)', async () => {
+  const h = held({});
+  for (const [id, run] of h.github.runs) if (Date.parse(run.created_at) > h.at - 90 * MIN) h.github.runs.delete(id);
+  h.github.run(8_000, 'aggregate.yml', h.at, { status: 'queued', conclusion: null });
+  h.pull(5_001);
+  await h.activate([TICK]);
+  assert.deepEqual(h.cancelled, []);
+  assert.deepEqual(h.logs, [DISPATCH_LINE]);
+});
+
+test('heartbeat: at most 10 runs are cancelled per tick, the running ones first, then the oldest; a refused cancel is logged and not repeated', async () => {
+  const h = held({ aggregateMin: 25 });
+  for (let i = 0; i < 27; i++) h.pull(5_000 + i, { status: 'queued' });
+  for (let i = 0; i < 3; i++) h.pull(5_100 + i);
+  h.hooks.cancel = (id) => (id === 5_101 ? new Response('{"message":"Cannot cancel a workflow run that is completed"}', { status: 409 }) : new Response('{}', { status: 202 }));
+  await h.activate([TICK]);
+  assert.equal(MAX_CANCELS, 10);
+  assert.equal(h.cancelled.length, 10);
+  assert.equal(new Set(h.cancelled).size, 10);
+  assert.deepEqual(h.cancelled.slice(0, 3), [5_100, 5_101, 5_102]);
+  assert.ok(h.cancelled.slice(3).every((id) => id < 5_100));
+  assert.equal(h.logs.filter((l) => l.startsWith('cancel run ')).length, 9);
+  assert.equal(h.logs.filter((l) => /^cancel failed run 5101 \(pull_request from repository 7\): Error: GitHub 409 /.test(l)).length, 1);
+  assert.deepEqual(h.failures, []);
+});
+
+test('heartbeat: a read that fails or never answers leaves the dispatch of the same tick sent and its claim standing', async (t) => {
+  for (const fail of [/workflows\/aggregate\.yml\/runs/, /workflows\/health\.yml\/runs/, /actions\/runs\?/]) {
+    const h = held({ aggregateMin: 25 });
+    h.pull(5_001);
+    h.github.fail = fail;
+    await h.activate([TICK, '2026-12-20T10:05:51Z']);
+    assert.equal(h.dispatched('aggregate.yml'), 1, String(fail));
+    assert.deepEqual(h.cancelled, []);
+    assert.deepEqual(h.failures, []);
+    assert.equal(h.logs[0], DISPATCH_LINE);
+    assert.match(h.logs[1]!, /^release failed: Error: HTTP 500/);
+    assert.match(h.logs[2]!, /: duplicate$/);
+  }
+
+  // No answer: the step ends at its own 10 s limit.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = held({ aggregateMin: 25 });
+  h.hooks.hang = /workflows\/health\.yml\/runs/;
+  let over = false;
+  const run = h.activate([TICK]).then(() => void (over = true));
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await settle();
+  assert.equal(h.logs[0], DISPATCH_LINE, 'the dispatch is sent and logged before the reads');
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.equal(over, false);
+  t.mock.timers.tick(1);
+  await run;
+  assert.match(h.logs.at(-1)!, /^release failed: AbortError/);
+  assert.equal(h.dispatched('aggregate.yml'), 1);
+  assert.deepEqual(h.failures, []);
+});
+
+test('heartbeat: a dispatch that GitHub refused is not followed by the release step', async () => {
+  const h = harness([503]);
+  await h.activate([TICK]);
+  assert.equal(h.failures.length, 1);
+  assert.deepEqual(h.github.calls, []);
 });
 
 test('heartbeat ledger: every minute still claimable keeps its row; older rows are pruned', () => {
@@ -471,8 +677,16 @@ test('heartbeat deploy.sh: deploys only from origin/main, and only as the expect
   assert.equal(res.status, 0, res.err);
   assert.equal(calls().at(-1), 'deploy|--dry-run|');
 
-  // A commit ahead of origin/main: refused, wrangler never runs.
+  // A local change to the module the Worker imports from outside heartbeat/: refused.
   const before = calls().length;
+  const imports = [...readFileSync(here('../heartbeat/src/worker.js'), 'utf8').matchAll(/^import .* from '(\.\.\/.*)';$/gm)].map((m) => m[1]);
+  assert.deepEqual(imports, ['../../scripts/lib/trusted-runs.mjs']);
+  mkdirSync(join(work, 'scripts/lib'), { recursive: true });
+  writeFileSync(join(work, 'scripts/lib/trusted-runs.mjs'), '// changed\n');
+  assert.match(run([], { FEED_HEARTBEAT_CF_EMAIL: 'owner@example.com' }).err, /trusted-runs\.mjs has local changes/);
+  assert.equal(calls().length, before);
+
+  // A commit ahead of origin/main: refused, wrangler never runs.
   writeFileSync(join(work, 'heartbeat/x.txt'), 'x');
   git('add', 'heartbeat/x.txt');
   git('commit', '-q', '-m', 'local');

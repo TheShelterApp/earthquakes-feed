@@ -9,8 +9,8 @@ compatibility_date = "2024-11-01"
 workers_dev = false
 preview_urls = false
 
-# Workers Logs keep the Worker's lines (dispatch, skip, a refused dispatch, the ledger's errors: src/worker.js) and one
-# entry per run, 1,440 a day. Full sampling: a dispatch that failed must leave a trace.
+# Workers Logs keep the Worker's lines (dispatch, skip, a refused dispatch, the ledger's errors, held and cancel:
+# src/worker.js) and one entry per run, 1,440 a day. Full sampling: a dispatch that failed must leave a trace.
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -24,7 +24,8 @@ head_sampling_rate = 1
 # ONE per-minute cron (not three): the account is capped at 5 cron triggers on the
 # Workers free tier, so src/worker.js fans out by the scheduled minute instead — the
 # three schedules never share a minute, so behaviour is identical.
-# Needs a secret GH_PAT (fine-grained token, repo earthquakes-feed, Actions: write):
+# Needs a secret GH_PAT (fine-grained token, repo earthquakes-feed, Actions: write; it dispatches the workflows, reads
+# the runs and cancels held-up pull request runs of other repositories):
 #   cd heartbeat && wrangler secret put GH_PAT
 [triggers]
 crons = ["* * * * *"]

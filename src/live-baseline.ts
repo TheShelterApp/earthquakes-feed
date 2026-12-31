@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { annotate } from './actions-log.js';
 import { DATA_DIR, DOMAIN, EVENT_MAP_HORIZON_DAYS } from './config.js';
 import { eventDayKey, loadEventMap, writeIfChanged } from './bitemporal.js';
+import { fitDay } from './fit-days.js';
 import { LIVE_WINDOW_DAYS, addPartitionLines } from './live-sync.js';
 import { dayPartitionText, loadPartitionFormat, partitionPath, type PartitionFormat } from './partitions.js';
 import { FUTURE_LEEWAY_MS } from './summaries.js';
@@ -17,7 +18,7 @@ import type { EventNode } from './types.js';
  * previous derive run wrote. Until round 25 it read those lines from the day partitions that run committed to `data`;
  * from phase 2 of option 4 the unfrozen days are not committed (stage-data.ts), so the lines come from elsewhere:
  *
- * - The snapshot. A day partition is a pure function of the event map (partitions.ts dayPartitionText), and the event
+ * - The snapshot. A day partition is a pure function of the event map (fit-days.ts, dayPartitionText), and the event
  *   map a run checks out is the one the previous derive read: aggregate, the only writer of window days, commits it,
  *   derive rebuilds the views from that commit and never changes a window shard, and the side-index jobs (history,
  *   first-solutions, remediate) and backfill/archive write other files or days weeks old. So a step before the
@@ -93,8 +94,8 @@ export function baselineDays(nowMs: number): string[] {
   return out;
 }
 
-/** The day partitions of `days` rebuilt from event-map nodes, by day; a day without nodes is absent (derive writes no
- *  partition for it). */
+/** The day partitions of `days` rebuilt from event-map nodes, by day, as derive writes them (a day over its size limit
+ *  without the events fit-days.ts leaves out); a day without nodes is absent (derive writes no partition for it). */
 export function partitionTexts(nodes: Iterable<EventNode>, days: Iterable<string>, fmt: PartitionFormat): Map<string, string> {
   const want = new Set(days);
   const byDay = new Map<string, EventNode[]>();
@@ -102,7 +103,7 @@ export function partitionTexts(nodes: Iterable<EventNode>, days: Iterable<string
     const d = eventDayKey(n.eventTimeMs);
     if (want.has(d)) (byDay.get(d) ?? byDay.set(d, []).get(d)!).push(n);
   }
-  return new Map([...byDay].map(([d, ns]) => [d, dayPartitionText(ns, d, fmt)]));
+  return new Map([...byDay].map(([d, ns]) => [d, dayPartitionText(fitDay(ns), d, fmt)]));
 }
 
 /** The record derive commits for its run at `nowMs`: the sha256 of the partitions it wrote (`texts`) over

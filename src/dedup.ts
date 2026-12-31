@@ -1549,7 +1549,8 @@ export class Resolver {
     }
   }
 
-  private static solutionEqual(a: ProvenanceRow, r: RawObs): boolean {
+  /** Whether a report gives the solution its stored row holds: ingesting it then stores nothing. */
+  static solutionEqual(a: ProvenanceRow, r: RawObs): boolean {
     return (
       a.mag === r.mag &&
       a.magType === r.magType &&
@@ -1706,6 +1707,18 @@ export class Resolver {
     const row = node?.provenance.find((r) => r.provider === raw.provider && r.nativeId === raw.providerEventId);
     const stored = row ? this.stampOf(row) : null;
     return stored != null && raw.providerUpdatedMs < stored;
+  }
+
+  /** What a report is to the feed before it is ingested, by its id alone: `new` when no event holds or held the id,
+   *  `same` when its stored row gives the same solution, `revised` otherwise (another solution, or the id of a retired
+   *  event or of a row withdrawn since). */
+  reportKind(raw: RawObs): 'new' | 'same' | 'revised' {
+    const key = `${raw.provider}:${raw.providerEventId}`;
+    const fid = this.alias.get(key);
+    const node = fid ? this.resolveLive(fid) : undefined;
+    if (!node) return this.retired.has(key) ? 'revised' : 'new';
+    const row = node.provenance.find((r) => r.provider === raw.provider && r.nativeId === raw.providerEventId);
+    return row && Resolver.solutionEqual(row, raw) ? 'same' : 'revised';
   }
 
   /** An `updatedafter` observation from a catalog that may publish an event days after its

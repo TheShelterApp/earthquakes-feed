@@ -928,6 +928,24 @@ export const ABSENCE_WATCH_DAYS = 10;
  *  had 2,503 rows (AEC). */
 export const FETCH_LIMIT = envNumber('FETCH_LIMIT', 5000);
 
+// --- what one source may add (src/budget.ts) ---
+/** The sources asked over plain http (their `base` in providers/registry.json; no https host serves the same data):
+ *  they have the smaller day budget. */
+export const CLEARTEXT_PROVIDERS: ReadonlySet<string> = new Set(['koeri', 'mexico']);
+/** The most bytes the events and rows of one source take up in one UTC event day of the event map, for a source on https
+ *  and for a CLEARTEXT_PROVIDERS one. On 2026-12-20, the largest day so far, the largest share is about
+ *  0.7 MB (USGS, 329 rows). */
+export const PROVIDER_DAY_BYTES = 3 * 1024 * 1024;
+export const CLEARTEXT_PROVIDER_DAY_BYTES = 1024 * 1024;
+/** A new report of an https source from this magnitude on, and a revision of a report the feed holds, may use up to
+ *  PROVIDER_DAY_EXTRA times the day budget. */
+export const PROVIDER_DAY_EXTRA_MAG = 3;
+export const PROVIDER_DAY_EXTRA = 1.5;
+/** The most log lines revisions of one source's known reports may bring a run, and a UTC day. The most any source wrote
+ *  on 2026-12-29, new reports included, is 652 in the day (EMSC) and 21 in a run. */
+export const REVISIONS_PER_RUN = 2_000;
+export const REVISIONS_PER_DAY = 20_000;
+
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
 /** Sources whose `updatedafter` revision sweep runs every aggregate: the two FDSN nodes whose rows
  *  carry an update stamp (ComCat `updated`, EMSC `lastupdate`). */
@@ -990,7 +1008,19 @@ export const BREAKER_MASS_FAILURE_SHARE = 0.5;
 export const BREAKER_MASS_MIN_ASKED = 6;
 
 // --- derived views ---
+/** The most bytes one published GeoJSON file or day partition may have: validate.ts fails the deploy above it. */
 export const MAX_PUBLISHED_BYTES = 18 * 1024 * 1024;
+/** What derive lets a summary or a live delta grow to: below the gate, not at it. */
+export const PUBLISHED_BYTES_TARGET = MAX_PUBLISHED_BYTES * 0.9;
+/** The most bytes the events of one UTC day take up in its partition (src/fit-days.ts). The alerts gateway reads a day
+ *  of at most 8 MiB. The largest day so far is 3.2 MB (2026-12-20, 1,483 events). validate.ts warns from
+ *  DAY_BYTES_WARN on. */
+export const DAY_BYTES_LIMIT = 7 * 1024 * 1024;
+export const DAY_BYTES_WARN = 6 * 1024 * 1024;
+/** The least magnitude of an https source's event that fitDays keeps as long as it can, whoever else lists it. */
+export const DAY_KEEP_MAG = 4.5;
+/** The most bytes of the day's change log that are published (changes.ts mirrorChangeLog); Pages takes 25 MiB a file. */
+export const CHANGE_LOG_PUBLISHED_BYTES = 20 * 1024 * 1024;
 export const SUMMARY_WINDOWS: Record<string, number> = {
   hour: 3600_000,
   day: 86_400_000,
@@ -1033,6 +1063,7 @@ export function dataPaths(root = DATA_DIR) {
     providerHealth: join(root, 'knowledge', 'index', 'provider_health.json'),
     providerActivity: join(root, 'knowledge', 'index', 'provider_activity.json'),
     providerBreakers: join(root, 'knowledge', 'index', 'provider_breakers.json'),
+    revisionCounts: join(root, 'knowledge', 'index', 'revision_counts.json'),
     changesCursor: join(root, 'knowledge', 'index', 'changes.json'),
     changesDir: join(root, 'changes'),
     eventsDir: join(root, 'events'),

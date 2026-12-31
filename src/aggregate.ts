@@ -19,9 +19,10 @@ import { vanishedIds } from './absence.js';
 import { breakerPlan, breakerStatus, loadBreakers, saveBreakers, updateBreakers } from './breaker.js';
 import { frozenProviders, loadActivity, saveActivity, silentProviders, soonestLeaf, tlsErrorStatus, tlsLeafStatus, updateActivity } from './activity.js';
 import { isPinnedCertError, pinnedLeaf } from './custom.js';
-import { fetchRunInputs, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
+import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
 import { capRows } from './row-cap.js';
+import { DayBudget, RevisionLimit, loadRevisionCounts, saveRevisionCounts } from './budget.js';
 import type { ProviderStatus, RawObs } from './types.js';
 import { isoFromMs } from './util.js';
 
@@ -58,6 +59,13 @@ function assertHeadMatchesLog(root: string, headSeq: number): void {
   if (maxSeq !== headSeq) {
     throw new Error(`seq reconciliation failed: head.seq=${headSeq} but log max seq=${maxSeq} — refusing to append (torn or out-of-band write)`);
   }
+}
+
+/** The per-source counts of both, added up. */
+function sumCounts(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): Record<string, number> {
+  const out = { ...a };
+  for (const [k, n] of Object.entries(b)) out[k] = (out[k] ?? 0) + n;
+  return out;
 }
 
 async function main(): Promise<void> {
@@ -158,13 +166,23 @@ async function main(): Promise<void> {
   // ingested; one already in the map is withdrawn below (withdrawSupersededPreliminaries).
   const knownFinals = finalsIndex([...screened, ...[...state.eventMap.values()].filter((n) => n.state === 'live').flatMap((n) => n.provenance)]);
   const preliminarySkipped = screened.filter((r) => isPreliminary(r) && supersedingFinal(r, knownFinals) != null);
-  const raws = preliminarySkipped.length ? screened.filter((r) => !preliminarySkipped.includes(r)) : screened;
+  // What one source may add to an event day, over the rows the feed already holds (src/budget.ts): status
+  // `budget_dropped`, `budget_trimmed`. After the row cap, before the first report is ingested.
+  const inBudget = new DayBudget(state.eventMap.values()).admit(preliminarySkipped.length ? screened.filter((r) => !preliminarySkipped.includes(r)) : screened, recovered);
+  const raws = inBudget.rows;
   // Deterministic ingest order (idempotency, design §8.10).
   raws.sort(byIngestOrder);
+  // The log lines a source's revisions may bring a run and a day (src/budget.ts): status `revisions_held`.
+  const loadedCounts = loadRevisionCounts(paths.revisionCounts);
+  if (loadedCounts.unreadable) console.warn(annotate('warning', `unreadable ${relative(DATA_DIR, paths.revisionCounts)}: the revisions of the day are counted from this run on`, 'Revision limit'));
+  const revisionLimit = new RevisionLimit(loadedCounts.counts, nowMs);
 
   // AEC reports not minted beside another agency's event (Resolver.ingest, PF-5b): status `twin_withheld`.
   const twinWithheld: string[] = [];
   for (const raw of raws) {
+    const kind = resolver.reportKind(raw);
+    if (!recovered.has(raw) && revisionLimit.holds(raw, kind)) continue;
+    const linesBefore = log.lines.length;
     const r = resolver.ingest(raw, ingestTime);
     if (raw.providerUpdatedMs != null) {
       state.watermarks[raw.provider] = advanceWatermark(state.watermarks[raw.provider], raw.providerUpdatedMs, nowMs);
@@ -172,6 +190,7 @@ async function main(): Promise<void> {
     // A change, or a revision of a row that represents nothing (its own line since round 15, status `rows_revised`).
     const page = recovery?.pages.get(raw);
     log.recordIngest(raw, r, 'observe', page ? recoveredReason(page, (Date.parse(ingestTime) - raw.eventTimeMs) / 86_400_000) : undefined);
+    revisionLimit.count(raw, kind, log.lines.length - linesBefore);
     if (recovered.has(raw)) {
       const where = r.changed && r.revision === 1 && r.node.provenance.length === 1 ? 'new event' : r.changed ? 'joined' : 'unchanged';
       logLine(
@@ -205,7 +224,21 @@ async function main(): Promise<void> {
       ),
     );
   }
-  const sweep = revisionSweep(resolver, log, updates, state.watermarks, ingestTime, undefined, nowMs);
+  // The day budget again, over the event map with this run's live reports in it.
+  const sweepInBudget = new DayBudget(state.eventMap.values()).admit(updates);
+  const heldLive = { ...revisionLimit.held };
+  const sweep = revisionSweep(resolver, log, sweepInBudget.rows, state.watermarks, ingestTime, undefined, nowMs, revisionLimit);
+  // A sweep with revisions held asks for the same window again next run.
+  for (const r of updateRuns) {
+    const id = r.spec.provider.id;
+    if ((revisionLimit.held[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
+  }
+  const budgetDropped = sumCounts(inBudget.droppedBy, sweepInBudget.droppedBy);
+  const budgetDroppedTotal = inBudget.dropped + sweepInBudget.dropped;
+  const budgetTrimmed = inBudget.trimmed + sweepInBudget.trimmed;
+  if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
+  if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
+  if (revisionLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${revisionLimit.heldTotal} revisions of sources over the limit on revisions: ${JSON.stringify(revisionLimit.held)}`, 'Revision limit'));
   const revisions = sweep.revisions;
   const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
@@ -306,7 +339,11 @@ async function main(): Promise<void> {
     const open = breakers.index[o.provider] ? breakerStatus(breakers.index[o.provider]!) : undefined;
     if (open && !o.status.breaker) providers[o.provider] = { ...providers[o.provider]!, breaker: open };
     if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
-    if (!o.status.ok) degraded.push(o.provider);
+    const left = budgetDropped[o.provider] ?? 0;
+    const held = revisionLimit.held[o.provider] ?? 0;
+    if (left) providers[o.provider] = { ...providers[o.provider]!, budget_dropped: left };
+    if (held) providers[o.provider] = { ...providers[o.provider]!, revisions_held: held };
+    if (!o.status.ok || left || held) degraded.push(o.provider);
   }
   // FEED-3: a source that keeps answering with no rows past its activity budget is silent, listed in `silent` and
   // counted in `degraded` (src/activity.ts). The first run seeds the index from the status history.
@@ -385,6 +422,9 @@ async function main(): Promise<void> {
     fields_dropped: dropped.total,
     row_cap: capped.total,
     rows_held: rowsHeld,
+    budget_dropped: budgetDroppedTotal,
+    budget_trimmed: budgetTrimmed,
+    revisions_held: revisionLimit.heldTotal,
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -428,6 +468,7 @@ async function main(): Promise<void> {
   }
   saveActivity(paths.providerActivity, activity);
   saveBreakers(paths.providerBreakers, breakers.index);
+  saveRevisionCounts(paths.revisionCounts, revisionLimit.counts());
   saveSweepCursors(DATA_DIR, nextCursors(cursors, sweepRuns));
 
   // Onboard a newly-added source's recent live window [liveDay, now-lookback] into the
@@ -457,6 +498,9 @@ async function main(): Promise<void> {
       (dropped.total ? ` fields_dropped=${dropped.total}` : '') +
       (capped.total ? ` row_cap=${capped.total}` : '') +
       (rowsHeld ? ` rows_held=${rowsHeld}` : '') +
+      (budgetDroppedTotal ? ` budget_dropped=${budgetDroppedTotal}` : '') +
+      (budgetTrimmed ? ` budget_trimmed=${budgetTrimmed}` : '') +
+      (revisionLimit.heldTotal ? ` revisions_held=${revisionLimit.heldTotal}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

@@ -4,7 +4,7 @@ import { join, relative, sep } from 'node:path';
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
-import { DATA_DIR, DOMAIN, MAX_PUBLISHED_BYTES, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
+import { DATA_DIR, DAY_BYTES_LIMIT, DAY_BYTES_WARN, DOMAIN, MAX_PUBLISHED_BYTES, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
 import { deltaBoundViolations, readSilentLog } from './live-sync.js';
 import { hasPagesPartition, loadPartitionFormat, partitionFormatProblems } from './partitions.js';
 import { STATS_INDEX_PATH, checkStats, loadStatsConfig } from './stats.js';
@@ -202,6 +202,7 @@ const partitionFormat = (() => {
 for (const file of walk(p.eventsDir, (f) => f.endsWith('.ndjson'))) {
   const bytes = statSync(file).size;
   if (bytes > MAX_PUBLISHED_BYTES) fail(`${file}: ${bytes} bytes exceeds ${MAX_PUBLISHED_BYTES}`);
+  else if (bytes > DAY_BYTES_WARN) warn(`${file}: ${bytes} bytes, near or at the ${DAY_BYTES_LIMIT} bytes derive fits a day into (status \`shed_days\`)`);
   const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
   const day = /(\d{4})[/\\](\d{2})[/\\](\d{2})\.ndjson$/.exec(file);
   if (partitionFormat && day) {

@@ -59,7 +59,8 @@ test('aggregate run: 20,000 rows of one source give its newest 5,000 and row_cap
     writeFileSync(dataPaths(data).watermarks, '{}\n');
     writeGeneration(data, emptyGeneration());
     writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: registry.filter((p) => p.id === 'usgs' || p.id === 'emsc') }));
-    // Origins 8 s apart over the last two days, spread over the globe; the oldest rows carry the newest update stamps.
+    // The newest 5,000 origins a minute apart, so that no day is over the source's day budget (size-budget.test.ts), the
+    // others 8 s apart before them, spread over the globe; the oldest rows carry the newest update stamps.
     // EMSC lists 40 events and one more solution under 20 ids. The sweeps get an empty answer. Nothing leaves the machine.
     writeFileSync(
       join(root, 'answer.mjs'),
@@ -67,7 +68,7 @@ test('aggregate run: 20,000 rows of one source give its newest 5,000 and row_cap
 const n = 20000;
 const usgs = Array.from({ length: n }, (_, i) => ({ type: 'Feature', id: 'us' + String(i).padStart(5, '0'),
   geometry: { type: 'Point', coordinates: [((i * 37) % 3500) / 10 - 175, ((i * 13) % 1600) / 10 - 80, 10] },
-  properties: { time: now - 3600000 - i * 8000, updated: now - 3600000 + i, mag: 2, magType: 'ml', place: 'x', status: 'automatic', type: 'earthquake' } }));
+  properties: { time: now - 3600000 - Math.min(i, 5000) * 60000 - Math.max(0, i - 5000) * 8000, updated: now - 3600000 + i, mag: 2, magType: 'ml', place: 'x', status: 'automatic', type: 'earthquake' } }));
 const emsc = Array.from({ length: 60 }, (_, i) => ({ unid: 'e' + i, k: Math.min(i, 40) })).map(({ unid, k }) => ({ type: 'Feature', id: unid, geometry: { type: 'Point', coordinates: [k * 4 - 80, 85, -10] },
   properties: { unid, time: new Date(now - 47 * 3600000 + k * 600000).toISOString(), lat: 85, lon: k * 4 - 80, depth: 10, mag: 3, magtype: 'mb', auth: 'X', evtype: 'ke' } }));
 const collection = (features) => new Response(JSON.stringify({ type: 'FeatureCollection', metadata: { count: features.length }, features }));

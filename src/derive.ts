@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { annotate } from './actions-log.js';
-import { DATA_DIR, EVENT_MAP_HORIZON_DAYS, JSDELIVR_BASE, PUBLIC_DIR, REPO, SCHEMA_VERSION, dataPaths } from './config.js';
+import { CHANGE_LOG_PUBLISHED_BYTES, DATA_DIR, EVENT_MAP_HORIZON_DAYS, JSDELIVR_BASE, PUBLIC_DIR, PUBLISHED_BYTES_TARGET, REPO, SCHEMA_VERSION, dataPaths } from './config.js';
 import { loadState, pruneEventMapShards, writeIfChanged } from './bitemporal.js';
 import { pruneGeneration } from './event-map-store.js';
 import {
@@ -18,7 +18,6 @@ import {
   type Inventory,
 } from './partitions.js';
 import { summaries, summaryFeats } from './summaries.js';
-import type { EventNode } from './types.js';
 import { eventDayKey } from './bitemporal.js';
 import { isoFromMs } from './util.js';
 import { enrichStatusV2, updateProviderHealth, type AggregateStatus, type ProviderHealth } from './status-v2.js';
@@ -28,6 +27,7 @@ import { pagesHeaders } from './pages-headers.js';
 import { liveWindowDays, nextSilentLog, readSilentLog, silentChangesAgainst, writeLiveIndex, writeSilentLog } from './live-sync.js';
 import { baselineDays, baselineRecord, previousWindowLines, readBaselineRecord, readBaselineSnapshot, writeBaselineRecord } from './live-baseline.js';
 import { detailWindow, writeDetailHours } from './event-detail.js';
+import { fitDays } from './fit-days.js';
 import { deriveSharePages } from './share-pages.js';
 import { loadRegistry } from './providers.js';
 import { writeLiveMonth } from './live-month.js';
@@ -39,14 +39,20 @@ function main(): void {
   const nowMs = Date.now();
   const state = loadState(DATA_DIR, { sinceDays: EVENT_MAP_HORIZON_DAYS, nowMs });
   const publicV1 = join(PUBLIC_DIR, 'v1');
+  // Every event of the map, and the ones published: the same unless a day is over its size limit (fit-days.ts, status
+  // `shed`). Every published file is built from the second list, so a day's partition, day file, detail hours and index
+  // entries agree; the change log and the deltas' bounds follow the first.
   const allNodes = [...state.eventMap.values()];
+  const fit = fitDays(allNodes);
+  const published = fit.nodes;
+  if (fit.shedTotal) console.warn(annotate('warning', `derive: left ${fit.shedTotal} event(s) out of days over their size limit: ${JSON.stringify(fit.shed)}`, 'Day size'));
   // From which day the partitions carry `review_status` (partitions.ts PartitionFormat): fixed on the first run after
   // 2026-11-08 at the first unfrozen day, never moved; the commit step's staging (stage-data.ts) commits the new file.
   const fmt = ensurePartitionFormat(DATA_DIR, nowMs);
 
   // Summaries: live events plus the recently superseded ones flagged non-live (summaryFeats),
   // compact — the full superset stays in the day files/partitions written below.
-  const feats = summaryFeats(allNodes, nowMs);
+  const feats = summaryFeats(published, nowMs);
   const liveCount = feats.filter((f) => f.live).length;
   const summ = summaries(feats, nowMs, publicV1, state.head.ingest_time);
 
@@ -68,7 +74,7 @@ function main(): void {
       prev: { generated: prev?.generated ?? -1, head_seq: prevHead },
       snapshot,
     });
-    silentNow = silentChangesAgainst(previous.lines, allNodes, window, prevHead, previous.covered);
+    silentNow = silentChangesAgainst(previous.lines, published, window, prevHead, previous.covered);
     const fromPages = previous.fromSnapshot.filter((d) => snapshot?.fromPages.has(d));
     console.log(
       `derive: silent-change baseline ${previous.fromSnapshot.length} of ${window.length} window day(s) verified` +
@@ -91,8 +97,7 @@ function main(): void {
   const silentPrior = readSilentLog(DATA_DIR);
 
   // Partitions: every state, one file per event-day, only for the days we loaded.
-  const byDay = new Map<string, EventNode[]>();
-  for (const n of allNodes) (byDay.get(eventDayKey(n.eventTimeMs)) ?? byDay.set(eventDayKey(n.eventTimeMs), []).get(eventDayKey(n.eventTimeMs))!).push(n);
+  const byDay = fit.byDay;
   const inv: Inventory = loadInventory(DATA_DIR);
   let rewritten = 0;
   // Storage option 4 (round 25): an unfrozen day's partition also goes to Pages, byte for byte, at
@@ -146,17 +151,18 @@ function main(): void {
   // PRB-2: the live index (per-day files with fingerprints + seq deltas of the week window), beside the summaries.
   const silentWith = nextSilentLog(silentPrior, silentNow, prevHead ?? 0, nowMs, 0);
   const live = writeLiveIndex(feats, allNodes, { publicV1, nowMs, headSeq: state.head.seq, silent: silentWith });
-  // Keep only what a delta can still need (head_before at or above the 24-hour delta's from_seq).
-  const oldestFrom = Math.min(...live.index.deltas.map((d) => d.from_seq));
-  writeSilentLog(DATA_DIR, nextSilentLog(silentWith, [], prevHead ?? 0, nowMs, oldestFrom));
+  if (live.omitted.length) console.warn(annotate('warning', `live index: no ${live.omitted.join(', ')} delta this run, over ${PUBLISHED_BYTES_TARGET} bytes: clients read the day files`, 'Live deltas'));
+  // Keep only what a delta can still need (head_before at or above the 24-hour delta's from_seq, also in a run that
+  // leaves that delta out).
+  writeSilentLog(DATA_DIR, nextSilentLog(silentWith, [], prevHead ?? 0, nowMs, live.oldestFromSeq));
   // PRB-2 (round 27): the month under the live week (all_month's M >= 2.5 days through today - 6) as per-day files with
   // fingerprints, so the app's month carpet re-reads only the days that changed (live-month.ts).
   const month = writeLiveMonth(feats, { publicV1, nowMs, headSeq: state.head.seq });
   // EVT-5: per-hour full-fat files for the event detail, over the same days as the Pages day files.
-  const detail = writeDetailHours(allNodes, pagesDays, { publicV1, nowMs });
+  const detail = writeDetailHours(published, pagesDays, { publicV1, nowMs });
   // Share links (2026-11, APIs.md Share pages): a static page per significant live event of the detail window, under
   // its id and the ids it absorbed, plus the generic share/event/404.html. A failure drops them, never the feed.
-  const share = deriveSharePages(allNodes, {
+  const share = deriveSharePages(published, {
     publicDir: PUBLIC_DIR,
     window: detailWindow(pagesDays, nowMs),
     providerNames: () => new Map(loadRegistry().map((p) => [p.id, p.name])),
@@ -209,10 +215,22 @@ function main(): void {
   // One rule per published path (pages-headers.ts): Pages joins the headers of every matching rule.
   writeIfChanged(join(PUBLIC_DIR, '_headers'), pagesHeaders(nowMs, pagesDays));
 
+  // SD-E3: append the idempotent change-log for this run (fan-out reads this, not state): every changed event, also one
+  // a full day leaves out.
+  const paths = dataPaths(DATA_DIR);
+  const changesDay = isoFromMs(nowMs).slice(0, 10);
+  const cursor = existsSync(paths.changesCursor) ? (JSON.parse(readFileSync(paths.changesCursor, 'utf8')) as { seq: number }).seq : 0;
+  const changesFile = join(paths.changesDir, `${changesDay}.ndjson`);
+  const changed = appendChanges(changesFile, allNodes, cursor);
+  if (changed.appended > 0) writeIfChanged(paths.changesCursor, JSON.stringify({ seq: changed.cursor, day: changesDay }) + '\n');
+  // Mirror the day's change-log to Pages/R2 on every run that has one, appended to or not (mirrorChangeLog).
+  const mirrored = mirrorChangeLog(changesFile, publicV1, changesDay);
+  if (mirrored === 'truncated') console.warn(annotate('warning', `v1/changes/${changesDay}.ndjson is published up to its size limit of ${CHANGE_LOG_PUBLISHED_BYTES} bytes; the later lines are only on the data branch`, 'Change log size'));
+  console.log(`derive: changes appended=${changed.appended} (seq→${changed.cursor})`);
+
   // Publish the last aggregate's per-provider health onto Pages so /v1/status.json is a
   // real endpoint (documented in APIs.md, read by the health watchdog). It's written to
   // DATA_DIR by aggregate; without this copy it only lived on the data branch → 404.
-  const paths = dataPaths(DATA_DIR);
   if (existsSync(paths.status)) {
     const raw = JSON.parse(readFileSync(paths.status, 'utf8')) as AggregateStatus;
     const generatedMs = Date.parse(raw.generated) || nowMs;
@@ -238,18 +256,10 @@ function main(): void {
       ...(lastNonEmpty ? { lastNonEmpty } : {}),
       ...(process.env.RUN_ID ? { runId: process.env.RUN_ID } : {}),
     });
-    writeIfChanged(join(publicV1, 'status.json'), JSON.stringify(v2, null, 2));
+    // What this run left out for a size limit (APIs.md, Size limits).
+    const sizes = { shed: fit.shedTotal, shed_days: fit.shed, live_deltas_omitted: live.omitted, changes_truncated: mirrored === 'truncated' };
+    writeIfChanged(join(publicV1, 'status.json'), JSON.stringify({ ...v2, ...sizes }, null, 2));
   }
-
-  // SD-E3: append the idempotent change-log for this run (fan-out reads this, not state).
-  const changesDay = isoFromMs(nowMs).slice(0, 10);
-  const cursor = existsSync(paths.changesCursor) ? (JSON.parse(readFileSync(paths.changesCursor, 'utf8')) as { seq: number }).seq : 0;
-  const changesFile = join(paths.changesDir, `${changesDay}.ndjson`);
-  const changed = appendChanges(changesFile, allNodes, cursor);
-  if (changed.appended > 0) writeIfChanged(paths.changesCursor, JSON.stringify({ seq: changed.cursor, day: changesDay }) + '\n');
-  // Mirror the day's change-log to Pages/R2 on every run that has one, appended to or not (mirrorChangeLog).
-  mirrorChangeLog(changesFile, publicV1, changesDay);
-  console.log(`derive: status v2 + changes appended=${changed.appended} (seq→${changed.cursor})`);
 
   const pruneBefore = nowMs - EVENT_MAP_HORIZON_DAYS * 86_400_000;
   const pruned = pruneEventMapShards(DATA_DIR, pruneBefore);

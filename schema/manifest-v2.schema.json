@@ -304,6 +304,10 @@
             "lastSeq": {
               "type": "integer"
             },
+            "truncated": {
+              "const": true,
+              "description": "present when the day's change-log is over its published size: the file ends at lastSeq and gains no line for the rest of the day"
+            },
             "urls": {
               "type": "array",
               "items": {

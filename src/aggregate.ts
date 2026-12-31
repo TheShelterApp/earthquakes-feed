@@ -90,7 +90,10 @@ async function main(): Promise<void> {
     ? runCorrection(DATA_DIR, state.eventMap, priorityMap(all), configMap(all), log, { nowMs, ingestTime })
     : null;
   if (correction) logLine(`aggregate: correction epoch ${correction.epoch}: ${JSON.stringify(correction)}`);
-  const resolver = new Resolver(state.eventMap, priorityMap(all), configMap(all), nowMs, LIVE_RESOLVER_OPTIONS);
+  // What one source may take up in an event day (src/budget.ts): it chooses among the reports below, and the Resolver
+  // asks it before each row it stores and each pair it folds.
+  const budget = new DayBudget(state.eventMap.values());
+  const resolver = new Resolver(state.eventMap, priorityMap(all), configMap(all), nowMs, { ...LIVE_RESOLVER_OPTIONS, budget });
 
   // The sweeps (updatedafter revisions, includedeleted deletes) ask from cursors of their own
   // (knowledge/index/sweeps.json) that only a complete sweep advances, and go out before the live
@@ -168,7 +171,7 @@ async function main(): Promise<void> {
   const preliminarySkipped = screened.filter((r) => isPreliminary(r) && supersedingFinal(r, knownFinals) != null);
   // What one source may add to an event day, over the rows the feed already holds (src/budget.ts): status
   // `budget_dropped`, `budget_trimmed`. After the row cap, before the first report is ingested.
-  const inBudget = new DayBudget(state.eventMap.values()).admit(preliminarySkipped.length ? screened.filter((r) => !preliminarySkipped.includes(r)) : screened, recovered);
+  const inBudget = budget.admit(preliminarySkipped.length ? screened.filter((r) => !preliminarySkipped.includes(r)) : screened, recovered);
   const raws = inBudget.rows;
   // Deterministic ingest order (idempotency, design §8.10).
   raws.sort(byIngestOrder);
@@ -184,13 +187,13 @@ async function main(): Promise<void> {
     if (!recovered.has(raw) && revisionLimit.holds(raw, kind)) continue;
     const linesBefore = log.lines.length;
     const r = resolver.ingest(raw, ingestTime);
-    if (raw.providerUpdatedMs != null) {
+    if (raw.providerUpdatedMs != null && !r.overBudget) {
       state.watermarks[raw.provider] = advanceWatermark(state.watermarks[raw.provider], raw.providerUpdatedMs, nowMs);
     }
     // A change, or a revision of a row that represents nothing (its own line since round 15, status `rows_revised`).
     const page = recovery?.pages.get(raw);
     log.recordIngest(raw, r, 'observe', page ? recoveredReason(page, (Date.parse(ingestTime) - raw.eventTimeMs) / 86_400_000) : undefined);
-    revisionLimit.count(raw, kind, log.lines.length - linesBefore);
+    revisionLimit.count(raw, kind, log.lines.slice(linesBefore));
     if (recovered.has(raw)) {
       const where = r.changed && r.revision === 1 && r.node.provenance.length === 1 ? 'new event' : r.changed ? 'joined' : 'unchanged';
       logLine(
@@ -224,19 +227,20 @@ async function main(): Promise<void> {
       ),
     );
   }
-  // The day budget again, over the event map with this run's live reports in it.
-  const sweepInBudget = new DayBudget(state.eventMap.values()).admit(updates);
-  const heldLive = { ...revisionLimit.held };
+  // The day budget again, with this run's live reports in it.
+  const sweepInBudget = budget.admit(updates);
+  const heldLive = sumCounts(revisionLimit.held, revisionLimit.heldNew);
   const sweep = revisionSweep(resolver, log, sweepInBudget.rows, state.watermarks, ingestTime, undefined, nowMs, revisionLimit);
-  // A sweep with revisions held asks for the same window again next run.
+  const heldAll = sumCounts(revisionLimit.held, revisionLimit.heldNew);
+  // A sweep with reports held asks for the same window again next run.
   for (const r of updateRuns) {
     const id = r.spec.provider.id;
-    if ((revisionLimit.held[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
+    if ((heldAll[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
   }
-  const budgetDropped = sumCounts(inBudget.droppedBy, sweepInBudget.droppedBy);
-  const budgetDroppedTotal = inBudget.dropped + sweepInBudget.dropped;
+  const budgetDropped = [sweepInBudget.droppedBy, budget.refused, revisionLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
+  const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
   const budgetTrimmed = inBudget.trimmed + sweepInBudget.trimmed;
-  if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
+  if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day or for the day's log: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
   if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
   if (revisionLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${revisionLimit.heldTotal} revisions of sources over the limit on revisions: ${JSON.stringify(revisionLimit.held)}`, 'Revision limit'));
   const revisions = sweep.revisions;
@@ -257,7 +261,7 @@ async function main(): Promise<void> {
       state.watermarks[raw.provider] = advanceWatermark(state.watermarks[raw.provider], raw.providerUpdatedMs, nowMs);
     }
   }
-  const zeroedOut = withdrawZeroedReports(resolver, log, zeroed, ingestTime);
+  const zeroedOut = withdrawZeroedReports(resolver, log, zeroed, ingestTime, revisionLimit);
 
   // Delete sweep: tombstone events retracted upstream (op:tombstone; never mints). A ComCat delete also withdraws
   // the AEC row of the same id (COMCAT_ID_PROVIDERS, PF-5b), one op:tombstone line with a reason each.
@@ -267,7 +271,7 @@ async function main(): Promise<void> {
   for (const raw of deletes) {
     const r = resolver.tombstoneProvider(raw, ingestTime);
     if (r?.changed) {
-      log.record(raw, r, 'tombstone');
+      log.record(revisionLimit.withdrawal(raw), r, 'tombstone');
       tombstoned++;
     }
     for (const w of resolver.withdrawComcatTwins(raw, ingestTime)) {
@@ -468,7 +472,7 @@ async function main(): Promise<void> {
   }
   saveActivity(paths.providerActivity, activity);
   saveBreakers(paths.providerBreakers, breakers.index);
-  saveRevisionCounts(paths.revisionCounts, revisionLimit.counts());
+  saveRevisionCounts(paths.revisionCounts, revisionLimit.counts(newObs));
   saveSweepCursors(DATA_DIR, nextCursors(cursors, sweepRuns));
 
   // Onboard a newly-added source's recent live window [liveDay, now-lookback] into the

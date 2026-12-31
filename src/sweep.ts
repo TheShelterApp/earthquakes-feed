@@ -1,6 +1,6 @@
 import type { RevisionLimit } from './budget.js';
 import { EVENT_MAP_HORIZON_DAYS, LATE_MINT_PROVIDERS } from './config.js';
-import type { Resolver } from './dedup.js';
+import type { IngestResult, Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
 import { byIngestOrder } from './quality.js';
 import type { RawObs, Watermarks } from './types.js';
@@ -128,6 +128,14 @@ export function revisionSweep(
   const lateWithheld: LateWithheld[] = [];
   let stale = 0;
   const apply = (raw: RawObs): void => {
+    const mark = watermarks[raw.provider];
+    // A row over its source's budget for an event day (IngestResult.overBudget) is not applied, so it advances nothing.
+    const refused = (r: IngestResult | null): boolean => {
+      if (!r?.overBudget) return false;
+      if (mark === undefined) delete watermarks[raw.provider];
+      else watermarks[raw.provider] = mark;
+      return true;
+    };
     if (raw.providerUpdatedMs != null) {
       // Clamped like the live path (2026-11-15 audit): a future update stamp from a sweep row must not pin the very
       // watermark the next sweep asks `updatedafter` from.
@@ -139,6 +147,7 @@ export function revisionSweep(
     }
     if (!lateMintProviders.has(raw.provider)) {
       const r = resolver.reviseExisting(raw, ingestTime);
+      if (refused(r)) return;
       if (r && log.recordIngest(raw, r) && r.changed) revisions++;
       return;
     }
@@ -158,6 +167,7 @@ export function revisionSweep(
       return;
     }
     const r = out.result;
+    if (refused(r)) return;
     if (out.kind === 'revised') {
       if (log.recordIngest(raw, r) && r.changed) revisions++;
       return;
@@ -181,7 +191,7 @@ export function revisionSweep(
     if (limit?.holds(raw, kind)) continue;
     const before = log.lines.length;
     apply(raw);
-    limit?.count(raw, kind, log.lines.length - before);
+    limit?.count(raw, kind, log.lines.slice(before));
   }
   return { revisions, lateMinted, lateWithheld, stale };
 }

@@ -16,10 +16,14 @@ import {
   DAY_BYTES_LIMIT,
   FETCH_LIMIT,
   LIVE_RESOLVER_OPTIONS,
+  MAX_PROVIDER_ROWS_PER_EVENT,
   PROVIDER_DAY_BYTES,
   PROVIDER_DAY_EXTRA,
   REVISIONS_PER_DAY,
   REVISIONS_PER_RUN,
+  REVISION_BYTES_PER_DAY,
+  REVISION_BYTES_PER_RUN,
+  SOURCE_LOG_BYTES_PER_DAY,
   dataPaths,
 } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
@@ -56,6 +60,9 @@ const many = (provider: string, n: number, over: (i: number) => Partial<RawObs> 
   Array.from({ length: n }, (_, i) => obs(provider, `${provider}${String(i).padStart(5, '0')}`, T + i * 4_000, { lat: ((i * 13) % 1600) / 10 - 80, lon: ((i * 37) % 3500) / 10 - 175, ...over(i) }));
 
 const resolverAt = (map: Map<string, EventNode>, nowMs: number): Resolver => new Resolver(map, prio, cfg, nowMs, LIVE_RESOLVER_OPTIONS);
+/** A Resolver that asks and tells the budget, as aggregate's does. */
+const budgetedAt = (map: Map<string, EventNode>, nowMs: number, budget: DayBudget): Resolver => new Resolver(map, prio, cfg, nowMs, { ...LIVE_RESOLVER_OPTIONS, budget });
+const NO_COUNTS: RevisionCounts = { day: '', lines: {}, bytes: {}, logged: {} };
 const ids = (rows: readonly RawObs[]): string[] => rows.map((r) => r.providerEventId).sort();
 
 const row = (provider: string, id: string, timeMs: number, over: Partial<ProvenanceRow> = {}): ProvenanceRow => ({
@@ -107,15 +114,19 @@ test('day budget: of 20,000 KOERI reports on one day the largest magnitudes are 
 
 test('day budget: an https source has half as much again for new reports from M3 on, a plain-http one has not', () => {
   const large = (p: string): number => {
-    const b = new DayBudget([]);
-    b.admit(many(p, 10_000, () => ({ mag: 3 })));
-    return b.usedBy(p, DAY_KEY);
+    const map = new Map<string, EventNode>();
+    const budget = new DayBudget([]);
+    const resolver = budgetedAt(map, T + DAY, budget);
+    for (const r of budget.admit(many(p, 10_000, () => ({ mag: 3 }))).rows) resolver.ingest(r, iso(T + DAY));
+    assert.equal(budget.usedBy(p, DAY_KEY), new DayBudget(map.values()).usedBy(p, DAY_KEY), 'kept up to date');
+    return budget.usedBy(p, DAY_KEY);
   };
   assert.ok(large('emsc') > PROVIDER_DAY_BYTES && large('emsc') <= PROVIDER_DAY_BYTES * PROVIDER_DAY_EXTRA);
   assert.ok(large('koeri') <= CLEARTEXT_PROVIDER_DAY_BYTES);
-  const small = new DayBudget([]);
-  small.admit(many('emsc', 10_000, () => ({ mag: 2.9 })));
-  assert.ok(small.usedBy('emsc', DAY_KEY) <= PROVIDER_DAY_BYTES);
+  const small = new DayBudget([]).admit(many('emsc', 10_000, () => ({ mag: 2.9 })));
+  const map = new Map<string, EventNode>();
+  for (const r of small.rows) resolverAt(map, T + DAY).ingest(r, iso(T + DAY));
+  assert.ok(new DayBudget(map.values()).usedBy('emsc', DAY_KEY) <= PROVIDER_DAY_BYTES);
 });
 
 test('day budget: reports lose their fields, the smallest magnitudes first, before any is left out; the members that identify them stay', () => {
@@ -140,12 +151,11 @@ test('day budget: a stored report that did not change is free, a revision may us
   assert.ok(fill().usedBy('emsc', DAY_KEY) < PROVIDER_DAY_BYTES);
   // Every report again, each with 4,000 more bytes: 1,200 x 4,000 is more than what is left of the extra.
   const grown = stored.map((r) => ({ ...r, mag: 2.5, fields: { note: 'n'.repeat(4_500) } }));
-  const b = fill();
-  const out = b.admit(grown);
+  const out = fill().admit(grown);
   assert.ok(out.dropped > 0 && out.dropped < grown.length, `${out.dropped} left out`);
-  assert.ok(b.usedBy('emsc', DAY_KEY) > PROVIDER_DAY_BYTES && b.usedBy('emsc', DAY_KEY) <= PROVIDER_DAY_BYTES * PROVIDER_DAY_EXTRA);
   assert.equal(out.trimmed, 0, 'a revision is taken whole or not at all');
   for (const r of out.rows) resolver.ingest(r, iso(T + DAY + 300_000));
+  assert.ok(fill().usedBy('emsc', DAY_KEY) > PROVIDER_DAY_BYTES && fill().usedBy('emsc', DAY_KEY) <= PROVIDER_DAY_BYTES * PROVIDER_DAY_EXTRA);
   // Over the budget now: a new small report is left out, the unchanged ones and a revision of the same size pass.
   const same = [...out.rows].map((r) => ({ ...r }));
   const revised = { ...out.rows[0]!, mag: 2.6 };
@@ -168,6 +178,147 @@ test('day budget: retired events count, a report moved to another day counts the
   assert.deepEqual(moved.droppedBy, { emsc: 1 });
 });
 
+/** The most a source takes up on any day of the map, in bytes. */
+const mostUsed = (map: Map<string, EventNode>, provider: string): number => {
+  const budget = new DayBudget(map.values());
+  return Math.max(...Array.from({ length: 9 }, (_, d) => budget.usedBy(provider, eventDayKey(T + (d - 1) * DAY))));
+};
+const MOST = PROVIDER_DAY_BYTES * PROVIDER_DAY_EXTRA;
+/** One run over the reports of an answer, as aggregate makes it: how many were left out, before and during the ingest. */
+function ingestRun(map: Map<string, EventNode>, rows: RawObs[], nowMs: number): { chosenOut: number; refused: number } {
+  const budget = new DayBudget(map.values());
+  const out = budget.admit(rows);
+  const resolver = budgetedAt(map, nowMs, budget);
+  for (const r of out.rows) resolver.ingest(r, iso(nowMs));
+  const fresh = new DayBudget(map.values());
+  for (const p of new Set(rows.map((r) => r.provider))) for (let d = -1; d < 8; d++) assert.equal(budget.usedBy(p, eventDayKey(T + d * DAY)), fresh.usedBy(p, eventDayKey(T + d * DAY)), 'kept up to date');
+  return { chosenOut: out.dropped, refused: Object.values(budget.refused).reduce((n, r) => n + r, 0) };
+}
+const storedRows = (map: Map<string, EventNode>): ProvenanceRow[] => [...map.values()].filter((n) => n.state === 'live').flatMap((n) => n.provenance);
+const naming = (id: string, bytes: number): Partial<RawObs> => ({ knownAliasIds: [`emsc:${id}`], fields: { ids: id, note: 'n'.repeat(bytes) } });
+
+test('day budget: new reports of other days that name events of one day count on that day, run after run', () => {
+  const map = new Map<string, EventNode>();
+  const now = T + 6 * DAY + 3_600_000;
+  ingestRun(map, many('emsc', 1_800), now);
+  let total = 1_800;
+  let left = 0;
+  for (let run = 0; run < 5; run++) {
+    const rows = many('emsc', 1_080, (i) => ({ providerEventId: `b${run}_${i}`, eventTimeMs: T + (1 + (i % 6)) * DAY + 5_000 + i, ...naming(`emsc${String((run * 1_080 + i) % 1_800).padStart(5, '0')}`, 16_000) }));
+    const out = ingestRun(map, rows, now + (run + 1) * 300_000);
+    assert.equal(out.refused, 0, 'chosen before the first is ingested');
+    total += rows.length;
+    left += out.chosenOut;
+    assert.ok(mostUsed(map, 'emsc') <= MOST, `run ${run}: ${mostUsed(map, 'emsc')} bytes`);
+    assert.equal(storedRows(map).length, total - left, 'every other report is stored');
+  }
+  assert.ok(left > 4_000, `${left} left out`);
+
+  // The same with ids first seen in the answer itself: each report names the next, the last one is on the first day.
+  const chain = many('emsc', 1_400, (i) => ({ providerEventId: `c${i}`, eventTimeMs: T + (i % 7) * DAY + 5_000 + i, ...(i % 7 ? naming(`c${i - 1}`, 16_000) : {}) }));
+  const empty = new Map<string, EventNode>();
+  const out = new DayBudget([]).admit(chain);
+  const resolver = resolverAt(empty, now);
+  for (const r of out.rows) resolver.ingest(r, iso(now));
+  assert.ok(new DayBudget(empty.values()).usedBy('emsc', DAY_KEY) > PROVIDER_DAY_BYTES / 2, 'setup: they join on the first day');
+  assert.ok(out.trimmed > 1_000 && mostUsed(empty, 'emsc') <= MOST, `${mostUsed(empty, 'emsc')} bytes`);
+});
+
+test('day budget: revisions that move the origin of a row to another day count on the day of its event as well', () => {
+  const map = new Map<string, EventNode>();
+  const now = T + 6 * DAY;
+  // 110 events of 16 rows; the first row is the reviewed one and represents the event.
+  ingestRun(map, many('emsc', 110, () => ({ status: 'reviewed', mag: 5 })), now);
+  const others = (run: number, over: (i: number) => Partial<RawObs>): RawObs[] =>
+    many('emsc', 110 * 15, (i) => ({ providerEventId: `x${i}`, eventTimeMs: T + (i % 110) * 4_000, ...naming(`emsc${String(i % 110).padStart(5, '0')}`, 0), ...over(i) })).filter((_, i) => run < 0 || Math.floor(i / 110) % 5 === run);
+  ingestRun(map, others(-1, () => ({})), now);
+  assert.deepEqual([map.size, storedRows(map).length], [110, 110 * 16], 'setup');
+  let left = 0;
+  for (let run = 0; run < 5; run++) {
+    const out = ingestRun(map, others(run, (i) => ({ mag: 2.1, eventTimeMs: T + (run + 1) * DAY + i, ...naming(`emsc${String(i % 110).padStart(5, '0')}`, 16_000) })), now + (run + 1) * 300_000);
+    left += out.chosenOut + out.refused;
+    assert.ok(mostUsed(map, 'emsc') <= MOST, `run ${run}: ${mostUsed(map, 'emsc')} bytes`);
+  }
+  const revised = storedRows(map).filter((r) => r.mag === 2.1).length;
+  assert.equal(revised, 110 * 15 - left);
+  assert.ok(left > 0 && revised > 0, `${left} left out, ${revised} revised`);
+  assert.equal(storedRows(map).length, 110 * 16, 'a revision left out keeps the stored row');
+});
+
+test('day budget: an event that moves to another day brings all its rows, so a day takes only the events that fit', () => {
+  const map = new Map<string, EventNode>();
+  const now = T + 6 * DAY;
+  // On each of six days 12 events of 16 rows, 15 of them with 16 KB of text: about 3 MB a day.
+  const first = (d: number, i: number): string => `f${d}_${i}`;
+  const reps = Array.from({ length: 72 }, (_, k) => obs('emsc', first(k % 6, Math.floor(k / 6)), T + (k % 6) * DAY + k * 60_000, { lat: k - 36, lon: k * 4 - 150, status: 'reviewed', mag: 5 }));
+  ingestRun(map, [...reps, ...reps.flatMap((r) => Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT - 1 }, (_, j) => ({ ...r, providerEventId: `${r.providerEventId}_${j}`, status: null, mag: 3, ...naming(r.providerEventId, 16_000) })))], now);
+  assert.equal(storedRows(map).length, 72 * MAX_PROVIDER_ROWS_PER_EVENT, 'setup');
+  // Every event is given an origin on the first day.
+  const out = ingestRun(map, reps.map((r, k) => ({ ...r, eventTimeMs: T + k * 60_000 })), now + 300_000);
+  assert.ok(out.refused > 0 && out.refused < 60, `${out.refused} refused`);
+  assert.equal([...map.values()].filter((n) => eventDayKey(n.eventTimeMs) === DAY_KEY).length, 72 - out.refused);
+  assert.ok(mostUsed(map, 'emsc') <= MOST, `${mostUsed(map, 'emsc')} bytes`);
+});
+
+test('day budget: events on both sides of midnight that name each other fold only while the day has room, after a report and in the heal', () => {
+  const midnight = T + DAY;
+  const now = T + 2 * DAY;
+  const pair = (i: number, text: number, named: boolean): RawObs[] => [-1, 1].map((side) => {
+    const id = (s: number): string => `${s < 0 ? 'before' : 'after'}${i}`;
+    return obs('emsc', id(side), midnight + side * 5_000, { lat: (i % 16) * 10 - 75, lon: Math.floor(i / 16) * 10 - 170, mag: 3, ...naming(named ? id(-side) : 'none', text) });
+  });
+  const pairs = (named: boolean, text = 12_000): RawObs[] => Array.from({ length: 300 }, (_, i) => pair(i, text, named)).flat();
+  const folded = (map: Map<string, EventNode>): number => [...map.values()].filter((n) => n.state === 'superseded').length;
+  const check = (map: Map<string, EventNode>, what: string): void => {
+    assert.ok(folded(map) > 0 && folded(map) < 300, `${what}: ${folded(map)} folds`);
+    assert.ok(mostUsed(map, 'emsc') <= MOST, `${what}: ${mostUsed(map, 'emsc')} bytes`);
+  };
+
+  const revised = new Map<string, EventNode>();
+  assert.deepEqual(ingestRun(revised, pairs(false, 9_000), now), { chosenOut: 0, refused: 0 });
+  assert.equal(folded(revised), 0, 'setup: two events a pair');
+  ingestRun(revised, pairs(true, 9_000).map((r) => ({ ...r, mag: 3.1 })), now + 300_000);
+  check(revised, 'a report');
+
+  // The heal over the same events, stored apart with their ids.
+  const healed = new Map<string, EventNode>();
+  const apart = new Resolver(healed, prio, cfg, now, { ...LIVE_RESOLVER_OPTIONS, merge: false });
+  for (const r of pairs(false, 9_000)) apart.ingest(r, iso(now));
+  const names = new Map(pairs(true, 9_000).map((r) => [r.providerEventId, r.fields]));
+  for (const n of healed.values()) for (const r of n.provenance) r.fields = names.get(r.nativeId)!;
+  const budget = new DayBudget(healed.values());
+  budgetedAt(healed, now, budget).heal(iso(now));
+  check(healed, 'the heal');
+  assert.equal(budget.usedBy('emsc', DAY_KEY), new DayBudget(healed.values()).usedBy('emsc', DAY_KEY));
+
+  // On a day with room every pair folds.
+  const small = new Map<string, EventNode>();
+  ingestRun(small, pairs(false, 0), now);
+  ingestRun(small, pairs(true, 0).map((r) => ({ ...r, mag: 3.1 })), now + 300_000);
+  assert.equal(folded(small), 300);
+});
+
+test('day budget: a report the Resolver leaves out mints nothing, moves no watermark and is taken once the day has room', () => {
+  const now = T + DAY;
+  const filler = Array.from({ length: Math.floor(MOST / EVENT_BYTES) }, (_, i) => event(`r${i}`, ['usgs'], { state: 'tombstoned', provenance: [] }));
+  const map = new Map(filler.map((n) => [n.feedId, n]));
+  const late = obs('usgs', 'late', T + 5_000, { providerUpdatedMs: T + DAY - 60_000 });
+  const budget = new DayBudget(map.values());
+  const resolver = budgetedAt(map, now, budget);
+  assert.equal(resolver.ingest(late, iso(now)).overBudget, true);
+  const marks: Record<string, number> = {};
+  const log = new LogBuffer(0, iso(now));
+  assert.equal(revisionSweep(resolver, log, [late], marks, iso(now), undefined, now).lateMinted.length, 0);
+  assert.deepEqual([map.size, log.lines.length, marks, budget.refused], [filler.length, 0, {}, { usgs: 2 }]);
+
+  // A recovered report is taken all the same.
+  budget.admit([], new Set([late]));
+  assert.equal(resolver.ingest(late, iso(now)).changed, true);
+  const roomy = new Map(filler.slice(10).map((n) => [n.feedId, n]));
+  const sweep = revisionSweep(budgetedAt(roomy, now, new DayBudget(roomy.values())), log, [late], marks, iso(now), undefined, now);
+  assert.deepEqual([sweep.lateMinted.length, marks], [1, { usgs: late.providerUpdatedMs }]);
+});
+
 // --- revisions ---
 
 test('revisions: 300 reports changing their magnitude in each of 288 runs keep the change log under its published size', () => {
@@ -178,7 +329,7 @@ test('revisions: 300 reports changing their magnitude in each of 288 runs keep t
     const rows = many('koeri', 300);
     let seq = 0;
     let cursor = 0;
-    let counts: RevisionCounts = { day: '', lines: {} };
+    let counts = NO_COUNTS;
     let held = 0;
     let lines = 0;
     const run = (nowMs: number, reports: RawObs[]): RevisionLimit => {
@@ -190,10 +341,10 @@ test('revisions: 300 reports changing their magnitude in each of 288 runs keep t
         if (limit.holds(r, kind)) continue;
         const before = log.lines.length;
         log.recordIngest(r, resolver.ingest(r, iso(nowMs)));
-        limit.count(r, kind, log.lines.length - before);
+        limit.count(r, kind, log.lines.slice(before));
       }
       seq = log.seq;
-      counts = limit.counts();
+      counts = limit.counts(log.lines);
       lines += log.lines.length;
       cursor = appendChanges(file, [...map.values()], cursor).cursor;
       return limit;
@@ -209,10 +360,79 @@ test('revisions: 300 reports changing their magnitude in each of 288 runs keep t
     assert.ok([...map.values()].some((n) => n.aliases.includes('koeri:new')));
     const tomorrow = run(T + DAY, rows.map((r) => ({ ...r, mag: 2.7 })));
     assert.equal(tomorrow.heldTotal, 0);
-    assert.deepEqual(counts, { day: '2026-12-21', lines: { koeri: 300 } });
+    assert.deepEqual([counts.day, counts.lines, counts.bytes], ['2026-12-21', { koeri: 300 }, counts.logged]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** The observation-log lines and counts of runs over `answer`, one every five minutes, as aggregate makes them. */
+function logRuns(map: Map<string, EventNode>, runs: number, startMs: number, answer: (run: number) => RawObs[]): { bytes: number[]; held: number; heldNew: number; counts: RevisionCounts } {
+  let counts = NO_COUNTS;
+  let seq = 0;
+  let held = 0;
+  let heldNew = 0;
+  const bytes: number[] = [];
+  for (let run = 0; run < runs; run++) {
+    const nowMs = startMs + run * 300_000;
+    const budget = new DayBudget(map.values());
+    const resolver = budgetedAt(map, nowMs, budget);
+    const log = new LogBuffer(seq, iso(nowMs));
+    const limit = new RevisionLimit(counts, nowMs);
+    for (const r of budget.admit(answer(run)).rows) {
+      const kind = resolver.reportKind(r);
+      if (limit.holds(r, kind)) continue;
+      const before = log.lines.length;
+      log.recordIngest(r, resolver.ingest(r, iso(nowMs)));
+      limit.count(r, kind, log.lines.slice(before));
+    }
+    seq = log.seq;
+    counts = limit.counts(log.lines);
+    held += limit.heldTotal;
+    heldNew += limit.heldNew['emsc'] ?? 0;
+    bytes.push(log.lines.reduce((n, l) => n + Buffer.byteLength(JSON.stringify(l)) + 1, 0));
+  }
+  return { bytes, held, heldNew, counts };
+}
+/** A line of the largest report, with room for what the fields leave out. */
+const LINE = 26 * 1024;
+
+test('revisions: large reports that change in every run of an hour stay within the bytes of a run, a day and an hour file', () => {
+  const map = new Map<string, EventNode>();
+  // 1,260 reports of about 23 KB on seven days, all within the day budgets.
+  const text = { a: 'a'.repeat(11_500), b: 'b'.repeat(11_500) };
+  const answer = (run: number): RawObs[] => many('emsc', 1_260, (i) => ({ eventTimeMs: T + (i % 7) * DAY + i * 8_000, mag: 3 + run / 100, fields: text }));
+  const out = logRuns(map, 12, T + 7 * DAY, answer);
+  assert.equal(map.size, 1_260, 'setup: all stored');
+  assert.ok(out.bytes[0]! > 25 * 1024 * 1024, 'setup: the first run brings them all');
+  for (const b of out.bytes.slice(1)) assert.ok(b <= REVISION_BYTES_PER_RUN + LINE, `${b} bytes in a run`);
+  assert.ok(out.counts.bytes['emsc']! <= REVISION_BYTES_PER_DAY + LINE);
+  const hour = out.bytes.reduce((n, b) => n + b, 0);
+  assert.equal(out.counts.logged['emsc'], hour);
+  assert.ok(hour <= SOURCE_LOG_BYTES_PER_DAY + LINE, `${hour} bytes in the hour`);
+  assert.equal(out.held + out.counts.lines['emsc']!, 11 * 1_260, 'every other revision is counted');
+
+  // Smaller ones reach the bytes of the day: 600 of 8 KB, about 4.7 MB a run.
+  const day = logRuns(new Map(), 15, T + 7 * DAY, (run) => many('emsc', 600, (i) => ({ eventTimeMs: T + (i % 7) * DAY + i * 8_000, mag: 3 + run / 100, fields: { a: 'a'.repeat(8_000) } })));
+  assert.ok(day.counts.bytes['emsc']! >= REVISION_BYTES_PER_DAY && day.counts.bytes['emsc']! <= REVISION_BYTES_PER_DAY + LINE);
+  assert.equal(day.bytes.at(-1), 0, 'nothing more that day');
+});
+
+test('log of a day: a source that makes room for new reports in every run stops at the bytes of a day, and its withdrawals are written without their fields', () => {
+  const map = new Map<string, EventNode>();
+  const text = { ids: 'none', a: 'a'.repeat(11_500), b: 'b'.repeat(11_500) };
+  // Each run lists 600 new large reports, and those of the run before without their text.
+  const batch = (run: number, over: Partial<RawObs>): RawObs[] => many('emsc', 600, (i) => ({ providerEventId: `n${run}_${i}`, eventTimeMs: T + (i % 7) * DAY + i * 8_000 + run * 700, mag: 3, ...over }));
+  const out = logRuns(map, 6, T + 7 * DAY, (run) => [...(run ? batch(run - 1, { mag: 3.1 }) : []), ...batch(run, { fields: text })]);
+  assert.ok(out.heldNew > 0, `${out.heldNew} new reports left out`);
+  assert.ok(out.counts.logged['emsc']! >= SOURCE_LOG_BYTES_PER_DAY && out.counts.logged['emsc']! <= SOURCE_LOG_BYTES_PER_DAY + LINE);
+  assert.equal(out.bytes.at(-1), 0);
+
+  const limit = new RevisionLimit(out.counts, T + 7 * DAY + 3_600_000);
+  const gone = obs('emsc', 'n0_0', T, { fields: text });
+  assert.deepEqual(limit.withdrawal(gone), { ...gone, fields: { ids: 'none' } });
+  assert.equal(limit.withdrawal({ ...gone, provider: 'usgs' }).fields, text, 'another source');
+  assert.equal(new RevisionLimit(out.counts, T + 8 * DAY).withdrawal(gone), gone, 'the next day');
 });
 
 test('revisions: a sweep stops at the limit of a run, keeps its watermark and cursor, and goes on in the next run', () => {
@@ -222,16 +442,17 @@ test('revisions: a sweep stops at the limit of a run, keeps its watermark and cu
   for (const r of rows) seed.ingest(r, iso(T + DAY));
   const now = T + DAY + 300_000;
   const updates = rows.map((r, i) => ({ ...r, mag: 2.4, providerUpdatedMs: T + DAY + i }));
-  const sweepOnce = (counts: RevisionCounts, watermarks: Record<string, number>): RevisionLimit => {
+  const sweepOnce = (counts: RevisionCounts, watermarks: Record<string, number>): { held: Record<string, number>; counts: RevisionCounts } => {
     const limit = new RevisionLimit(counts, now);
-    revisionSweep(resolverAt(map, now), new LogBuffer(0, iso(now)), updates, watermarks, iso(now), undefined, now, limit);
-    return limit;
+    const log = new LogBuffer(0, iso(now));
+    revisionSweep(resolverAt(map, now), log, updates, watermarks, iso(now), undefined, now, limit);
+    return { held: limit.held, counts: limit.counts(log.lines) };
   };
   const marks: Record<string, number> = {};
-  const first = sweepOnce({ day: '', lines: {} }, marks);
+  const first = sweepOnce(NO_COUNTS, marks);
   assert.deepEqual(first.held, { usgs: 50 });
   assert.equal(marks['usgs'], T + DAY + REVISIONS_PER_RUN - 1, 'the newest row applied');
-  assert.deepEqual(sweepOnce(first.counts(), marks).held, {}, 'the rest fits the next run');
+  assert.deepEqual(sweepOnce(first.counts, marks).held, {}, 'the rest fits the next run');
   assert.equal([...map.values()].filter((n) => n.mag === 2.4).length, rows.length);
 
   const prev = { through: 1, epoch: 1 } as unknown as NonNullable<SweepRun['cursor']>;
@@ -246,12 +467,13 @@ test('revisions: the counts are stored by day; a missing or unreadable file coun
   const root = mkdtempSync(join(tmpdir(), 'efd-counts-'));
   try {
     const path = dataPaths(root).revisionCounts;
-    assert.deepEqual(loadRevisionCounts(path), { counts: { day: '', lines: {} }, unreadable: false });
-    saveRevisionCounts(path, { day: DAY_KEY, lines: { usgs: 3, afad: 1 } });
-    assert.deepEqual(loadRevisionCounts(path), { counts: { day: DAY_KEY, lines: { usgs: 3, afad: 1 } }, unreadable: false });
-    for (const bad of ['{', '[]', '{"day":1,"lines":{}}']) {
+    assert.deepEqual(loadRevisionCounts(path), { counts: NO_COUNTS, unreadable: false });
+    const counts: RevisionCounts = { day: DAY_KEY, lines: { usgs: 3, afad: 1 }, bytes: { usgs: 2_400, afad: 700 }, logged: { usgs: 9_000, afad: 700, koeri: 500 } };
+    saveRevisionCounts(path, counts);
+    assert.deepEqual(loadRevisionCounts(path), { counts, unreadable: false });
+    for (const bad of ['{', '[]', '{"day":1,"lines":{},"bytes":{},"logged":{}}', '{"day":"2026-12-20","lines":{}}']) {
       writeFileSync(path, bad);
-      assert.deepEqual(loadRevisionCounts(path), { counts: { day: '', lines: {} }, unreadable: true }, bad);
+      assert.deepEqual(loadRevisionCounts(path), { counts: NO_COUNTS, unreadable: true }, bad);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -569,8 +791,8 @@ test('aggregate: the day budget covers the sweeps, and a source at its limit on 
     writeGeneration(data, emptyGeneration());
     writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: registry.filter((p) => p.id === 'usgs') }));
     const start = Math.floor(Date.now() / DAY) * DAY - DAY;
-    // The first run: 10 live reports. The second: the same with another magnitude and one new, and a sweep of 4,500 late
-    // events with one more revision among them.
+    // The first run: 10 live reports. The second: the same with another magnitude, one new and 1,000 large new ones, and a
+    // sweep of 4,500 late events with one more revision among them.
     writeFileSync(
       join(root, 'answer.mjs'),
       `const second = process.env.TEST_RUN === '2';
@@ -583,7 +805,7 @@ globalThis.fetch = async (url) => {
   const u = String(url);
   if (u.includes('includedeleted')) return collection([]);
   if (u.includes('updatedafter')) return collection(second ? [row(3, 2.7, 0), ...Array.from({ length: 4500 }, (_, i) => row(100 + i, 1, 1500))] : []);
-  return collection(second ? [...live, row(20000, 2, 0)] : live);
+  return collection(second ? [...live, row(20000, 2, 0), ...Array.from({ length: 1000 }, (_, i) => row(10000 + i, 1, 1500))] : live);
 };
 `,
     );
@@ -597,8 +819,8 @@ globalThis.fetch = async (url) => {
     await run(1);
     const before = cursors();
     const today = eventDayKey(Date.now());
-    assert.deepEqual(loadRevisionCounts(dataPaths(data).revisionCounts).counts, { day: today, lines: {} }, 'new reports are no revisions');
-    saveRevisionCounts(dataPaths(data).revisionCounts, { day: today, lines: { usgs: REVISIONS_PER_DAY } });
+    assert.deepEqual(loadRevisionCounts(dataPaths(data).revisionCounts).counts.lines, {}, 'new reports are no revisions');
+    saveRevisionCounts(dataPaths(data).revisionCounts, { day: today, lines: { usgs: REVISIONS_PER_DAY }, bytes: {}, logged: {} });
     const log = await run(2);
     if (eventDayKey(Date.now()) !== today) return; // midnight UTC passed: the count started again
 

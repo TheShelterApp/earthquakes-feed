@@ -62,6 +62,7 @@ import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { finalsIndex, isPreliminary, supersedingFinal } from './preliminary.js';
 import { isCoordinateless } from './quality.js';
 import { rowLicense } from './row-license.js';
+import type { DayBudget } from './budget.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
 import { deterministicFeedId } from './ulid.js';
 import { catalogueIdOf, catalogueOf, comcatIdOf, isoFromMs, knownAliasIdsOf, minOf, mirrorKeys, nativeIdOfComcat, sameCatalogueEvent, statusRank } from './util.js';
@@ -124,6 +125,26 @@ function comcatIdsNamed(provider: string, nativeId: string, fields: Record<strin
   if (provider !== COMCAT_PROVIDER) return [];
   const prefix = `${COMCAT_PROVIDER}:`;
   return [nativeId, ...knownAliasIdsOf(provider, nativeId, fields).map((k) => k.slice(prefix.length))];
+}
+
+/** The alias keys of the ComCat ids a stored ComCat row names (comcatIdsNamed), empty for any other row: a
+ *  COMCAT_ID_PROVIDERS report of one of them joins its event (Resolver.findById). */
+export function comcatKeysOf(row: ProvenanceRow): string[] {
+  return comcatIdsNamed(row.provider, row.nativeId, row.fields).map((id) => `${COMCAT_PROVIDER}:${id}`);
+}
+
+/** The alias keys besides its own that a report joins an event by (Resolver.findById), in the order they are tried: the
+ *  ids it names, its catalogue mirror's twin and, for a ComCat report, the COMCAT_ID_PROVIDERS rows of the ComCat ids it
+ *  names (`ncedc:75438707` for nc75438707, `aec:aka2026…` for aka2026…). */
+export function namedKeys(raw: RawObs): string[] {
+  const out = [...raw.knownAliasIds, ...mirrorKeys(raw.provider, raw.providerEventId)];
+  for (const id of comcatIdsNamed(raw.provider, raw.providerEventId, raw.fields)) {
+    for (const p of COMCAT_ID_PROVIDERS) {
+      const native = nativeIdOfComcat(p, id);
+      if (native) out.push(`${p}:${native}`);
+    }
+  }
+  return out;
 }
 
 /** A stored provenance row as the report it was: what an op:tombstone line records for a withdrawn row, and what a
@@ -253,6 +274,9 @@ export interface IngestResult {
    *  (an op:observe line with ROW_REVISED_REASON at the event's revision), so a replay of the log reproduces the row;
    *  before round 15 such a revision was stored without a line (PF-5h (2)). */
   rowOnly?: boolean;
+  /** Set, with `changed` false, when the report was left out over its source's budget for an event day (budget.ts
+   *  DayBudget); with a new id and no event, `node` is then not in the map. */
+  overBudget?: boolean;
 }
 
 /** What reviseOrMintInHotWindow did with one sweep row of a late-publishing catalog. */
@@ -295,6 +319,9 @@ export class Resolver {
   private readonly maxProviderRows: number;
   /** The reports (`provider:id`) not stored because their event holds maxProviderRows rows of their provider. */
   readonly rowsHeld = new Set<string>();
+  /** What each source may take up in an event day (aggregate only): asked before a row is stored or two events fold, and
+   *  told of every event that changed. */
+  private readonly budget: DayBudget | null;
   /** When set (MAX_PAIR_DT_MS; aggregate and src/remerge.ts), mergeableNeighbours skips a candidate whose rows' origin
    *  times are all more than this far from the node's (no gate can pass beyond the widest pair-time window). */
   private readonly pairPrefilterMs: number | null;
@@ -327,6 +354,7 @@ export class Resolver {
       frozen?: ReadonlySet<string>;
       pairPrefilterMs?: number;
       maxProviderRows?: number;
+      budget?: DayBudget;
       rules?: IdentityRules;
       densityAt?: (lat: number, lon: number, atMs: number) => boolean;
       /** The time stored update stamps are judged at (admit.ts usableStamp), `nowMs` when not given. A caller whose
@@ -341,6 +369,7 @@ export class Resolver {
     this.frozen = opts.frozen ?? new Set();
     this.pairPrefilterMs = opts.pairPrefilterMs ?? null;
     this.maxProviderRows = opts.maxProviderRows ?? Infinity;
+    this.budget = opts.budget ?? null;
     // Backfill passes hotFloorMs=0 to index events by event-time window (not wall-clock
     // recency), so historical reports dedup against the transient partition index (C2).
     this.hotFloor = opts.hotFloorMs ?? nowMs - HOT_WINDOW_DAYS * 86_400_000;
@@ -721,9 +750,11 @@ export class Resolver {
    *  listed by Nevada's nn00925220, are one quake although neither lists the other. A provider is its catalogue here too
    *  (config CATALOGUE_MIRRORS): RESIF's row in one node and RéNaSS's row of another id in the other block the fold, and
    *  AusPass's `smi:local/<id>` against GA's `<id>` is one id (util.ts sameCatalogueEvent, round 20). Two events whose
-   *  rows together pass maxProviderRows stay apart as well (foldOverfills). */
+   *  rows together pass maxProviderRows stay apart as well (foldOverfills), and so do two whose fold would take a source
+   *  over its budget for an event day (DayBudget.mayFold). */
   private nodesDistinct(a: EventNode, b: EventNode): boolean {
     if (this.foldOverfills(a, b)) return true;
+    if (this.budget && !this.budget.mayFold(...this.survivorFirst(a, b))) return true;
     const comcatNamed = (n: EventNode): Set<string> => new Set(n.provenance.flatMap((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields)));
     let namedA: Set<string> | null = null;
     let namedB: Set<string> | null = null;
@@ -1132,7 +1163,7 @@ export class Resolver {
     };
     const hit = accept(this.alias.get(key));
     if (hit) return hit;
-    for (const alt of [...raw.knownAliasIds, ...mirrorKeys(raw.provider, raw.providerEventId), ...this.comcatIdRowKeys(raw)]) {
+    for (const alt of namedKeys(raw)) {
       const h = accept(this.alias.get(alt));
       if (h) {
         this.alias.set(key, h);
@@ -1163,19 +1194,6 @@ export class Resolver {
     if (node.provenance.some((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).some((id) => named.has(id)))) return false;
     if (!node.provenance.some((r) => named.has(comcatIdOf(r.provider, r.nativeId) ?? ''))) return false;
     return this.sameProviderDistinct(raw, node);
-  }
-
-  /** For a ComCat report: the alias keys of the COMCAT_ID_PROVIDERS rows its ComCat ids name (`ncedc:75438707` for
-   *  nc75438707, `aec:aka2026…` for aka2026…); empty for any other report. */
-  private comcatIdRowKeys(raw: RawObs): string[] {
-    const out: string[] = [];
-    for (const id of comcatIdsNamed(raw.provider, raw.providerEventId, raw.fields)) {
-      for (const p of COMCAT_ID_PROVIDERS) {
-        const native = nativeIdOfComcat(p, id);
-        if (native) out.push(`${p}:${native}`);
-      }
-    }
-    return out;
   }
 
   /** The spatial half of findExisting (hot window only): the nearest event within the base / large-event windows,
@@ -1547,6 +1565,7 @@ export class Resolver {
     } else if (this.geo.get(node.geohash)?.has(node.feedId)) {
       this.trackAuthoritySide(node);
     }
+    this.budget?.update(node);
   }
 
   /** Whether a report gives the solution its stored row holds: ingesting it then stores nothing. */
@@ -1772,13 +1791,14 @@ export class Resolver {
 
   /** `fold` false skips the fold passes after a change (correctReport; the caller folds afterwards). A report whose row
    *  is not in its event yet, while the event holds maxProviderRows rows of its provider, changes nothing and mints
-   *  nothing (rowsHeld). */
-  private applyIngest(fid: string, raw: RawObs, ingestTime: string, fold = true): IngestResult {
+   *  nothing (rowsHeld), and neither does one over its source's budget for an event day (`overBudget`; `placed`: the
+   *  caller asked already). */
+  private applyIngest(fid: string, raw: RawObs, ingestTime: string, fold = true, placed = false): IngestResult {
     const key = `${raw.provider}:${raw.providerEventId}`;
     let node = this.resolveLive(fid);
     // A COMCAT_LIFECYCLE_PROVIDERS report also puts the ComCat id it names on the node (PF-5b), so a later ComCat row
     // of that id, or one whose `ids` carry it under another preferred id, resolves here by alias. (A ComCat report
-    // finds any COMCAT_ID_PROVIDERS row by the row's own alias as well: findById, comcatIdRowKeys.)
+    // finds any COMCAT_ID_PROVIDERS row by the row's own alias as well: findById, namedKeys.)
     const comcatKey = COMCAT_LIFECYCLE_PROVIDERS.has(raw.provider) ? `${COMCAT_PROVIDER}:${comcatIdOf(raw.provider, raw.providerEventId)}` : null;
     if (node && comcatKey && Resolver.withdrawnFrom(node, raw)) return { node, changed: false, revision: node.revision, merges: [] };
     if (node && fold && this.mergePass) {
@@ -1811,7 +1831,13 @@ export class Resolver {
       };
       this.applyRepr(node);
       node.geohash = gridKey(node.lat, node.lon, GRID_CELL_DEG);
+      if (!placed && this.budget && !this.budget.takes(undefined, raw)) {
+        this.budget.refuse(raw);
+        this.alias.delete(key);
+        return { node, changed: false, revision: 0, merges: [], overBudget: true };
+      }
       this.eventMap.set(fid, node);
+      this.budget?.update(node);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
       if (comcatKey && !this.alias.has(comcatKey)) this.alias.set(comcatKey, fid);
       this.indexComcat(raw, node);
@@ -1827,13 +1853,18 @@ export class Resolver {
       this.rowsHeld.add(key);
       return { node, changed: false, revision: node.revision, merges: [] };
     }
+    const same = idx >= 0 && Resolver.solutionEqual(node.provenance[idx]!, raw);
+    if (!placed && this.budget && (!same || this.namesComcatTwin(raw, node)) && !this.budget.takes(node, raw)) {
+      this.budget.refuse(raw);
+      return { node, changed: false, revision: node.revision, merges: [], overBudget: true };
+    }
     let structural = false;
     let rowRevised = false;
     if (idx < 0) {
       this.rowsHeld.delete(key);
       node.provenance.push(this.makeRow(raw));
       structural = true;
-    } else if (Resolver.solutionEqual(node.provenance[idx]!, raw)) {
+    } else if (same) {
       // Unchanged re-report: a pure no-op — no unlogged mutation, replay stays
       // reproducible from the log and cold partitions stay byte-stable (M2).
       if (!hadAlias || needsComcatAlias) {
@@ -1907,15 +1938,16 @@ export class Resolver {
     const others = node.provenance.filter((_, i) => i !== idx);
     if (!others.length || others.some((r) => Resolver.authoredCopy(raw, r))) return null;
     const home = this.copyHome(raw, node);
-    // A full event takes no further row, so the copy stays where it is stored.
-    if (!home || this.isFull(home.node, raw.provider)) return null;
+    // A full event takes no further row, nor does one on a day where the source is over its budget, so the copy stays
+    // where it is stored.
+    if (!home || this.isFull(home.node, raw.provider) || (this.budget && !this.budget.takes(home.node, raw))) return null;
     const key = `${raw.provider}:${raw.providerEventId}`;
     const old = rowAsReport(stored);
     const copied = home.row;
     node.aliases = node.aliases.filter((a) => a !== key);
     this.alias.delete(key);
     const from = this.withdrawRow(node, idx, ingestTime);
-    const to = this.applyIngest(home.node.feedId, raw, ingestTime);
+    const to = this.applyIngest(home.node.feedId, raw, ingestTime, true, true);
     // The row's id now resolves to its new event, in this run too: the revision sweep's copy of the same report, which
     // comes after the live one, must find the row by id (isOlderThanStored, findById), not by space, where a nearer
     // event could take it and the row would stand in two events.
@@ -1941,13 +1973,13 @@ export class Resolver {
     if (!others.length || !others.every((r) => Math.abs(r.eventTimeMs - raw.eventTimeMs) > EMSC_STRANDED_MIN_DT_MS)) return null;
     if (others.some((r) => this.sameQuakeRow(raw, r) || this.sameQuakeRow(rowAsReport(r), stored))) return null;
     const home = this.repointHome(raw, node);
-    if (!home || this.isFull(home, raw.provider) || !home.provenance.some((r) => this.sameQuakeRow(raw, r))) return null;
+    if (!home || this.isFull(home, raw.provider) || (this.budget && !this.budget.takes(home, raw)) || !home.provenance.some((r) => this.sameQuakeRow(raw, r))) return null;
     const key = `${raw.provider}:${raw.providerEventId}`;
     const old = rowAsReport(stored);
     node.aliases = node.aliases.filter((a) => a !== key);
     this.alias.delete(key);
     const from = this.withdrawRow(node, idx, ingestTime);
-    const to = this.applyIngest(home.feedId, raw, ingestTime);
+    const to = this.applyIngest(home.feedId, raw, ingestTime, true, true);
     this.alias.set(key, to.node.feedId);
     const dt = minOf(others.map((r) => Math.abs(r.eventTimeMs - raw.eventTimeMs)))! / 1000;
     const reason = `${REHOMED_REASON_PREFIX} EMSC ${raw.providerEventId} re-pointed, ${dt.toFixed(1)} s or more from every other row of ${node.feedId}; one quake with ${to.node.feedId}`;
@@ -2367,6 +2399,7 @@ export class Resolver {
       // Keep the alias so a later re-report can un-hide via the same id.
       node.state = 'tombstoned';
       this.deindexGeo(node.geohash, node.feedId);
+      this.budget?.update(node);
       for (const a of node.aliases) this.retired.set(a, node.feedId);
       return { node, changed: true, revision: node.revision, merges: [] };
     }
@@ -2850,6 +2883,7 @@ export class Resolver {
     loser.supersededBy = survivor.feedId;
     loser.revision += 1;
     loser.lastIngestTime = ingestTime;
+    this.budget?.update(loser);
     merges.push({ survivor, loser, reason });
     this.repointRetired(loser, survivor, ingestTime, merges);
     return survivor;

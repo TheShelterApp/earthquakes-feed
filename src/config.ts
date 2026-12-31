@@ -932,8 +932,8 @@ export const FETCH_LIMIT = envNumber('FETCH_LIMIT', 5000);
 /** The sources asked over plain http (their `base` in providers/registry.json; no https host serves the same data):
  *  they have the smaller day budget. */
 export const CLEARTEXT_PROVIDERS: ReadonlySet<string> = new Set(['koeri', 'mexico']);
-/** The most bytes the events and rows of one source take up in one UTC event day of the event map, for a source on https
- *  and for a CLEARTEXT_PROVIDERS one. On 2026-12-20, the largest day so far, the largest share is about
+/** The most bytes the events and rows of one source take up in one UTC event day of the event map (the day of the event
+ *  that holds a row, not of the row), for a source on https and for a CLEARTEXT_PROVIDERS one. On 2026-12-20, the largest day so far, the largest share is about
  *  0.7 MB (USGS, 329 rows). */
 export const PROVIDER_DAY_BYTES = 3 * 1024 * 1024;
 export const CLEARTEXT_PROVIDER_DAY_BYTES = 1024 * 1024;
@@ -945,6 +945,14 @@ export const PROVIDER_DAY_EXTRA = 1.5;
  *  on 2026-12-29, new reports included, is 652 in the day (EMSC) and 21 in a run. */
 export const REVISIONS_PER_RUN = 2_000;
 export const REVISIONS_PER_DAY = 20_000;
+/** The most bytes those lines may have, a run and a UTC day: a line holds the whole report, usually about 750 bytes and up
+ *  to about 25 KiB. */
+export const REVISION_BYTES_PER_RUN = 2 * 1024 * 1024;
+export const REVISION_BYTES_PER_DAY = 16 * 1024 * 1024;
+/** The most bytes one source writes to the observation log in a UTC day, new reports included; past it only withdrawals
+ *  are written. GitHub takes no file over 100 MiB and the log has one an hour, so one source alone never fills it. On
+ *  2026-12-20 and 12-29 the most any source wrote is 0.5 MB in the day (EMSC) and 16 KB in a run. */
+export const SOURCE_LOG_BYTES_PER_DAY = 40 * 1024 * 1024;
 
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
 /** Sources whose `updatedafter` revision sweep runs every aggregate: the two FDSN nodes whose rows
@@ -1011,7 +1019,7 @@ export const BREAKER_MASS_MIN_ASKED = 6;
 /** The most bytes one published GeoJSON file or day partition may have: validate.ts fails the deploy above it. */
 export const MAX_PUBLISHED_BYTES = 18 * 1024 * 1024;
 /** What derive lets a summary or a live delta grow to: below the gate, not at it. */
-export const PUBLISHED_BYTES_TARGET = MAX_PUBLISHED_BYTES * 0.9;
+export const PUBLISHED_BYTES_TARGET = Math.floor(MAX_PUBLISHED_BYTES * 0.9);
 /** The most bytes the events of one UTC day take up in its partition (src/fit-days.ts). The alerts gateway reads a day
  *  of at most 8 MiB. The largest day so far is 3.2 MB (2026-12-20, 1,483 events). validate.ts warns from
  *  DAY_BYTES_WARN on. */

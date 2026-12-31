@@ -627,7 +627,7 @@ warning), `coordinateless_dropped`
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
 `rederived` when a run re-derived an event's representative (since round 27, same section);
-`budget_dropped` (rows left out over their source's budget for an event day), `budget_trimmed` (new rows stored without
+`budget_dropped` (rows left out over their source's budget for an event day, or for its log lines of the day), `budget_trimmed` (new rows stored without
 their `fields` for the same reason) and `revisions_held` (revisions left out over their source's limit), all three 0 on a
 usual day (see *What a source may answer*); the first and the last are also on the source's `providers.<id>` entry when
 not zero, and then the source is in `degraded[]` with `ok: true`;
@@ -1450,16 +1450,25 @@ request like any other error; the other sources go on.
   of 2026-08-01 to 12-10 is 4. Backfill, onboarding, deep history and the re-merge have no such limit.
 - **Bytes of one source in one UTC event day** ([`src/budget.ts`](src/budget.ts)): 3 MiB on the live path and in the
   sweeps, 1 MiB for a plain http source. Counted are the source's rows and 1,200 bytes for each event it represents,
-  retired ones too. A row equal to the stored one costs nothing. Over the budget, new rows lose their `fields` first (but
+  retired ones too. A row counts on the day of the event that holds it, not on the day of its own origin time: a new row
+  on the day of the event its ids lead to, a revision on the day of the event it is stored in. A live event with rows
+  from more than one day counts on each of them, since it moves when another row comes to represent it. A row equal to
+  the stored one costs nothing. Over the budget, new rows lose their `fields` first (but
   not the members the identity rules read) and are then left out, the smallest magnitudes before the larger ones; new
   rows from M3 on of an https source, and revisions of stored rows, may use half as much again. A revision past that
   leaves the stored row as it is. A row left out withdraws nothing and does not move the source's watermark, and is
-  judged again when the source lists it again (`budget_dropped`, `budget_trimmed`). The largest share of a source in a
+  judged again when the source lists it again (`budget_dropped`, `budget_trimmed`). Two events do not fold while the
+  fold, which leaves a copy of the retired event's rows on its day, would take a source over one and a half times its
+  budget. The largest share of a source in a
   day of 2026-12-20 was about 0.7 MB.
-- **Revisions of one source** (same file): once the revisions of its known reports have brought 2,000 log lines in a run,
-  or 20,000 since 00:00 UTC (counted in `knowledge/index/revision_counts.json`), its further revisions wait
-  (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with revisions held
-  keeps its cursor and asks for the same window again. On 2026-12-29 no source wrote more than 652 lines.
+- **Revisions of one source** (same file): once the revisions of its known reports have brought 2,000 log lines or 2 MiB
+  of them in a run, or 20,000 lines or 16 MiB since 00:00 UTC (counted in `knowledge/index/revision_counts.json`), its
+  further revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep
+  with revisions held keeps its cursor and asks for the same window again.
+- **Observation-log lines of one source** (same file and counts): 40 MiB since 00:00 UTC, new reports included. Past it
+  its new reports wait for the next day too (`budget_dropped`), and its withdrawals are written without their `fields`,
+  so one source cannot fill an hour's file (*Run logs*: GitHub takes at most 100 MiB). On 2026-12-29 no source wrote more
+  than 652 lines or 0.5 MB, and at most 16 KB in a run.
 - **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
   attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move

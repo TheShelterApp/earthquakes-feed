@@ -191,8 +191,9 @@ export interface ProviderStatus {
   /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
-  /** Rows left out because the source is over its budget for their event day (budget.ts DayBudget), and revisions left
-   *  out over its limit on revisions (RevisionLimit); absent when none was. Either puts the source in `degraded`. */
+  /** Rows left out because the source is over its budget for an event day (budget.ts DayBudget) or for the day's log
+   *  lines, and revisions left out over its limit on revisions (RevisionLimit); absent when none was. Either puts the
+   *  source in `degraded`. */
   budget_dropped?: number;
   revisions_held?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */

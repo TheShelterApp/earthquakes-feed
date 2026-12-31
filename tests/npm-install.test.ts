@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const read = (rel: string): string => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8');
 interface LockEntry {
+  version?: string;
   integrity?: string;
   resolved?: string;
   hasInstallScript?: boolean;
@@ -46,4 +47,28 @@ test('.npmrc: install scripts off; only the reviewed packages have one; the root
   const scripts = Object.keys((JSON.parse(read('package.json')) as { scripts: Record<string, string> }).scripts);
   const hooks = scripts.filter((s) => /^(pre|post)/.test(s) || ['install', 'prepare', 'prepublish', 'prepack', 'postpack'].includes(s));
   assert.deepEqual(hooks, [], 'a lifecycle script would be skipped silently');
+});
+
+// The lowest version of these packages the lock may hold, in every place it installs one; a later one is fine.
+// miniflare (part of wrangler) asks for an exact `ws`, so package.json `overrides` lifts it (README.md, Dependency updates).
+const LOWEST_VERSIONS: Record<string, string> = { 'fast-uri': '3.1.9', ws: '8.23.4' };
+
+test('package-lock: every installed copy of ws and fast-uri is at its lowest accepted version or later', () => {
+  const release = (v: string): number[] => {
+    assert.match(v, /^\d+\.\d+\.\d+$/, `not a plain release: ${v}`);
+    return v.split('.').map(Number);
+  };
+  const atLeast = (version: string, lowest: string): boolean => {
+    const [a, b] = [release(version), release(lowest)];
+    const i = a.findIndex((n, k) => n !== b[k]);
+    return i === -1 || a[i] > b[i];
+  };
+  for (const [name, lowest] of Object.entries(LOWEST_VERSIONS)) {
+    const copies = lockPackages().filter(([key]) => key.endsWith(`node_modules/${name}`));
+    assert.ok(copies.length > 0, `${name} is no longer installed: drop it from LOWEST_VERSIONS`);
+    for (const [key, entry] of copies) {
+      const version = entry.version ?? '';
+      assert.ok(atLeast(version, lowest), `${key}: ${version} is below ${lowest}`);
+    }
+  }
 });

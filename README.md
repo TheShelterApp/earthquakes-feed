@@ -334,8 +334,9 @@ drain a queue that got too long: `gh run cancel <id>` for the surplus runs (neve
 
 ## Run locally
 
-Requires Node 22+. `.npmrc` turns dependency install scripts off (`ignore-scripts=true`, as in every workflow's
-`npm ci`); nothing here needs them, and `validate.yml` checks esbuild, tsx and wrangler without them.
+Requires Node 22.19+ (the lowest release `wrangler` runs on). `.npmrc` turns dependency install scripts off
+(`ignore-scripts=true`, as in every workflow's `npm ci`); nothing here needs them, and `validate.yml` checks esbuild,
+tsx and wrangler without them.
 
 ```bash
 npm install
@@ -433,6 +434,10 @@ repository's settings (Settings → Advanced Security), not here: Dependabot ale
 secret scanning and push protection are an owner step (off on 2026-11-17; `gh api repos/TheShelterApp/earthquakes-feed`
 shows them under `security_and_analysis`). Until they are on, nothing opens a security-update pull request or blocks a
 pushed secret.
+
+`package.json` has one `overrides` entry, `ws` `^8.23.4`: `miniflare` (part of `wrangler`) asks for one exact earlier
+release. Remove the override once `miniflare` asks for 8.23.4 or later itself. `tests/npm-install.test.ts` holds the
+lowest versions of `ws` and `fast-uri` the lockfile may have.
 
 ## Health watchdogs (`.github/workflows/health.yml`)
 

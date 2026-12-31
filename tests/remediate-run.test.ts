@@ -177,7 +177,7 @@ test('remediate run: a day\'s requests end after six minutes, and the other days
   }
 });
 
-test('remediate run: no queue day starts after 15 minutes; the late refresh still starts up to 30, its days under the same six minutes', () => {
+test('remediate run: no queue day starts after 15 minutes; the late refresh still runs, its days under the same six minutes', () => {
   const [quick, slow] = [daysAgo(20), daysAgo(19)];
   const w = world([...DAYS], { late: [daysAgo(21), quick, slow, daysAgo(18)] });
   try {
@@ -194,6 +194,24 @@ test('remediate run: no queue day starts after 15 minutes; the late refresh stil
     assert.deepEqual(r.report!.late_usgs.not_reached, []);
     assert.deepEqual(r.report!.late_usgs.checked.map((d) => d.day), [quick]);
     assert.match(r.report!.late_usgs.failed.join('\n'), new RegExp(`usgs:${slow}: .*time limit reached`));
+  } finally {
+    w.remove();
+  }
+});
+
+test('remediate run: the requests of a day end at 30 minutes of the run, and no refresh day starts after that', () => {
+  const [first, second, third] = [daysAgo(21), daysAgo(20), daysAgo(19)];
+  const w = world([...DAYS], { late: [daysAgo(22), first, second, third, daysAgo(18)] });
+  try {
+    // The queue takes 22 minutes and the first refresh day 6.5, so the second starts with 90 s of the run left.
+    const r = w.run(
+      { [D1]: { seconds: [85] }, [D2]: { seconds: [85] }, [D3]: { seconds: [80, 80, 80, 400] }, [first]: { seconds: [130] }, [second]: { seconds: [50] } },
+      { REMEDIATION_LATE_USGS: 'plan', REMEDIATION_LATE_USGS_RANGE: `${first}..${third}` },
+    );
+    assert.equal(r.status, 0, r.log);
+    // Two requests are 100 s: the run's 30 minutes ended this day, long before its own six.
+    assert.match(r.report!.late_usgs.failed.join('\n'), new RegExp(`usgs:${second}: .*time limit reached \\(2 request`));
+    assert.deepEqual(r.report!.late_usgs.not_reached, [third]);
   } finally {
     w.remove();
   }

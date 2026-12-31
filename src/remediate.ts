@@ -185,8 +185,8 @@ export const MAX_CONSECUTIVE_DAY_ERRORS = 3;
 
 /**
  * Runs `run` for each day in order. A day that throws (an upload that reads back wrong, a gh error, an indexed asset
- * that does not match) goes to `onError` with `<day>: <message>` and the loop moves on, so the index the run writes at the
- * end keeps every entry the earlier days, and the throwing day up to its throw, pushed: their assets are already on the
+ * that does not match) goes to `onError` with `<day>: <message>` and the loop moves on, so the index the run writes
+ * keeps every entry the earlier days, and the throwing day up to its throw, pushed: their assets are already on the
  * Release. After `maxConsecutive` throws in a row no further day starts; those days are returned (asked again next
  * run). A day that does not throw ends the streak.
  */

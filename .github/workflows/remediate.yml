@@ -132,8 +132,9 @@ jobs:
   commit:
     needs: collect
     # Also when a step after the remediation turned collect red: once remediate.ts has written its index (output
-    # `changed`), whatever it uploaded must reach the data branch. A run that died inside remediate.ts writes no index;
-    # its uploaded assets stay unindexed and the next run uses the next free names (assets are never replaced).
+    # `changed`), whatever it uploaded must reach the data branch. A run stopped inside remediate.ts (its step limit
+    # included) has written the index of the days it finished, and this job stores it; only the assets of the day in
+    # progress stay unindexed, and the next run uses the next free names (assets are never replaced).
     if: ${{ !cancelled() && needs.collect.outputs.changed == 'true' && !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

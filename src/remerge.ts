@@ -114,15 +114,39 @@ export interface MergeMeta {
   off_unit: string[];
   /** Pre-existing pointers out of the unit, kept (RemergeResult.external); absent when none. */
   external?: { loser: string; survivor: string }[];
+  /** Source ids that were live in two events of the unit before the merge and still are (repeatedLiveKeys), with those
+   *  events: a source may use one id for two quakes, so both stay. The first REPEATED_KEYS_LISTED; absent when none. */
+  repeated_keys?: RepeatedKey[];
+  /** Lines of the input left out because another day file held a later revision of the event (newestCopies); absent
+   *  when none. */
+  dropped_copies?: number;
   merges: RemergeMerge[];
   live_before: number;
   live_after: number;
 }
 
+export interface RepeatedKey {
+  /** `provider:native_id`. */
+  key: string;
+  /** The feed ids of the live events that hold it. */
+  events: string[];
+}
+export const REPEATED_KEYS_LISTED = 50;
+
 /** The merge block of a result (C8). */
 export function mergeMeta(
   res: RemergeResult,
-  o: { epoch: number; ingestTime: string; from: MergeMeta['from']; older: ContextMeta | null; newer: ContextMeta | null; anchored: ReadonlySet<string>; normalized?: NormalizeCounts },
+  o: {
+    epoch: number;
+    ingestTime: string;
+    from: MergeMeta['from'];
+    older: ContextMeta | null;
+    newer: ContextMeta | null;
+    anchored: ReadonlySet<string>;
+    normalized?: NormalizeCounts;
+    repeated?: readonly RepeatedKey[];
+    droppedCopies?: number;
+  },
 ): MergeMeta {
   const { slowest_ms: _slowest, ...steps } = res.steps;
   const normalized = o.normalized && Object.values(o.normalized).some((v) => v > 0) ? o.normalized : undefined;
@@ -141,6 +165,8 @@ export function mergeMeta(
     into_newer: res.intoNewer,
     off_unit: res.offUnit,
     ...(res.external.length ? { external: res.external } : {}),
+    ...(o.repeated?.length ? { repeated_keys: o.repeated.slice(0, REPEATED_KEYS_LISTED) } : {}),
+    ...(o.droppedCopies ? { dropped_copies: o.droppedCopies } : {}),
     merges: res.merges,
     live_before: res.live_before,
     live_after: res.live_after,
@@ -343,10 +369,55 @@ export function remergedDayFiles(own: EventNode[], { dayOf, stampNowMs }: Pick<R
 
 const rowKey = (r: { provider: string; nativeId: string }): string => `${r.provider}:${r.nativeId}`;
 
+/** The source ids that are live in more than one of `nodes`, with those events, sorted. An event that holds an id in two
+ *  rows counts once. */
+export function repeatedLiveKeys(nodes: Iterable<EventNode>): RepeatedKey[] {
+  const first = new Map<string, string>();
+  const more = new Map<string, Set<string>>();
+  for (const n of nodes) {
+    if (n.state !== 'live') continue;
+    for (const r of n.provenance) {
+      const k = rowKey(r);
+      const o = first.get(k);
+      if (o === undefined) first.set(k, n.feedId);
+      else if (o !== n.feedId) (more.get(k) ?? more.set(k, new Set([o])).get(k)!).add(n.feedId);
+    }
+  }
+  return [...more].map(([key, ids]) => ({ key, events: [...ids].sort() })).sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+
+/** One event read from two day files: the copy with the lower revision, and the day files of both. */
+export interface DroppedCopy {
+  feedId: string;
+  day: string;
+  keptDay: string;
+}
+
+/**
+ * One copy per feed id of the events read from a unit's day files: the one with the highest revision, the first read on
+ * a tie. A month re-rolled after an event had moved to another day can hold the event in both day files.
+ */
+export function newestCopies(read: Iterable<{ day: string; node: EventNode }>): { nodes: EventNode[]; memberDay: Map<string, string>; dropped: DroppedCopy[] } {
+  const kept = new Map<string, { day: string; node: EventNode }>();
+  const dropped: DroppedCopy[] = [];
+  for (const x of read) {
+    const id = x.node.feedId;
+    const k = kept.get(id);
+    if (!k) kept.set(id, x);
+    else if (x.node.revision > k.node.revision) {
+      kept.set(id, x);
+      dropped.push({ feedId: id, day: k.day, keptDay: x.day });
+    } else dropped.push({ feedId: id, day: x.day, keptDay: k.day });
+  }
+  return { nodes: [...kept.values()].map((x) => x.node), memberDay: new Map([...kept].map(([id, x]) => [id, x.day])), dropped };
+}
+
 /** What the gates compare: taken before remergeNodes changes the unit. */
 export interface UnitSnapshot {
   ids: Set<string>;
   keys: Set<string>;
+  /** The source ids live in two events or more (repeatedLiveKeys), with how many. */
+  liveTwice: Map<string, number>;
   lines: number;
   anchor: AnchorCounts;
 }
@@ -417,10 +488,12 @@ export function snapshotUnit(own: Iterable<EventNode>): UnitSnapshot {
     ids.add(n.feedId);
     for (const r of n.provenance) keys.add(rowKey(r));
   }
-  return { ids, keys, lines, anchor: anchorCounts(list) };
+  return { ids, keys, liveTwice: new Map(repeatedLiveKeys(list).map((x) => [x.key, x.events.length])), lines, anchor: anchorCounts(list) };
 }
 
-/** The hard gates of a re-merged unit (C9), checked before anything is uploaded: empty when it may be published. */
+/** The hard gates of a re-merged unit (C9), checked before anything is uploaded: empty when it may be published. A
+ *  source id that was live in two events of the unit before the merge may stay so (a fold can only put the survivor in
+ *  the loser's place); one that is live in more events than before is refused. */
 export function remergeGateProblems(before: UnitSnapshot, own: EventNode[], res: RemergeResult): string[] {
   const p: string[] = [];
   const push = (m: string): void => {
@@ -444,16 +517,7 @@ export function remergeGateProblems(before: UnitSnapshot, own: EventNode[], res:
     const t = byId.get(to);
     if (t ? t.state !== 'live' : !newer.has(to)) push(`${n.feedId} -> ${to} does not resolve to a live event of the unit or into_newer (or is a chain)`);
   }
-  const liveKey = new Map<string, string>();
-  for (const n of own) {
-    if (n.state !== 'live') continue;
-    for (const r of n.provenance) {
-      const k = rowKey(r);
-      const o = liveKey.get(k);
-      if (o && o !== n.feedId) push(`${k} is live in ${o} and ${n.feedId}`);
-      liveKey.set(k, n.feedId);
-    }
-  }
+  for (const { key, events } of repeatedLiveKeys(own)) if (events.length > (before.liveTwice.get(key) ?? 1)) push(`${key} is live in ${events.join(' and ')}`);
   const a = anchorCounts(own);
   const b = before.anchor;
   if (a.u45 !== b.u45) push(`ComCat anchor: ${b.u45} usgs ids >= M4.5 live before, ${a.u45} after`);

@@ -389,9 +389,10 @@ export const EDITION_FORMAT: PartitionFormat = { version: 1, review_status_from:
  * What must hold for an edition before it is published: every event is on the day — or, given the ARCHIVED days it was
  * built on (`archive`, unchanged), was archived on the day or holds only reports the archived day held (an AFAD row
  * re-read across midnight); no report is in two live events; and no report the archived day did not hold live is live
- * in a neighbouring archived day (replacing the day by the edition must never publish one report twice).
+ * in a neighbouring archived day (replacing the day by the edition must never publish one report twice). `repeated`:
+ * reports the archive re-merge found in two live events before the merge and keeps so (src/remerge.ts repeatedLiveKeys).
  */
-export function editionProblems(day: string, nodes: EventNode[], archive?: ReadonlyMap<string, readonly EventNode[]>): string[] {
+export function editionProblems(day: string, nodes: EventNode[], archive?: ReadonlyMap<string, readonly EventNode[]>, repeated?: ReadonlySet<string>): string[] {
   const problems: string[] = [];
   const archivedDay = archive?.get(day) ?? [];
   const archivedIds = new Set(archivedDay.map((n) => n.feedId));
@@ -411,7 +412,7 @@ export function editionProblems(day: string, nodes: EventNode[], archive?: Reado
     for (const r of n.provenance) {
       const key = reportKey(r);
       const other = seen.get(key);
-      if (other && other !== n.feedId) problems.push(`${key} is in two live events (${other}, ${n.feedId})`);
+      if (other && other !== n.feedId && !repeated?.has(key)) problems.push(`${key} is in two live events (${other}, ${n.feedId})`);
       seen.set(key, n.feedId);
       const there = archivedLive.has(key) ? undefined : neighbourLive.get(key);
       if (there) problems.push(`${key} would be live twice: in ${n.feedId} here and in ${there}`);

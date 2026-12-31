@@ -1187,10 +1187,17 @@ over published history, in sliding daily windows of 7 days, as live judged every
   so every source id stays in the asset; no row is withdrawn offline (the coordinate-less retraction and the held
   withdrawal stay live-only), so the 0, 0 placeholders stay live lines a reader drops;
 - every unit passes hard checks before anything is uploaded: the same feed ids and line count as its input, every
-  source id still there, each source id live in one event at most, every `superseded_by` resolving to a live event of
-  the unit or `into_newer` (no chains), the context unchanged, and the ComCat anchor: the distinct ComCat ids of
-  M4.5+ (and M6+) rows in live events are unchanged and no new event holds two ComCat events that ComCat's own `ids` do
-  not link.
+  source id still there, no source id live in more events than before (one at most, unless the unit already held it in
+  two: below), every `superseded_by` resolving to a live event of the unit or `into_newer` (no chains), the context
+  unchanged, and the ComCat anchor: the distinct ComCat ids of M4.5+ (and M6+) rows in live events are unchanged and no
+  new event holds two ComCat events that ComCat's own `ids` do not link.
+
+An archive month can hold two things that are reported and do not stop its re-merge, or that of the older months behind
+it. A source id that was live in two events before the merge and still is stays in both, since a source may use one id for
+two quakes: neither event is retired, and the pair is listed in `merge.repeated_keys` (the first 50) and in a warning of
+the run. An event that is in two day files of the month is read once, as the copy with the highest revision: the number of
+copies left out is `merge.dropped_copies`, and a warning names them. (A deep-history edition holds neither: its own check,
+`src/history-verify.ts`, refuses both.)
 
 Before the windows, each unit's rows and both context windows are normalized (config `REMERGE_RULES`, recorded as
 `merge.rules` and `merge.normalized`) by `src/row-normalize.ts` `normalizeRows`, the function the statistics builder
@@ -1319,10 +1326,12 @@ leave out.
 
 The `merge` block: `{epoch, ingest_time, code, window_days, from: {edition, asset, sha256} | null, older_context,
 newer_context: {label, sha256, days} | null, anchored[], steps: {rehomed, stranded, rederived, folds, windows},
-into_newer: [{loser, survivor}], off_unit[], external[]?, merges: [{loser, survivor, reason}], live_before,
-live_after}`. `merges[]` with the fold reasons is the audit trail (there is no observation log offline). `off_unit`
-lists events whose solution moved out of the unit: they stay in the day file they were in (backfill keeps them there
-too). `external` lists superseded lines published before the re-merge whose pointer leaves the unit (live-era folds);
+into_newer: [{loser, survivor}], off_unit[], external[]?, repeated_keys: [{key, events[]}]?, dropped_copies?,
+merges: [{loser, survivor, reason}], live_before, live_after}`. `merges[]` with the fold reasons is the audit trail (there
+is no observation log offline). `off_unit`
+lists events whose solution moved out of the unit: they stay in the day file they were in. Backfill does the same with
+every event it reads from an archived day: the event is written back to that day file whatever its time becomes, so the
+re-rolled month holds it once, and the next re-merge puts it on the day of its time. `external` lists superseded lines published before the re-merge whose pointer leaves the unit (live-era folds);
 they are kept as they were. The changed lines carry `ingest_time` = `merge.ingest_time` and a new `revision`, and every
 line of a merged asset carries the normalized `review_status` (*Review status*).
 

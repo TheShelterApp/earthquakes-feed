@@ -9,12 +9,12 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { markerText } from '../src/actions-log.js';
-import { type ArchiveEntry, type Archives, makeTarball } from '../src/archive.js';
+import { type ArchiveEntry, type Archives, extractTarball, makeTarball } from '../src/archive.js';
 import { nodeToFeature } from '../src/bitemporal.js';
 import { Resolver } from '../src/dedup.js';
 import type { ReleaseIo } from '../src/log-archive.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import { type RemergeArchivesCtx, runRemergeArchives, selectMonths } from '../src/remerge-archives.js';
+import { type ArchiveEditionMeta, type RemergeArchivesCtx, runRemergeArchives, selectMonths } from '../src/remerge-archives.js';
 import { type EditionRef, type RemediationIndex, currentEdition, emptyRemediationIndex } from '../src/remediation.js';
 import type { EventNode, RawObs } from '../src/types.js';
 import { applyPending, rollback } from '../scripts/remerge-commit.mjs';
@@ -84,8 +84,9 @@ function stub() {
   return { io, store, uploads };
 }
 
-/** Archive months 2024-05 and 2024-06 (a split M6 in each), and a remediation edition of 2024-06-12 built on June's asset. */
-function world(opts: { remediationOn?: 'june' | 'other' | 'partition' | 'other-partition' } = {}) {
+/** Archive months 2024-05 and 2024-06 (a split M6 in each), and a remediation edition of 2024-06-12 built on June's
+ *  asset. `extra` events go into the day file they name, whatever their time is. */
+function world(opts: { remediationOn?: 'june' | 'other' | 'partition' | 'other-partition'; extra?: { day: string; node: EventNode }[] } = {}) {
   const s = stub();
   const archives: Archives = { list: [] };
   const memberText = new Map<string, string>();
@@ -102,6 +103,7 @@ function world(opts: { remediationOn?: 'june' | 'other' | 'partition' | 'other-p
       const d = new Date(n.eventTimeMs).toISOString().slice(0, 10);
       (byDay.get(d) ?? byDay.set(d, []).get(d)!).push(n);
     }
+    for (const x of opts.extra ?? []) if (x.day.startsWith(period)) (byDay.get(x.day) ?? byDay.set(x.day, []).get(x.day)!).push(x.node);
     for (const [d, ns] of byDay) {
       memberText.set(d, ns.map((n) => JSON.stringify(nodeToFeature(n))).join('\n') + '\n');
       writeFileSync(join(m, `${d.slice(8, 10)}.ndjson`), memberText.get(d)!);
@@ -115,8 +117,7 @@ function world(opts: { remediationOn?: 'june' | 'other' | 'partition' | 'other-p
   const remediation: RemediationIndex = emptyRemediationIndex();
   if (opts.remediationOn) {
     const june = archives.list.find((e) => e.period === '2024-06')!;
-    const nodes = months[1]![1].filter((n) => new Date(n.eventTimeMs).toISOString().slice(0, 10) === '2024-06-12');
-    const bytes = gzipSync(Buffer.from(nodes.map((n) => JSON.stringify(nodeToFeature(n))).join('\n') + '\n'), { level: 9 });
+    const bytes = gzipSync(Buffer.from(memberText.get('2024-06-12')!), { level: 9 });
     s.io.ensureRelease('remediation-2024', '');
     s.store.get('remediation-2024')!.set('events-2024-06-12.e1.ndjson.gz', bytes);
     remediation.editions.push({
@@ -309,4 +310,77 @@ test('archive re-merge: a block that quotes an asset name is one line in the log
   const lines = printed.join('\n').split('\n');
   assert.equal(lines.filter((l) => l.includes('::error::x')).length, 1);
   for (const l of lines) assert.ok(!/^\s*::error/.test(l) && !l.includes('##['), l);
+});
+
+/** `fn` with what it prints. */
+function printed<T>(fn: () => T): { result: T; lines: string[] } {
+  const out: string[] = [];
+  const log = console.log;
+  console.log = (l: unknown) => void out.push(String(l));
+  try {
+    return { result: fn(), lines: out };
+  } finally {
+    console.log = log;
+  }
+}
+const archiveMeta = (w: ReturnType<typeof world>, period: string, asset: string) => {
+  const dir = mkdtempSync(join(tmpdir(), 'asset-'));
+  writeFileSync(join(dir, asset), w.store.get(`archive-${period}`)!.get(asset)!);
+  extractTarball(join(dir, asset), dir);
+  const days = new Map(readdirSync(dir).filter((f) => f.endsWith('.ndjson')).map((f) => [f.slice(0, 2), readFileSync(join(dir, f), 'utf8')]));
+  return { meta: JSON.parse(readFileSync(join(dir, '_archive.json'), 'utf8')) as ArchiveEditionMeta, days };
+};
+
+test('archive re-merge: a source id a month already held live in two events is listed and warned about, the month is merged and the older month after it', { skip: !hasZstd && 'zstd not installed' }, () => {
+  const twice = split([obs('emsc', 'reused', Date.parse('2024-06-03T05:00:00Z'), { mag: 4, lat: -30 }), obs('emsc', 'reused', Date.parse('2024-06-25T05:00:00Z'), { mag: 4, lat: 50 })]);
+  const w = world({ extra: twice.map((node) => ({ day: new Date(node.eventTimeMs).toISOString().slice(0, 10), node })) });
+  const { result, lines } = printed(() => runRemergeArchives(w.ctx(), { max: 4 }));
+  assert.deepEqual([result.report.blocked, result.report.waiting, result.complete], [[], [], true]);
+  assert.deepEqual(result.pending.months.map((m) => m.period), ['2024-06', '2024-05']);
+  const ids = twice.map((n) => n.feedId).sort();
+  const { meta } = archiveMeta(w, '2024-06', 'events-2024-06.e2.tar.zst');
+  assert.deepEqual(meta.merge.repeated_keys, [{ key: 'emsc:reused', events: ids }]);
+  assert.equal(result.report.merged[0]!.repeated_keys, 1);
+  assert.equal(result.pending.months[0]!.entry.live, 4, 'the quake, the M4 and both events of the id');
+  const warnings = lines.filter((l) => l.startsWith('::warning::'));
+  assert.deepEqual(warnings, [`::warning::remerge: 2024-06 is merged with 1 source id(s) live in two events, as before the merge: emsc:reused in ${ids.join(' and ')}`]);
+  assert.ok(!('repeated_keys' in archiveMeta(w, '2024-05', 'events-2024-05.e2.tar.zst').meta.merge));
+});
+
+test('archive re-merge: a source id live twice on one remediated day does not block the refreshed edition', { skip: !hasZstd && 'zstd not installed' }, () => {
+  const twice = split([obs('emsc', 'reused', Date.parse('2024-06-12T01:00:00Z'), { mag: 4, lat: -30 }), obs('emsc', 'reused', Date.parse('2024-06-12T22:00:00Z'), { mag: 4, lat: 50 })]);
+  const w = world({ remediationOn: 'june', extra: twice.map((node) => ({ day: '2024-06-12', node })) });
+  const { report, pending } = silently(() => runRemergeArchives(w.ctx(), { max: 1 }));
+  assert.deepEqual(report.blocked, []);
+  assert.equal(pending.months[0]!.remediation_editions.length, 1);
+});
+
+test('archive re-merge: one event in two day files of a month keeps the higher revision, once, on the day of its time; the count is reported', { skip: !hasZstd && 'zstd not installed' }, () => {
+  const at = Date.parse('2024-06-20T23:59:58Z');
+  const [old] = split([obs('usgs', 'usmoved', at, { mag: 4.2, lat: 40 })]) as [EventNode];
+  const moved = structuredClone(old);
+  new Resolver(new Map([[moved.feedId, moved]]), prio, cfg, Date.parse(IT), { hotFloorMs: 0, merge: false }).ingest(obs('usgs', 'usmoved', at + 5_000, { mag: 4.3, lat: 40 }), IT);
+  assert.ok(moved.revision > old.revision);
+  for (const [first, second] of [[old, moved], [moved, old]] as const) {
+    const w = world({ extra: [{ day: '2024-06-20', node: first }, { day: '2024-06-21', node: second }] });
+    const { result, lines } = printed(() => runRemergeArchives(w.ctx(), { max: 4 }));
+    assert.deepEqual([result.report.blocked, result.pending.months.map((m) => m.period)], [[], ['2024-06', '2024-05']]);
+    const { meta, days } = archiveMeta(w, '2024-06', 'events-2024-06.e2.tar.zst');
+    assert.equal(meta.merge.dropped_copies, 1);
+    assert.equal(result.report.merged[0]!.dropped_copies, 1);
+    assert.equal(days.has('20'), false, 'nothing else was on the 20th');
+    const f = JSON.parse(days.get('21')!) as { id: string; properties: { mag: number; time: number } };
+    assert.deepEqual([f.id, f.properties.mag, f.properties.time], [old.feedId, 4.3, at + 5_000]);
+    assert.equal(lines.filter((l) => /^::warning::remerge: 2024-06 held 1 event\(s\) in two day files, the highest revision is kept: efd_/.test(l)).length, 1, lines.join('\n'));
+  }
+});
+
+test('archive re-merge: one event in two day files of the older month does not block the newer month, whose context it is', { skip: !hasZstd && 'zstd not installed' }, () => {
+  const at = Date.parse('2024-05-28T23:59:58Z');
+  const [old] = split([obs('usgs', 'usmoved', at, { mag: 4.2, lat: 40 })]) as [EventNode];
+  const moved = { ...structuredClone(old), revision: old.revision + 1 };
+  const w = world({ extra: [{ day: '2024-05-28', node: old }, { day: '2024-05-29', node: moved }, { day: '2024-06-01', node: split([obs('usgs', 'usfirst', Date.parse('2024-06-01T10:00:00Z'), { mag: 4, lat: -40 })])[0]! }] });
+  const { report, pending } = silently(() => runRemergeArchives(w.ctx(), { max: 4 }));
+  assert.deepEqual([report.blocked, pending.months.map((m) => m.period)], [[], ['2024-06', '2024-05']]);
+  assert.equal(archiveMeta(w, '2024-05', 'events-2024-05.e2.tar.zst').meta.merge.dropped_copies, 1);
 });

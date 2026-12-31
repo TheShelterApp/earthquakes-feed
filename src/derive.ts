@@ -256,7 +256,7 @@ function main(): void {
       ...(lastNonEmpty ? { lastNonEmpty } : {}),
       ...(process.env.RUN_ID ? { runId: process.env.RUN_ID } : {}),
     });
-    // What this run left out for a size limit (APIs.md, Size limits).
+    // What this run left out for a size limit (APIs.md, Size of a day).
     const sizes = { shed: fit.shedTotal, shed_days: fit.shed, live_deltas_omitted: live.omitted, changes_truncated: mirrored === 'truncated' };
     writeIfChanged(join(publicV1, 'status.json'), JSON.stringify({ ...v2, ...sizes }, null, 2));
   }

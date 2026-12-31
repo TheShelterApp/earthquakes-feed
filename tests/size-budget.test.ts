@@ -26,7 +26,7 @@ import { Resolver } from '../src/dedup.js';
 import { dayFileName, emptyGeneration, writeGeneration } from '../src/event-map-store.js';
 import { fitDay, fitDays } from '../src/fit-days.js';
 import { partitionTexts, readBaselineRecord, sha256Hex } from '../src/live-baseline.js';
-import { nextSilentLog, silentChangesAgainst, writeLiveIndex } from '../src/live-sync.js';
+import { LIVE_SILENT_FILE, nextSilentLog, silentChangesAgainst, writeLiveIndex } from '../src/live-sync.js';
 import { LogBuffer } from '../src/oplog.js';
 import { NO_PARTITION_FORMAT, dayPartitionFile, dayPartitionText, loadPartitionFormat } from '../src/partitions.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
@@ -437,6 +437,122 @@ globalThis.fetch = async (url) => {
     const live = writeLiveIndex(summaryFeats(fitDays(nodes).nodes, nowMs), nodes, { publicV1: join(pub, 'v1'), nowMs, headSeq, maxDeltaBytes: 1_000 });
     assert.ok(live.omitted.includes('24h'), live.omitted.join());
     assert.ok(!existsSync(join(pub, 'v1', 'live', 'delta-24h.geojson')));
+    await script('src/validate.ts');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A data checkout holding `nodes` at `headSeq`, with a status of the last aggregate, and its derive and validate. */
+function deriveSetup(root: string, nodes: readonly EventNode[], headSeq: number): { data: string; pub: string; script: (file: string) => Promise<string> } {
+  const data = join(root, 'data');
+  const pub = join(root, 'public');
+  mkdirSync(dataPaths(data).indexDir, { recursive: true });
+  mkdirSync(join(root, 'tmp'));
+  saveEventMap(data, new Map(nodes.map((n) => [n.feedId, n])));
+  writeGeneration(data, { ...emptyGeneration(), head_seq: headSeq });
+  writeFileSync(dataPaths(data).head, `${JSON.stringify({ seq: headSeq, ingest_time: iso(Date.now() - 60_000) })}\n`);
+  writeFileSync(dataPaths(data).status, JSON.stringify({ generated: iso(Date.now() - 60_000), head_seq: headSeq, degraded: [], providers: {} }));
+  // The snapshot step asks the Pages origin for a day that differs from the record: a closed local port here.
+  const env: NodeJS.ProcessEnv = { ...process.env, DATA_DIR: data, PUBLIC_DIR: pub, RUNNER_TEMP: join(root, 'tmp'), LIVE_BASELINE_DIR: join(root, 'baseline'), LIVE_BASELINE_PAGES_BASE: 'http://127.0.0.1:9/' };
+  const script = async (file: string): Promise<string> => {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', file], { cwd: here('..'), env, maxBuffer: 1 << 26 });
+    return stdout + stderr;
+  };
+  return { data, pub, script };
+}
+const numberedId = (i: number): string => `efd_${String(i).padStart(26, '0')}`;
+const silentEntries = (data: string): { id: string; head_before: number }[] =>
+  (JSON.parse(readFileSync(join(data, LIVE_SILENT_FILE), 'utf8')) as { entries: { id: string; head_before: number }[] }).entries;
+
+test('derive: a live event left out of a full day is in none of the published files, and the next run does not take it for a change', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-full-day-'));
+  try {
+    // 6,000 live events one source lists, over a whole UTC day of the live index; some of the smallest have a felt
+    // report, which gives a published event a share page.
+    const start = Math.floor(Date.now() / DAY) * DAY - DAY;
+    const day = eventDayKey(start);
+    const nodes = Array.from({ length: 6_000 }, (_, i) => {
+      const n = event(`u${i}`, ['usgs'], { feedId: numberedId(i + 1), eventTimeMs: start + i * 14_000, mag: (i % 40) / 10, firstSeenSeq: i + 1, lastSeq: i + 1 }, 1_000);
+      if (i % 400 === 0) n.provenance[0]!.fields['felt'] = 3;
+      return n;
+    });
+    const { data, pub, script } = deriveSetup(root, nodes, nodes.length);
+    await script('src/derive.ts');
+    const idsOf = (features: { id: string }[]): string[] => features.map((f) => f.id);
+    const partition = new Set(idsOf(readFileSync(dayPartitionFile(data, day), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { id: string })));
+    const leftOut = nodes.filter((n) => !partition.has(n.feedId));
+    assert.ok(leftOut.length > 1_000 && partition.size > 1_000, `${leftOut.length} left out, ${partition.size} published`);
+    assert.ok(leftOut.some((n) => n.provenance[0]!.fields['felt']), 'setup');
+    const status = JSON.parse(readFileSync(join(pub, 'v1', 'status.json'), 'utf8')) as { shed_days: Record<string, number> };
+    assert.deepEqual(status.shed_days, { [day]: leftOut.length });
+
+    // Every published GeoJSON: the features are events of the partition.
+    const v1 = join(pub, 'v1');
+    const published = new Map((readdirSync(v1, { recursive: true }) as string[]).filter((f) => f.endsWith('.geojson')).map((f) => [f, idsOf((JSON.parse(readFileSync(join(v1, f), 'utf8')) as { features: { id: string }[] }).features)]));
+    for (const [file, list] of published) assert.deepEqual(list.filter((id) => !partition.has(id)).slice(0, 3), [], file);
+    // And the files that hold the whole day hold all of it.
+    const whole = [...partition].sort();
+    assert.deepEqual([...published.get(join('events', `${day}.geojson`))!].sort(), whole);
+    assert.deepEqual([...published.get(join('live', 'days', `${day}.geojson`))!].sort(), whole);
+    assert.deepEqual([...published].filter(([f]) => f.startsWith(join('detail', day))).flatMap(([, list]) => list).sort(), whole);
+    assert.ok(published.get('all_week.geojson')!.length > 0);
+    const pages = readdirSync(join(pub, 'share', 'event')).map((f) => f.replace(/\.html$/, ''));
+    assert.deepEqual(pages.filter((id) => id !== '404' && !partition.has(id)), [], 'share pages');
+    await script('src/validate.ts');
+
+    // The next run over the same events, with the baseline of this one.
+    await script('src/live-baseline.ts');
+    const log = await script('src/derive.ts');
+    assert.match(log, /silent-change baseline (\d+) of \1 window day\(s\) verified; silent=0/);
+    assert.deepEqual(silentEntries(data), []);
+    await script('src/validate.ts');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('derive: a delta over its size is left out and keeps its bound in the silent log, a change log over its size is cut at a line, and status.json says both', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-over-size-'));
+  try {
+    // Five days of large events, all changed 12 hours ago: only the 24-hour delta has them. The one before them was
+    // last changed two days ago, so its seq is that delta's bound.
+    const now = Date.now();
+    const today = Math.floor(now / DAY) * DAY;
+    const bound = 10;
+    const old = event('old', ['usgs'], { feedId: numberedId(1), eventTimeMs: today - 6 * DAY - 3_600_000, lastIngestTime: iso(now - 2 * DAY), firstSeenSeq: bound, lastSeq: bound });
+    const perDay = 3_000;
+    const large = Array.from({ length: 5 * perDay }, (_, i) =>
+      event(`u${i}`, ['usgs'], {
+        feedId: numberedId(i + 2), eventTimeMs: today - (6 - Math.floor(i / perDay)) * DAY + (i % perDay) * 28_000, lastIngestTime: iso(now - DAY / 2),
+        firstSeenSeq: bound + 1 + i, lastSeq: bound + 1 + i, place: 'p'.repeat(500),
+      }));
+    const head = bound + large.length;
+    const { data, pub, script } = deriveSetup(root, [old, ...large], head);
+    // One silent change at the omitted delta's bound, which that delta would have carried, and one below it.
+    const silent = [{ id: numberedId(3), head_before: bound - 1, at: now - 2 * DAY }, { id: old.feedId, head_before: bound, at: now - DAY }];
+    writeFileSync(join(data, LIVE_SILENT_FILE), JSON.stringify({ entries: silent }));
+    // The day's change log is over its published size already (tomorrow's too, should midnight UTC pass now).
+    const line = `${JSON.stringify({ seq: 1, id: old.feedId, note: 'n'.repeat(1_000) })}\n`;
+    const lines = line.repeat(Math.ceil(CHANGE_LOG_PUBLISHED_BYTES / line.length) + 5);
+    mkdirSync(dataPaths(data).changesDir, { recursive: true });
+    for (const d of [today, today + DAY]) writeFileSync(join(dataPaths(data).changesDir, `${eventDayKey(d)}.ndjson`), lines);
+
+    await script('src/derive.ts');
+    const status = JSON.parse(readFileSync(join(pub, 'v1', 'status.json'), 'utf8')) as { shed: number; live_deltas_omitted: string[]; changes_truncated: boolean };
+    assert.deepEqual([status.shed, status.live_deltas_omitted, status.changes_truncated], [0, ['24h'], true]);
+
+    const index = JSON.parse(readFileSync(join(pub, 'v1', 'live', 'index.json'), 'utf8')) as { deltas: { name: string; from_seq: number }[] };
+    assert.deepEqual(index.deltas.map((d) => [d.name, d.from_seq]), [['15m', head], ['1h', head], ['6h', head]]);
+    assert.ok(!existsSync(join(pub, 'v1', 'live', 'delta-24h.geojson')));
+    assert.deepEqual(silentEntries(data).map((e) => [e.id, e.head_before]), [[old.feedId, bound]], 'kept from the bound of the delta left out on');
+
+    const logs = readdirSync(join(pub, 'v1', 'changes'));
+    assert.equal(logs.length, 1);
+    const copy = readFileSync(join(pub, 'v1', 'changes', logs[0]!));
+    assert.ok(copy.length <= CHANGE_LOG_PUBLISHED_BYTES && copy.length > CHANGE_LOG_PUBLISHED_BYTES - line.length, `${copy.length} bytes`);
+    assert.equal(copy.at(-1), 0x0a, 'ends on a whole line');
+    assert.ok(readFileSync(join(dataPaths(data).changesDir, logs[0]!)).subarray(0, copy.length).equals(copy), 'the first lines of the log');
     await script('src/validate.ts');
   } finally {
     rmSync(root, { recursive: true, force: true });

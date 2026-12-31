@@ -1,8 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { markdownText } from '../scripts/lib/findings.mjs';
+import { crashText } from './actions-log.js';
 import { REGISTRY_PATH, envNumber } from './config.js';
 import { BODY_CAPS, fetchTextBounded } from './fetch-body.js';
+import { clip } from './scan.js';
 import type { ProviderConfig } from './types.js';
+import { str } from './util.js';
 
 /**
  * Source discovery-assist (monthly): scans the FDSN datacenter registry for newly-registered
@@ -99,7 +103,8 @@ export interface RegistryDatacenter {
 }
 
 /** The event services to probe, by host: the registry's fdsnws-event services, then the curated leads, without the
- *  hosts the feed already reads (`known`) and the ones a human declined (`declined`, DECLINED). Exported for the tests. */
+ *  hosts the feed already reads (`known`) and the ones a human declined (`declined`, DECLINED). A service whose name or
+ *  address is no text is left out. Exported for the tests. */
 export function candidateServices(
   datacenters: RegistryDatacenter[],
   curated: { dc: string; url: string }[],
@@ -113,10 +118,10 @@ export function candidateServices(
   for (const dc of datacenters)
     for (const rp of dc.repositories ?? [])
       for (const s of rp.services ?? []) {
-        if (!/^fdsnws-event/.test(s.name ?? '') || !s.url) continue;
+        if (typeof s.name !== 'string' || typeof s.url !== 'string' || !/^fdsnws-event/.test(s.name) || !s.url) continue;
         const url = s.url.replace(/\/+$/, '') + '/query';
         const host = hostOf(url);
-        consider(host, { dc: dc.fullName || dc.name || host, url });
+        consider(host, { dc: str(dc.fullName) || str(dc.name) || host, url });
       }
   for (const c of curated) consider(hostOf(c.url), c);
   return cand;
@@ -135,6 +140,10 @@ export async function probeGet(url: string): Promise<{ status: number; body: str
     return null;
   }
 }
+
+/** The heading of a candidate in the report: its name as the registry sends it, as one line of plain text (the report
+ *  becomes the body of an issue). */
+export const candidateHeading = (c: { dc: string; fmt: string; n: number }): string => `### ${markdownText(clip(c.dc, 120))} — probe returned ${c.n} event(s) as \`${c.fmt}\``;
 
 interface Live {
   dc: string;
@@ -212,7 +221,7 @@ async function main(): Promise<void> {
     L.push(`**${live.length} candidate source(s) returned events.** Review each (format / timezone / license / terms / reliability / whether its events are its own solutions or copies), then add to \`providers/registry.json\` and flip \`active:true\`, or add it to \`DECLINED\` with the issue that holds the evidence. The suggested entry's \`license\` is \`unknown\`: the probe reads none.`);
     L.push('');
     for (const c of live) {
-      L.push(`### ${c.dc} — probe returned ${c.n} event(s) as \`${c.fmt}\``);
+      L.push(candidateHeading(c));
       L.push('```json');
       L.push(JSON.stringify(suggestedEntry(c), null, 2));
       L.push('```');
@@ -228,7 +237,7 @@ async function main(): Promise<void> {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
-    console.error('discover failed:', e);
+    console.error(crashText('discover failed:', e));
     console.log('candidates=0');
     process.exit(0);
   });

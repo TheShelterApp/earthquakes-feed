@@ -185,7 +185,8 @@ local magnitudes. Full credits: [ATTRIBUTIONS.md](ATTRIBUTIONS.md).
 - **National APIs (custom adapters):** AFAD (Turkey, to ~M0.6), CENC (China), JMA (Japan), NCS (India), TMD (Thailand + Myanmar), CWA (Taiwan), KAGSR (Russia — Kamchatka/Kurils), BMKG (Indonesia), IGN (Spain), IMO (Iceland), IPMA (Portugal + Azores), BGS (UK), ENSN (Egypt), SSN (Mexico), IGP (Peru), OVSICORI (Costa Rica), IG-EPN (Ecuador), CSN (Chile), INPRES (Argentina), GA (Australia), GeoSphere (Austria), KOERI (Turkey), PHIVOLCS (Philippines, an HTML bulletin parsed by a custom adapter), AEC (Alaska — automatic solutions within minutes, published as `automatic`; its ids are ComCat ids).
 
 A monthly [`discover.yml`](.github/workflows/discover.yml) scans the FDSN datacenter
-registry and re-probes known-down endpoints, opening an issue with vetted candidates —
+registry and re-probes known-down endpoints, opening an issue with vetted candidates, or
+refreshing the oldest open one it opened itself (an issue by anyone else is left alone) —
 new sources are reviewed and enabled by hand, then **auto-backfilled** into history.
 
 Kazakhstan, Kyrgyzstan, Uzbekistan, Tajikistan, Turkmenistan, Belarus, Ukraine, and
@@ -390,7 +391,8 @@ workflow was dispatched twice), so each activation first claims its (workflow, i
 ledger, one SQLite-backed Durable Object (`heartbeat/src/ledger.js`): exactly one activation per minute dispatches, a
 failed dispatch releases its claim so a later activation of the minute may retry, an activation over an hour late is
 skipped as stale, and an unreachable ledger never stops a dispatch. Each activation logs `dispatch …` or
-`skip …: duplicate|stale` (`wrangler tail`).
+`skip …: duplicate|stale`; Workers Logs keep these lines for a few days (`[observability]` in `heartbeat/wrangler.toml`),
+and `wrangler tail` shows them live.
 **Deploy it only from `main`:** `bash heartbeat/deploy.sh` refuses unless the checkout is exactly
 `origin/main` with no local change under `heartbeat/` and `wrangler whoami` names `FEED_HEARTBEAT_CF_EMAIL` (a
 heartbeat on another account would dispatch every workflow a second time), and tags the version with the main commit
@@ -429,11 +431,11 @@ which the pin test (`tests/workflow-actions.test.ts`) requires. It leaves `@thes
 hand, `.npmrc`) and `@types/node` majors (they follow `.nvmrc`'s Node 22). A Dependabot pull request runs
 `validate.yml` like any other, under the same `.npmrc` (`ignore-scripts=true`): a new dependency with an install
 script fails `tests/npm-install.test.ts` on purpose. Merge only a green one, after reading the release notes of a
-major; nothing deploys from a pull request. This file schedules version updates only. The rest lives in the
-repository's settings (Settings → Advanced Security), not here: Dependabot alerts are on; Dependabot security updates,
-secret scanning and push protection are an owner step (off on 2026-11-17; `gh api repos/TheShelterApp/earthquakes-feed`
-shows them under `security_and_analysis`). Until they are on, nothing opens a security-update pull request or blocks a
-pushed secret.
+major; nothing deploys from a pull request. This file schedules version updates only. Dependabot alerts, Dependabot
+security updates, secret scanning and push protection are switches in the repository's settings (Settings → Advanced
+Security), which only the owner changes; nothing in this repository turns them on or relies on them. Their state is read
+there, not here: `gh api repos/TheShelterApp/earthquakes-feed` shows it under `security_and_analysis`, and
+`gh api repos/TheShelterApp/earthquakes-feed/vulnerability-alerts` answers 204 when the alerts are on, 404 when off.
 
 `package.json` has one `overrides` entry, `ws` `^8.23.4`: `miniflare` (part of `wrangler`) asks for one exact earlier
 release. Remove the override once `miniflare` asks for 8.23.4 or later itself. `tests/npm-install.test.ts` holds the
@@ -674,7 +676,8 @@ Only the newest marker of a walk counts, and only from a scheduled or dispatched
 that fails, or that its bounds end before it is settled, leaves the walk's rows as they are (unjudged), never cleared.
 The same search finds the state store's markers and the repository-size samples: unsettled, their rows are unjudged too
 (not "none on record"), and no new sample series is started.
-Every line of a marker is read, up to 2,000 characters each. A marker file over 1 MB is not read at all: like any failed
+Every line of a marker is read, up to 2,000 characters each; a block is written as one line of at most that length
+(`markerText` in `src/actions-log.ts`). A marker file over 1 MB is not read at all: like any failed
 read it leaves the walk's rows unjudged and is named in `watcher:feed-github`.
 Every walk states every standing block on every run, scheduled and
 nothing-to-do runs included (SHLTR-151): `backfill` an open dispatched window, a stalled walk, an unreadable archive and

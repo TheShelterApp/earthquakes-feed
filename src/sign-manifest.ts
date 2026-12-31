@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { Ed25519Signer, decodePkcs8 } from '@theshelter/signing';
+import { annotate } from './actions-log.js';
 import { DATA_DIR, PUBLIC_DIR, SCHEMA_DIR } from './config.js';
 import { DEFAULT_KID, buildManifestV2, envelopeKeyCheck, manifestV2Bytes, sha256Hex, signManifestV2, type ManifestV1, type TilesPointer } from './manifest-v2.js';
 
@@ -16,12 +17,12 @@ import { DEFAULT_KID, buildManifestV2, envelopeKeyCheck, manifestV2Bytes, sha256
  */
 const key = process.env.FEED_SIGNING_KEY;
 if (!key) {
-  console.warn('::warning::FEED_SIGNING_KEY is not set — v2/manifest.json not written (v1 unaffected)');
+  console.warn(annotate('warning', 'FEED_SIGNING_KEY is not set — v2/manifest.json not written (v1 unaffected)'));
   process.exit(0);
 }
 const dataCommit = process.env.DATA_COMMIT;
 if (!dataCommit) {
-  console.error('::error::DATA_COMMIT is required to sign the v2 manifest');
+  console.error(annotate('error', 'DATA_COMMIT is required to sign the v2 manifest'));
   process.exit(1);
 }
 // `||`, not `??`: an unset Actions variable reaches the step as "", which must fall back too.
@@ -30,7 +31,7 @@ const kid = process.env.FEED_SIGNING_KID || DEFAULT_KID;
 const v1 = JSON.parse(readFileSync(join(PUBLIC_DIR, 'v1', 'manifest.json'), 'utf8')) as ManifestV1;
 const tilesFile = process.env.TILES_POINTER;
 const tiles: TilesPointer | null = tilesFile && existsSync(tilesFile) ? (JSON.parse(readFileSync(tilesFile, 'utf8')) as TilesPointer) : null;
-if (tilesFile && !tiles) console.warn(`::warning::TILES_POINTER ${tilesFile} not found — tiles: null`);
+if (tilesFile && !tiles) console.warn(annotate('warning', `TILES_POINTER ${tilesFile} not found — tiles: null`));
 
 // SD-E3: the current UTC day's change-log, if derive wrote one (v1/changes/<day>.ndjson).
 const changesDay = new Date(v1.generated).toISOString().slice(0, 10);
@@ -53,7 +54,7 @@ const ajv = new Ajv2020({ allErrors: true, strict: false });
 addFormats(ajv);
 const validate = ajv.compile(JSON.parse(readFileSync(join(SCHEMA_DIR, 'manifest-v2.schema.json'), 'utf8')) as object);
 if (!validate(manifest)) {
-  console.error(`::error::v2 manifest fails its schema: ${ajv.errorsText(validate.errors)}`);
+  console.error(annotate('error', `v2 manifest fails its schema: ${ajv.errorsText(validate.errors)}`));
   process.exit(1);
 }
 
@@ -65,11 +66,11 @@ const envelope = await signManifestV2(manifest, signer);
 // fails the job, as an R2 error does) and let v1 publish. Only the kid is ever printed, never key material.
 const check = await envelopeKeyCheck(envelope);
 if (check === 'mismatch') {
-  console.error(`::error::v2 manifest signature does not verify under the published key of kid=${kid}: FEED_SIGNING_KEY and FEED_SIGNING_KID disagree; v2/manifest.json not written (v1 unaffected)`);
+  console.error(annotate('error', `v2 manifest signature does not verify under the published key of kid=${kid}: FEED_SIGNING_KEY and FEED_SIGNING_KID disagree; v2/manifest.json not written (v1 unaffected)`));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'v2_failed=1\n');
   process.exit(0);
 }
-if (check === 'unknown-kid') console.warn(`::warning::kid=${kid} has no published public key (src/manifest-v2.ts FEED_PUBLIC_KEYS, APIs.md); readers may reject the v2 manifest`);
+if (check === 'unknown-kid') console.warn(annotate('warning', `kid=${kid} has no published public key (src/manifest-v2.ts FEED_PUBLIC_KEYS, APIs.md); readers may reject the v2 manifest`));
 
 const outDir = join(PUBLIC_DIR, 'v2');
 mkdirSync(outDir, { recursive: true });

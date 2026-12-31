@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { annotate } from './actions-log.js';
 import { REPO } from './config.js';
 import { blobSizes, parseGeneration, type Generation } from './event-map-store.js';
 import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, githubSources, readBackupMarkerWithGh, type BackupMarkerRead } from './state-gc.js';
@@ -326,7 +327,7 @@ export async function runBackup(
     } catch (e) {
       res.failed.push({ day, error: e instanceof Error ? e.message : String(e) });
       res.firstMissing ??= day;
-      log(`::error title=State backup::${day}: ${e instanceof Error ? e.message : String(e)}`);
+      log(annotate('error', `${day}: ${e instanceof Error ? e.message : String(e)}`, 'State backup'));
     }
   }
   // Publish each draft month that is over and complete: every day of it has a complete asset or no generation.
@@ -355,7 +356,7 @@ export async function runBackup(
       // next run tries again, and the run keeps its marker.
       const error = e instanceof Error ? e.message : String(e);
       res.publishFailed.push({ tag, error });
-      log(`::warning title=State backup::${tag} could not be published (it stays a draft; the next run tries again): ${error}`);
+      log(annotate('warning', `${tag} could not be published (it stays a draft; the next run tries again): ${error}`, 'State backup'));
     }
   }
   return res;
@@ -377,7 +378,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     return 0;
   }
   if (!token) {
-    console.error('::error::state backup: GH_TOKEN must be set');
+    console.error(annotate('error', 'state backup: GH_TOKEN must be set'));
     return 3;
   }
   const work = mkdtempSync(join(tmpdir(), 'state-backup-'));
@@ -385,7 +386,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     const nowMs = Date.now();
     // The previous marker (of a trusted run only): how far back the copying has to reach (backupFrom).
     const previous = await readBackupMarkerWithGh();
-    if (previous.status === 'unreadable') console.log(`::warning title=State backup::the previous marker could not be read, so this run looks at the last ${GC_MAX_WINDOW_DAYS} days: ${previous.message}`);
+    if (previous.status === 'unreadable') console.log(annotate('warning', `the previous marker could not be read, so this run looks at the last ${GC_MAX_WINDOW_DAYS} days: ${previous.message}`, 'State backup'));
     const r = await runBackup(githubBackupIo(token), backend, { nowMs, workDir: work, log: (l) => console.log(l), previous });
     const summary =
       `uploaded ${r.uploaded.length} day(s)${r.uploaded.length ? ` (${r.uploaded.join(', ')})` : ''}; newest ${r.newest ?? 'none'}` +
@@ -411,7 +412,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exitCode = code;
     },
     (e) => {
-      console.error(`::error::state backup: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(annotate('error', `state backup: ${e instanceof Error ? e.message : String(e)}`));
       process.exitCode = 1;
     },
   );

@@ -1,3 +1,4 @@
+import { logSafe } from './actions-log.js';
 import { admitRows } from './admit.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
 import { AnswerTooLargeError, BODY_CAPS, HISTORY_MAX_ANSWER_ROWS, fetchTextBounded } from './fetch-body.js';
@@ -198,7 +199,7 @@ export async function fetchRange(p: ProviderConfig, startMs: number, endMs: numb
 
   const fail = (error: string): FetchRangeResult => ({
     ok: false,
-    error,
+    error: logSafe(error),
     windows,
     requests,
     ...(budget ? { budget: true } : {}),

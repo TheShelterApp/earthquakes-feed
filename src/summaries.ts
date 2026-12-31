@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { annotate } from './actions-log.js';
 import { MAX_PUBLISHED_BYTES, SCHEMA_VERSION, SUMMARY_THRESHOLDS, SUMMARY_WINDOWS } from './config.js';
 import { nodeToFeature, writeIfChanged } from './bitemporal.js';
 import { publishesRetired } from './partitions.js';
@@ -127,9 +128,9 @@ export function summaries(feats: Feat[], nowMs: number, publicV1: string, headIn
         json = collectionJson(name, picked, nowMs, headIngestTime, sig ? null : floor, true);
         bytes = Buffer.byteLength(json);
       }
-      if (truncated) console.warn(`::warning::v1/${name}.geojson truncated to the newest ${picked.length} feature(s) to fit ${MAX_PUBLISHED_BYTES} bytes`);
+      if (truncated) console.warn(annotate('warning', `v1/${name}.geojson truncated to the newest ${picked.length} feature(s) to fit ${MAX_PUBLISHED_BYTES} bytes`));
       else if (bytes > SIZE_WARN) {
-        console.warn(`::warning::v1/${name}.geojson is ${bytes} bytes — ${((bytes / MAX_PUBLISHED_BYTES) * 100).toFixed(1)}% of the ${MAX_PUBLISHED_BYTES}-byte budget`);
+        console.warn(annotate('warning', `v1/${name}.geojson is ${bytes} bytes — ${((bytes / MAX_PUBLISHED_BYTES) * 100).toFixed(1)}% of the ${MAX_PUBLISHED_BYTES}-byte budget`));
       }
       writeIfChanged(join(publicV1, `${name}.geojson`), json);
       // Live events only, like metadata.count — the retired markers ride along uncounted.

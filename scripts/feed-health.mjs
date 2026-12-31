@@ -58,7 +58,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { annotation, fetchJson } from './alerts-watchdog.mjs';
 import { describeToken, judgeToken, MARKER_NAME, readMarker, tokenKey, TOKENS } from './lib/cf-token.mjs';
-import { ageText, findingsDocument, makeFinding, oneLine, RULES, utcText } from './lib/findings.mjs';
+import { ageText, findingsDocument, makeFinding, markdownText, oneLine, RULES, utcText } from './lib/findings.mjs';
 import { findTrustedArtifacts } from './lib/trusted-runs.mjs';
 import { describe as describeQueue, describeForeign, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
 
@@ -1460,8 +1460,6 @@ function writeFileWithDir(path, data) {
   writeFileSync(path, data);
 }
 
-const cell = (s) => String(s).replace(/\|/g, '\\|');
-
 /**
  * Run the evaluator. Everything with a side effect is injectable so tests stay offline.
  * @returns {Promise<number>} the exit code
@@ -1526,12 +1524,12 @@ export async function main({
     const lines = ['### Feed health', '', `\`${verdict.summary}\``, ''];
     if (doc.findings.length > 0) {
       lines.push('| Sev | Key | Rule | Since | Condition |', '|---|---|---|---|---|');
-      for (const f of doc.findings) lines.push(`| ${f.severity}${f.shadow ? ' (shadow)' : ''} | \`${f.key}\` | ${f.rule} | ${f.sinceMs !== null ? utcText(f.sinceMs) : ''} | ${cell(f.text)} |`);
+      for (const f of doc.findings) lines.push(`| ${f.severity}${f.shadow ? ' (shadow)' : ''} | \`${f.key}\` | ${f.rule} | ${f.sinceMs !== null ? utcText(f.sinceMs) : ''} | ${markdownText(f.text)} |`);
     } else {
       lines.push('No feed findings.');
     }
     if (doc.unjudged.length > 0) lines.push('', `Not judged this run: ${doc.unjudged.map((u) => `\`${u}\``).join(', ')}`);
-    if (doc.notes.length > 0) lines.push('', ...doc.notes.map((n) => `- ${n}`));
+    if (doc.notes.length > 0) lines.push('', ...doc.notes.map((n) => `- ${markdownText(n)}`));
     try {
       appendFileSync(env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
     } catch (e) {

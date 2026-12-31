@@ -1,8 +1,14 @@
-# Default owners for everything in the repo.
-# Replace with your GitHub org team or usernames (e.g. @TheShelterApp/maintainers).
-* @TheShelterApp/maintainers
+# The two owner accounts of the organisation. The last matching line of this file applies to a path.
+* @nickaroot @TheShelter-bot
 
-# The data contract needs careful review.
-/schema/                    @TheShelterApp/maintainers
-/providers/registry.json    @TheShelterApp/maintainers
-/EARTHQUAKES_FEED_DESIGN.md  @TheShelterApp/maintainers
+# The data contract and the sources.
+/schema/                    @nickaroot @TheShelter-bot
+/providers/registry.json    @nickaroot @TheShelter-bot
+
+# Which reports are one event.
+/src/dedup.ts               @nickaroot @TheShelter-bot
+
+# What runs with the repository's credentials, and the Workers.
+/.github/                   @nickaroot @TheShelter-bot
+/heartbeat/                 @nickaroot @TheShelter-bot
+/state/                     @nickaroot @TheShelter-bot

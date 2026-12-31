@@ -658,3 +658,24 @@ test('main --findings: the default writer creates the directory, and the step su
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('main: the text of a finding and of a note is plain text in the step summary', async () => {
+  const text = '[x](http://a.b) <img> www.a.example';
+  const plain = '&#91;x&#93;(http:\u200b//a.b) &lt;img&gt; www\u200b.a.example';
+  const dir = mkdtempSync(join(tmpdir(), 'platform-watchdog-'));
+  try {
+    const summary = join(dir, 'summary.md');
+    // The finding quotes the body of the API's answer; the note quotes the body of the staging config host's.
+    const answers = { ...healthyAnswers(), [API_HEALTH_URL]: () => new Response(text, { status: 503 }), [ENV_CONFIG_HEALTH_URLS.staging]: () => new Response(text, { status: 503 }) };
+    const written: Record<string, string> = {};
+    assert.equal(await main({ argv: ['--findings', 'f.json'], env: { GITHUB_STEP_SUMMARY: summary }, fetchImpl: route(answers), now: () => NOW, log: () => {}, sleep: noSleep, writeFile: (p, d) => { written[p] = d; } }), 0);
+    const doc = JSON.parse(written['f.json']!) as FindingsDocument;
+    assert.ok(doc.findings.some((f) => f.key === 'platform:api' && f.text.includes(text)), 'the document keeps the text');
+    const md = readFileSync(summary, 'utf8');
+    assert.ok(md.split('\n').some((l) => l.includes('`platform:api`: ') && l.includes(plain)), md);
+    assert.ok(md.split('\n').some((l) => l.startsWith('- note: config-staging.') && l.includes(plain)), md);
+    assert.doesNotMatch(md, /\]\(|<img|:\/\/|www\./);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

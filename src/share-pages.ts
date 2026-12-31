@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { annotate } from './actions-log.js';
 import { EVENT_MAP_HORIZON_DAYS, REPO } from './config.js';
 import { canonicalOf, writeIfChanged } from './bitemporal.js';
 import { inDetailWindow, liveSurvivor } from './event-detail.js';
@@ -555,7 +556,7 @@ export function deriveSharePages(
     write?: typeof writeSharePages;
   },
 ): ShareWrite | null {
-  const warn = opts.warn ?? ((m: string) => console.warn(`::warning::${m}`));
+  const warn = opts.warn ?? ((m: string) => console.warn(annotate('warning', m)));
   if (!opts.window) return null;
   try {
     const providerNames = opts.providerNames?.();

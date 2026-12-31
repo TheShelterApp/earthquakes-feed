@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { errorLine } from './actions-log.js';
 import { admissionFields, admitRows } from './admit.js';
 import { BACKFILL_FETCH_TIMEOUT_MS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { CUSTOM_ADAPTERS, timeReading } from './custom.js';
@@ -98,7 +99,7 @@ async function fetchFdsnAt(p: ProviderConfig, base: string, params: FetchParams,
       rows: stats.rows,
     };
   } catch (err) {
-    return { obs: [], status: { ok: false, error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError, rows: 0 };
+    return { obs: [], status: { ok: false, error: errorLine(err) }, overflow: err instanceof AnswerTooLargeError, rows: 0 };
   }
 }
 
@@ -137,7 +138,7 @@ export async function fetchProvider(p: ProviderConfig, nowMs: number, fetcher: F
       const { rows: obs, rejected, fieldsDropped } = admitRows(answered, nowMs);
       return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, events_returned: obs.length, ...admissionFields(rejected + skipped, fieldsDropped) } };
     } catch (err) {
-      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, error: err instanceof Error ? err.message : String(err) } };
+      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, error: errorLine(err) } };
     }
   }
   const r = await fetchFdsn(p, p.supportsTimeRange ? { starttime: nowMs - liveLookbackMs(p) } : {}, p.timeoutMs ?? FETCH_TIMEOUT_MS, fetcher, nowMs);
@@ -201,7 +202,7 @@ export async function fetchProviderWindow(p: ProviderConfig, startMs: number, en
       // whether the window fits (FEED-PROV-L6; the count was of every row, so a long file read as an overflow).
       return { provider: p.id, obs, status: { ok: true, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, events_returned: raw.length, ...admissionFields(rejected + skipped, fieldsDropped) }, overflow: obs.length >= CUSTOM_WINDOW_CAP };
     } catch (err) {
-      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, error: err instanceof Error ? err.message : String(err) }, overflow: err instanceof AnswerTooLargeError };
+      return { provider: p.id, obs: [], status: { ok: false, latency_ms: Math.round(performance.now() - started), parse_ms: parseMs, error: errorLine(err) }, overflow: err instanceof AnswerTooLargeError };
     }
   }
   const r = await fetchFdsn(p, { starttime: startMs, endtime: endMs, minmag }, p.timeoutMs ?? BACKFILL_FETCH_TIMEOUT_MS);

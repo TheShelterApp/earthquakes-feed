@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
+import { markerText } from '../src/actions-log.js';
 import { type RawHeader, RAW_KIND, rawFileText } from '../src/history-build.js';
 import { type HistoryConfig, type HistoryEra, allPeriods, historyTag, rawAssetName } from '../src/history-config.js';
 import type { HttpAnswer } from '../src/history-fetch.js';
@@ -88,6 +89,19 @@ function rawAsset(dir: string, period: string, gen = 1, over: Partial<RawHeader>
   execFileSync('zstd', ['-19', '-q', '-f', '--rm', plain, '-o', join(dir, name)]);
   return join(dir, name);
 }
+
+test('fetch: the stored error of a failing month is one line, and so is the block that quotes it', async () => {
+  const h = http((url) => ({ status: 200, body: url.includes('/count') ? '{"count":1}' : 'z\n::error::y', latencyMs: 1, retryAfterMs: null }));
+  const ctx = ctxOf({ fetchOptions: h.fetchOptions });
+  await fetchUnits(ctx, 4);
+  const [attempt] = Object.values(ctx.idx.attempts);
+  assert.match(attempt!.last_error, /unreadable answer \(.*z ::error::/);
+  attempt!.failures = ALARM_FAILURES;
+  attempt!.last_error = 'stored\n::error::y ##[group]z';
+  const marker = markerText(failingMonthBlocks(CFG, ctx.idx));
+  assert.equal(marker.split('\n').length, 2, marker);
+  assert.match(marker, /last error: stored ::error::y ##\u200b\[group\]z/);
+});
 
 test('takeover: an orphan raw asset of a configured month is adopted; junk, empty and second copies become unused', { skip: !hasZstd && 'zstd not installed' }, () => {
   const ctx = ctxOf();

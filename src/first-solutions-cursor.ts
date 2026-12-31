@@ -1,3 +1,4 @@
+import { logSafe } from './actions-log.js';
 import { eventDayKey } from './bitemporal.js';
 
 const DAY = 86_400_000;
@@ -126,7 +127,7 @@ export const STALL_ALARM_FAILURES = 72;
 export function recordFailure(cur: SourceCursor, error: string, at: string): void {
   if (cur.failures === 0 || !cur.failingSince) cur.failingSince = at;
   cur.failures++;
-  cur.lastError = error.replace(/\s+/g, ' ').slice(0, 300);
+  cur.lastError = logSafe(error, 300);
 }
 
 export function recordAnswer(cur: SourceCursor): void {

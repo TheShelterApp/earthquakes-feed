@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { annotate, logSafe } from './actions-log.js';
 import { REPO } from './config.js';
 import { featureToNode } from './bitemporal.js';
 import { ghRetry } from './gh.js';
@@ -55,7 +56,7 @@ export function readArchivedDays(entries: ArchiveRef[], dayKeys: Set<string>): {
         extractTarball(asset, dir);
       } catch (err) {
         failedMonths.add(month);
-        console.error(`::error::backfill: could not fetch archive ${e.tag}/${e.asset}: ${String(err).replace(/\s+/g, ' ')}`);
+        console.error(annotate('error', `backfill: could not fetch archive ${e.tag}/${e.asset}: ${logSafe(err)}`));
         continue;
       }
       for (const f of readdirSync(dir)) {

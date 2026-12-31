@@ -150,3 +150,24 @@ test('workflows and scripts: every git push is a known one and targets the data 
   ]);
   assert.match(readFileSync(join(root, 'scripts/push-data.sh'), 'utf8'), /^branch="\$\{PUSH_BRANCH:-data\}"$/m);
 });
+
+test('discover.yml: a failed script fails the step, and only the issue the workflow itself opened is refreshed', () => {
+  const yml = readFileSync(join(dir, 'workflows/discover.yml'), 'utf8');
+  const step = yml.slice(yml.indexOf('id: disc'), yml.indexOf('- name: Open / refresh discovery issue'));
+  assert.ok(step.indexOf('set -o pipefail') > 0 && step.indexOf('set -o pipefail') < step.indexOf('| tee '), 'pipefail before the pipe');
+  const lookups = yml.split('\n').filter((l) => !l.trim().startsWith('#') && l.includes('gh issue list'));
+  assert.equal(lookups.length, 1);
+  assert.match(lookups[0]!, /--search "FDSN source discovery in:title author:app\/github-actions sort:created-asc"/);
+  assert.match(lookups[0]!, /--json number,author --jq '\[\.\[\] \| select\(\.author\.is_bot and \.author\.login == "app\/github-actions"\)\]\[0\]\.number \/\/ empty'/);
+});
+
+test('CODEOWNERS: every path exists and names the two owner accounts', () => {
+  const rules = readFileSync(join(dir, 'CODEOWNERS'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/\s+/));
+  assert.equal(rules[0]![0], '*', 'the default comes first: the last matching line applies');
+  for (const [path, ...owners] of rules) {
+    assert.deepEqual(owners, ['@nickaroot', '@TheShelter-bot'], path);
+    if (path !== '*') assert.ok(existsSync(join(root, path!)), path);
+  }
+  const paths = rules.map((r) => r[0]);
+  for (const p of ['/.github/', '/state/', '/heartbeat/', '/src/dedup.ts', '/schema/', '/providers/registry.json']) assert.ok(paths.includes(p), p);
+});

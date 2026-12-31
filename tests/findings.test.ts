@@ -334,6 +334,7 @@ test('utcText and oneLine', () => {
   assert.equal(oneLine({ toString: () => 'obj' }), 'obj');
   assert.equal(oneLine('abcdef', 4), 'abc…');
   assert.equal(oneLine('abcd', 4), 'abcd');
+  assert.equal(oneLine('a ##[add-mask]x \u0085b\u009fc'), 'a ##\u200b[add-mask]x b c');
 });
 
 test('severity helpers', () => {

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { logSafe } from './actions-log.js';
 
 /** 64 MiB of output: a page of 100 workflow runs is over Node's default of 1 MiB. */
 export const gh = (args: string[]): string => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
@@ -40,7 +41,7 @@ function ghRetryWith(args: string[], attempts: number, transient: (msg: string) 
       const msg = String((e as { stderr?: string }).stderr ?? (e as Error)?.message ?? '');
       if (!transient(msg) || i === attempts - 1) break;
       const backoff = Math.min(30_000, 2_000 * 2 ** i);
-      console.error(`gh ${args[0]} ${args[1]} failed (${i + 1}/${attempts}), retry in ${backoff / 1000}s: ${msg.trim().slice(0, 140)}`);
+      console.error(`gh ${args[0]} ${args[1]} failed (${i + 1}/${attempts}), retry in ${backoff / 1000}s: ${logSafe(msg, 140)}`);
       sleepMs(backoff);
     }
   }

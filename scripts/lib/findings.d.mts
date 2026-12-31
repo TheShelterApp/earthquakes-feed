@@ -200,6 +200,7 @@ export function ruleJudgesKey(rule: Readonly<Rule> | null | undefined, key: stri
 export function ageText(ms: number | null | undefined): string;
 export function utcText(ms: number | null | undefined): string;
 export function oneLine(x: unknown, max?: number): string;
+export function markdownText(x: unknown): string;
 export function makeFinding(
   ruleId: RuleId,
   fields: {

@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
 import { DATA_DIR, EVENT_MAP_HORIZON_DAYS, dataPaths } from './config.js';
 import { StateStoreError, backendFromEnv, getBlobs, isSha256Hex, sha256Hex, type GetBlobsStats, type RetryPolicy, type StateBackend } from './state-store.js';
 
@@ -914,10 +915,10 @@ export function markStarted(step: StateMarker['step'], common: Pick<StateMarker,
 /** The step's marker for the health workflow (FEED_STATE_MARKER_DIR/<step>.json, or markerFile's name; uploaded as the
  *  artifact state-shadow), its step-summary line and its log line. */
 export function report(m: StateMarker, env: NodeJS.ProcessEnv = process.env, log: (l: string) => void = console.log): void {
-  log(`state ${m.step}: ${m.summary}`);
-  for (const x of (m.mismatches ?? []).slice(0, 20)) log(`  mismatch ${x}`);
+  log(logSafe(`state ${m.step}: ${m.summary}`, LOG_LINE_CHARS));
+  for (const x of (m.mismatches ?? []).slice(0, 20)) log(logSafe(`  mismatch ${x}`, LOG_LINE_CHARS));
   // Phase 3b: a step that did not succeed stops the run (its exit code), so it is an error; a shadow step's a warning.
-  if (!m.ok && !m.off) log(`::${EVENT_MAP_STORE_AUTHORITATIVE && m.mode !== 'shadow' ? 'error' : 'warning'} title=State ${m.step}::${m.summary.replace(/\n/g, ' ').slice(0, 400)}`);
+  if (!m.ok && !m.off) log(annotate(EVENT_MAP_STORE_AUTHORITATIVE && m.mode !== 'shadow' ? 'error' : 'warning', logSafe(m.summary, 400), `State ${m.step}`));
   if (env.FEED_STATE_MARKER_DIR) {
     mkdirSync(env.FEED_STATE_MARKER_DIR, { recursive: true });
     writeFileSync(markerFile(m.step, env), `${JSON.stringify(m, null, 2)}\n`);
@@ -1061,7 +1062,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exitCode = code;
     },
     (e) => {
-      console.error(`event-map-store: ${errText(e)}`);
+      console.error(logSafe(`event-map-store: ${errText(e)}`, LOG_LINE_CHARS));
       process.exitCode = 1;
     },
   );

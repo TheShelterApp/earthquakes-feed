@@ -457,7 +457,9 @@ test('the phase-3b staging assert: on (the store is authoritative); only deletio
   }
 });
 
-test('the steps (phase 3b): markers for the health workflow; no store, a store error, a bad blob or a lost day stops the run; the shadow mode never does', async () => {
+test('the steps (phase 3b): markers for the health workflow; no store, a store error, a bad blob or a lost day stops the run; the shadow mode never does', async (t) => {
+  // persist takes its horizon from the clock: hold it at NOW, so the days of dataRoot() stay inside it.
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const r = dataRoot();
   const dir = tmp();
   const markers = tmp();

@@ -26,7 +26,10 @@ anyone, not only to The Shelter apps (see [RELATIONSHIP.md](RELATIONSHIP.md)).
 
 - The `data` branch is **append-only and never force-pushed**.
 - `feed_id`s are stable; an event is only ever hidden via an explicit, reversible
-  tombstone/redaction, never a physical delete.
+  tombstone/redaction, never a physical delete. The one exception is a UTC day over its
+  size limit: it is published without some of its events until it has room, and stays so
+  if it freezes first. `status.json` counts those events, and they stay in the observation
+  log (APIs.md, *Size of a day*).
 - Attribution and per-record licensing travel with the data and are not dropped.
 
 ## Getting involved

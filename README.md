@@ -172,7 +172,9 @@ both ≥ M5.5, the window widens to `20 + 20·(min(M) − 5.5)` km, at most 50 k
 |ΔM| ≤ 1 — see [APIs.md](APIs.md#realtime--client-dedup)). Drop every feature whose
 `feed.state` is not `live`: an event superseded by a merge (once agencies' solutions
 converged) or deleted (tombstoned) stays published, compact and non-live, for 48 h so
-pollers see the removal ([APIs.md](APIs.md#retired-events)).
+pollers see the removal ([APIs.md](APIs.md#retired-events)). A UTC day over its size limit (7 MiB, more than twice the
+largest so far) is published without some of its events, the retired ones first
+([APIs.md](APIs.md#size-of-a-day)).
 
 ## Sources
 

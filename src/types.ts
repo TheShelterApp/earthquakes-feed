@@ -40,7 +40,7 @@ export interface ProvenanceRow {
   license: string;
   attribution: string;
   doi: string | null;
-  /** This provider's COMPLETE original field vocabulary for this report. */
+  /** This provider's original field vocabulary for this report, as RawObs `fields`. */
   fields: Extra;
 }
 
@@ -87,7 +87,8 @@ export interface Observation {
   magType: string | null;
   place: string | null;
   backfilled?: boolean;
-  /** The reporting provider's COMPLETE original field vocabulary. */
+  /** The reporting provider's original field vocabulary, as RawObs `fields`; empty on a line without its text (budget.ts
+   *  LogLimit). */
   fields: Extra;
   /** op:merge only — why the loser (this line's feed_id) folded, and the survivor it folded into. */
   reason?: string;

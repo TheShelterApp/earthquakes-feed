@@ -1131,7 +1131,8 @@ held solution (`state: "tombstoned"`, an `op:tombstone` line with `reason` "held
 their own region*). Either way the event stays published in the rolling summaries and the Pages day file
 for **48 h after it retired** (the fold or the delete) — **compact and non-live** — so a
 poller that treats absence as "still there" sees the removal once; after that it lives only
-in the day partitions (full-fat, every state). Tombstoned events joined that 48 h
+in the day partitions (full-fat, every state). A day over its size limit leaves its retired events out of all of them
+first (*Size of a day*). Tombstoned events joined that 48 h
 republication on 2026-09-28 (until then they left those files at once). Consumers must drop
 every feature whose `feed.state !== "live"` (or whose `tombstone` is true) — never plot one:
 a tombstoned marker keeps its last solution, which for a retracted placeholder is 0, 0;
@@ -1474,9 +1475,9 @@ request like any other error; the other sources go on.
   corrections of its events, are applied and logged as usual, but such a line has empty `fields`, no `place`, `status` or
   `magType`, and at most 256 characters of `reason` (`log_lines_shortened`). It still names the event, the source's id
   and the solution, so a replay withdraws the same row. Such a line usually has 350 to 480 bytes. The day budgets leave a
-  source at most about 12,400 rows in an event day (small rows in events another source represents), so one that filled
-  every day a run loads and withdrew all of it within an hour would bring the hour's file to 60 to 82 MiB; GitHub takes
-  at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in a run.
+  source at most about 13,400 rows in an event day (the smallest rows, in events another source represents; about 11,000
+  in events of its own), so one that filled every day a run loads and withdrew all of it within an hour would bring the
+  hour's file to at most about 88 MiB; GitHub takes at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in a run.
 - **Revisions of one source** (same file and counts): once the revisions of its known reports have brought 2,000 log
   lines in a run or 20,000 since 00:00 UTC, or all its lines of the day come to three quarters of the 20 MiB, its further
   revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with

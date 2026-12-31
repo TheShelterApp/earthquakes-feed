@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { admitRow } from '../src/admit.js';
 import { eventDayKey, loadEventMap, saveEventMap } from '../src/bitemporal.js';
 import { DayBudget, EVENT_BYTES, LogLimit, loadLogCounts, saveLogCounts, type LogCounts } from '../src/budget.js';
 import { appendChanges, type ChangeRecord } from '../src/changes.js';
@@ -28,6 +29,7 @@ import {
 } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { dayFileName, emptyGeneration, writeGeneration } from '../src/event-map-store.js';
+import { parseGeoJSON } from '../src/fdsn.js';
 import { fitDay, fitDays } from '../src/fit-days.js';
 import { partitionTexts, readBaselineRecord, sha256Hex } from '../src/live-baseline.js';
 import { LIVE_SILENT_FILE, nextSilentLog, silentChangesAgainst, writeLiveIndex } from '../src/live-sync.js';
@@ -907,24 +909,31 @@ globalThis.fetch = async (url) => {
   }
 });
 
-test('aggregate: a source that fills every loaded day and withdraws every row the same day, with all the text its answers hold, keeps the hour file under 85 MiB', async () => {
+test('aggregate: a source that fills every loaded day and withdraws every row the same day, with all the text its answers hold, keeps the hour file under 90 MiB', async () => {
   const root = mkdtempSync(join(tmpdir(), 'efd-log-day-'));
   try {
     const data = join(root, 'data');
     mkdirSync(dataPaths(data).indexDir, { recursive: true });
-    // The most rows a source can have: 16 small ones in each event, as many events as its budget takes on each of the days
-    // a run loads. Another source represents the events, so its budget holds rows only.
+    // The most rows a source can have: 16 of the smallest its parser and the budget let through in each event (an id of
+    // three characters, one-digit numbers, empty texts, no `fields`), as many events as its budget takes on each of the
+    // days a run loads. Another source represents the events, so its budget holds rows only.
     const today = Math.floor(Date.now() / DAY) * DAY;
     const DAYS = LIVE_INDEX_DAYS + 1;
-    const PER_DAY = 776;
+    const CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+    const idOf = (i: number): string => CHARS[Math.floor(i / 3844)]! + CHARS[Math.floor(i / 62) % 62]! + CHARS[i % 62]!;
+    const small = { lat: 1, lon: 1, depth: 1, mag: 3, status: '', magType: '', place: '' };
+    const [parsed] = parseGeoJSON(JSON.stringify({ features: [{ id: idOf(0), geometry: { coordinates: [1, 1, 1] }, properties: { time: today, mag: 3, status: '', magType: '', place: '' } }] }), 'usgs');
+    assert.deepEqual({ ...admitRow(parsed!, Date.now()), fields: {} }, obs('usgs', idOf(0), today, small), 'setup: a report the feed takes');
+    const smallest = new DayBudget([event('one', ['emsc'], { eventTimeMs: today, provenance: [row('usgs', idOf(0), today, small)] })]).usedBy('usgs', eventDayKey(today));
+    const PER_DAY = Math.floor(MOST / smallest / MAX_PROVIDER_ROWS_PER_EVENT);
     const EVENTS = DAYS * PER_DAY;
     const ROWS = EVENTS * MAX_PROVIDER_ROWS_PER_EVENT;
     const HEAD = 9_000_000; // one digit more than the live log's seq (434,268 on 2026-12-31)
     const map = new Map<string, EventNode>();
     for (let e = 0; e < EVENTS; e++) {
-      const t = today - (e % DAYS) * DAY + Math.floor(e / DAYS) * 110_000;
-      const at = { lat: ((e * 13) % 1600) / 10 - 80, lon: ((e * 37) % 3500) / 10 - 175, mag: 3, magType: null, place: null };
-      const own = Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT }, (_, j) => row('usgs', (e * MAX_PROVIDER_ROWS_PER_EVENT + j).toString(36), t, { ...at, chosen: false }));
+      const t = today - (e % DAYS) * DAY + Math.floor(e / DAYS) * Math.floor(DAY / PER_DAY);
+      const at = { ...small, lat: 1 + (Math.floor(e / DAYS) % 9), lon: 1 + ((Math.floor(e / DAYS) * 2) % 9) };
+      const own = Array.from({ length: MAX_PROVIDER_ROWS_PER_EVENT }, (_, j) => row('usgs', idOf(e * MAX_PROVIDER_ROWS_PER_EVENT + j), t, { ...at, chosen: false }));
       const provenance = [row('emsc', `e${e}`, t, at), ...own];
       const n = event(`e${e}`, ['emsc'], { feedId: numberedId(e + 1), eventTimeMs: t, ...at, provenance, aliases: provenance.map((p) => `${p.provider}:${p.nativeId}`), firstSeenSeq: e + 1, lastSeq: e + 1 });
       map.set(n.feedId, n);
@@ -932,7 +941,7 @@ test('aggregate: a source that fills every loaded day and withdraws every row th
     const seededBudget = new DayBudget(map.values());
     for (let d = 0; d < DAYS; d++) {
       const used = seededBudget.usedBy('usgs', eventDayKey(today - d * DAY));
-      assert.ok(used > MOST * 0.98 && used <= MOST, `setup: ${used} bytes on day ${d}`);
+      assert.ok(used > MOST * 0.98 && used <= MOST, `setup: ${used} bytes on day ${d}, ${PER_DAY} events`);
     }
     saveEventMap(data, map);
     writeGeneration(data, { ...emptyGeneration(), head_seq: HEAD });
@@ -950,11 +959,13 @@ test('aggregate: a source that fills every loaded day and withdraws every row th
     writeFileSync(
       join(root, 'answer.mjs'),
       `const second = process.env.TEST_RUN === '2';
-const row = (i, over, at) => ({ type: 'Feature', id: typeof i === 'string' ? i : i.toString(36), geometry: { type: 'Point', coordinates: at ?? [10, 10, 10] },
+const CHARS = '${CHARS}';
+const idOf = (i) => CHARS[Math.floor(i / 3844)] + CHARS[Math.floor(i / 62) % 62] + CHARS[i % 62];
+const row = (i, over, at) => ({ type: 'Feature', id: typeof i === 'string' ? i : idOf(i), geometry: { type: 'Point', coordinates: at ?? [10, 10, 10] },
   properties: { time: ${today} - 3600000, updated: ${today} - 3600000, mag: 3, magType: 'ml', place: 'x', status: 'automatic', type: 'earthquake', ...over } });
 const rows = (from, to, make) => Array.from({ length: Math.max(0, Math.min(to, ${ROWS}) - from) }, (_, k) => make(from + k));
 const deleted = (i) => row(i, { note: 'n'.repeat(2900), mag: 1.234567890123456 }, [-100.1234567890123, -10.12345678901234, 10.12345678901234]);
-const zeroed = (i) => row(i, { mag: 0, ids: 'i'.repeat(1450), auth: 'a'.repeat(1450) }, [0, 0, 10.12345678901234]);
+const zeroed = (i) => row(i, { mag: null, ids: 'i'.repeat(1450), auth: 'a'.repeat(1450) }, [0, 0, -1.2345678901234567e-300]);
 const collection = (features) => {
   const body = JSON.stringify({ type: 'FeatureCollection', metadata: { count: features.length }, features });
   if (body.length > 16 * 1024 * 1024) throw new Error('setup: an answer over 16 MiB');
@@ -998,10 +1009,10 @@ globalThis.fetch = async (url) => {
     assert.ok([...loadEventMap(data, { nowMs: Date.now() }).values()].every((n) => n.state === 'live' && n.provenance.every((r) => r.provider !== 'usgs')), 'the other source keeps its events');
     assert.equal(inFull(both.lines).length, inFull(first.lines).length, 'no more text that day');
     assert.ok(both.lines.slice(first.lines.length).every((l) => logBytes([l]) <= SHORT_LINE));
-    assert.ok(both.bytes <= 85 * MiB, `${both.bytes} bytes in the day`);
+    assert.ok(both.bytes <= 90 * MiB, `${both.bytes} bytes in the day`);
     // Runs that zero every row, none of them deleted, write the longest of these lines for each.
     const longest = Math.max(...both.lines.slice(first.lines.length).map((l) => logBytes([l])));
-    assert.ok(SOURCE_LOG_BYTES_PER_DAY + ROWS * longest <= 85 * MiB, `${longest} bytes a line`);
+    assert.ok(SOURCE_LOG_BYTES_PER_DAY + ROWS * longest <= 90 * MiB, `${longest} bytes a line, ${ROWS} rows`);
     assert.deepEqual([both.status['revisions_held'], both.status['budget_dropped']], [1, 1], 'the revision and the new report wait');
     assert.equal(loadLogCounts(dataPaths(data).logCounts).counts.bytes['usgs'], both.bytes);
   } finally {

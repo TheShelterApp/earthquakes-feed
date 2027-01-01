@@ -207,7 +207,7 @@ interface SourcedSolution extends Solution {
 
 const nativeIdOf = (r: SourcedSolution): string => r.nativeId ?? r.providerEventId ?? '';
 const rowKey = (r: SourcedSolution): string => `${r.provider}:${nativeIdOf(r)}`;
-/** The rows that may link their event to another report or event: all but the strays (ProvenanceRow `stray`). */
+/** The rows that stand, which may link their event to another report or event: all but the strays (ProvenanceRow `stray`). */
 const linkingRows = <T extends { stray?: true }>(rows: readonly T[]): readonly T[] => (rows.some((r) => r.stray) ? rows.filter((r) => !r.stray) : rows);
 /** Whether two solutions lie within `km` and the widest origin-time window. */
 const isNear = (a: Solution, b: Solution, km: number): boolean => Math.abs(a.eventTimeMs - b.eventTimeMs) <= TEMPORAL_MS && haversineKm(a.lat, a.lon, b.lat, b.lon) <= km;
@@ -1610,8 +1610,9 @@ export class Resolver {
 
   /** `sourceTrust`: whether `raw`, a revision of the row `stored` of `node`, leaves the other agencies' rows (witnesses)
    *  behind: it matches none of them (TEMPORAL_MS, LARGE_EVENT_MAX_KM and, both magnitudes known, LARGE_EVENT_MAX_DELTA)
-   *  while the stored row matched one or had left them already. A stored row that matched none was joined by a wider
-   *  window or an id, and may move within STRAY_MAX_KM of them. A source alone in its event moves it freely, and ComCat's
+   *  while the stored row matched one that stands (is no stray itself) or had left them already. A stored row that matched
+   *  none was joined by a wider window or an id, and may move within STRAY_MAX_KM of those that stand. A source whose row
+   *  has no such row beside it moves the event freely: a row another source took away holds nobody back. ComCat's
    *  revisions always apply. applyIngest keeps the stored row of a plain http source and marks another source's new row
    *  (ProvenanceRow `stray`): it does not represent the event (outranked) nor link it to another (linkingRows), until a
    *  revision of either side makes the rows match (settleStrays) or another agency reports the quake where the row now
@@ -1619,20 +1620,23 @@ export class Resolver {
   private strays(raw: RawObs, stored: ProvenanceRow, node: EventNode): boolean {
     if (!this.rules.sourceTrust || raw.provider === COMCAT_PROVIDER) return false;
     const others = this.witnesses(raw, node);
-    if (!others.length || others.some((o) => Resolver.matches(raw, o))) return false;
-    return stored.stray === true || others.some((o) => Resolver.matches(stored, o)) || !others.some((o) => isNear(raw, o, STRAY_MAX_KM));
+    if (others.some((o) => Resolver.matches(raw, o))) return false;
+    const standing = linkingRows(others);
+    if (!standing.length) return false;
+    return stored.stray === true || standing.some((o) => Resolver.matches(stored, o)) || !standing.some((o) => isNear(raw, o, STRAY_MAX_KM));
   }
 
   private static matches(a: Solution, b: Solution): boolean {
     return isNear(a, b, LARGE_EVENT_MAX_KM) && !(a.mag != null && b.mag != null && magsApart(a.mag, b.mag, LARGE_EVENT_MAX_DELTA));
   }
 
-  /** Lift the mark of the event's strays that match another agency's row again, or that have none beside them. */
+  /** Lift the mark of the event's strays that match another agency's row again, or that have none beside them that stands:
+   *  of an event's rows at least one always stands (of strays alone, the one stored first). */
   private settleStrays(node: EventNode): void {
     for (const r of node.provenance) {
       if (!r.stray) continue;
       const others = this.witnesses(r, node);
-      if (others.length && !others.some((o) => Resolver.matches(r, o))) continue;
+      if (others.some((o) => !o.stray) && !others.some((o) => Resolver.matches(r, o))) continue;
       delete r.stray;
       if (REVIEWED_ID_WINDOWS.has(r.provider)) this.reviewedIndex = null;
     }
@@ -2882,7 +2886,7 @@ export class Resolver {
     if (node.eventTimeMs < this.hotFloor) return [];
     const out: { node: EventNode; score: number }[] = [];
     const cands = this.pairPrefilterMs != null ? this.candidatesInTime(node, Resolver.timeRange(node), this.pairPrefilterMs) : this.candidates(node);
-    for (const r of linkingRows(node.provenance)) for (const fid of this.revisedCandidates(r)) cands.add(fid);
+    for (const r of node.provenance) for (const fid of this.revisedCandidates(r)) cands.add(fid);
     for (const fid of this.farCandidates(node)) cands.add(fid);
     for (const fid of this.authorityCandidates(node)) cands.add(fid);
     for (const other of this.reviewedTwinNodesOf(node)) cands.add(other.feedId);

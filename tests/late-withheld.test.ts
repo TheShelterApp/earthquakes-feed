@@ -75,6 +75,26 @@ test('only an event an https source speaks for withholds a late report', () => {
   assert.equal(ipgp.run({ sweep: [late({ lat: 16 + 40 / KM_PER_DEG, lon: -61.5 })] }).minted, 0, 'IPGP in the Antilles');
 });
 
+test('a plain http row and a marked row do not make an event one that withholds a late report', () => {
+  const late1 = (lat: number, lon: number): RawObs => late({ lat: lat + 40 / KM_PER_DEG, lon });
+  // KOERI inside its own region; GeoNet far outside its own.
+  const turkey = { lat: 39.3, lon: 29 };
+  for (const [label, beside, withheld] of [
+    ['KOERI alone', [obs('koeri', 'k1', turkey)], false],
+    ['KOERI and GeoNet', [obs('koeri', 'k1', turkey), obs('geonet', 'g1', turkey)], false],
+    ['AFAD and KOERI', [obs('koeri', 'k1', turkey), obs('afad', 'a1', turkey)], true],
+  ] as const) {
+    assert.equal(new Feed([...beside]).run({ sweep: [late1(39.3, 29)] }).minted, withheld ? 0 : 1, label);
+  }
+  for (const stray of [false, true]) {
+    const feed = new Feed([obs('geonet', 'g1'), obs('emsc', 'e1')]);
+    const [event] = live(feed.map);
+    assert.equal(event!.provenance.length, 2);
+    if (stray) event!.provenance.find((r) => r.provider === 'emsc')!.stray = true;
+    assert.equal(feed.run({ sweep: [late()] }).minted, stray ? 1 : 0, `EMSC’s row marked: ${stray}`);
+  }
+});
+
 test('an event without a magnitude withholds no report of M5.5 or more', () => {
   for (const [mag, minted] of [[5.4, 0], [5.5, 1], [7.1, 1], [null, 0]] as const) {
     assert.equal(new Feed([obs('emsc', 'e1', { mag: null })]).run({ sweep: [late({ mag })] }).minted, minted, `M${mag}`);
@@ -155,7 +175,7 @@ test('the file: kept in key order, gone when empty, and what is not a report in 
   }
 });
 
-test('aggregate runs: a withheld report is kept in the file, and added by the run that moves its neighbour away', async () => {
+test('aggregate runs: a withheld report is kept in the file, and added by the run that moves its neighbour away unless the source deletes it', async () => {
   const root = mkdtempSync(join(tmpdir(), 'efd-withheld-run-'));
   try {
     const paths = dataPaths(join(root, 'data'));
@@ -168,14 +188,14 @@ test('aggregate runs: a withheld report is kept in the file, and added by the ru
     const feature = (id: string, lat: number, over: object) => ({
       type: 'Feature', id, geometry: { type: 'Point', coordinates: [3, lat, 10] }, properties: { mag: 4, place: 'test', type: 'earthquake', ...over },
     });
-    const run = async (emscLat: number, sweep: unknown[]): Promise<Record<string, unknown>> => {
+    const run = async (emscLat: number, sweep: unknown[], deleted: unknown[] = []): Promise<Record<string, unknown>> => {
       const emsc = [feature('e1', emscLat, { time: iso(time), lastupdate: iso(time + 60_000), unid: 'e1', auth: 'INGV' })];
       writeFileSync(
         join(root, 'answer.mjs'),
         `const geo = (f) => new Response(JSON.stringify({ type: 'FeatureCollection', features: f }));
 globalThis.fetch = async (u) => {
   const url = String(u);
-  if (url.includes('includedeleted')) return geo([]);
+  if (url.includes('includedeleted')) return geo(url.includes('usgs.gov') ? ${JSON.stringify(deleted)} : []);
   if (url.includes('updatedafter')) return geo(url.includes('usgs.gov') ? ${JSON.stringify(sweep)} : []);
   return geo(url.includes('usgs.gov') ? [] : ${JSON.stringify(emsc)});
 };\n`,
@@ -194,6 +214,9 @@ globalThis.fetch = async (u) => {
     assert.deepEqual(of(await run(45, [report])), [1, 1, 0, true]);
     assert.deepEqual(of(await run(45, [])), [0, 1, 0, true]);
     assert.deepEqual(of(await run(48, [])), [0, 0, 1, false]);
+    const second = feature('us8', north(40) + 3, { time: time + 20_000, updated: time + 3600_000, status: 'reviewed', net: 'us', code: '8', ids: ',us8,' });
+    assert.deepEqual(of(await run(48, [second])), [1, 1, 0, true]);
+    assert.deepEqual(of(await run(51, [], [{ ...second, properties: { ...second.properties, status: 'deleted' } }])), [0, 0, 0, false]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

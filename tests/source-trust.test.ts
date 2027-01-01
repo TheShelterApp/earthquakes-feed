@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { COMCAT_CLAIM_DT_MS, COMCAT_CLAIM_KM, LIVE_RESOLVER_OPTIONS, LIVE_IDENTITY_RULES } from '../src/config.js';
+import { COMCAT_CLAIM_DT_MS, COMCAT_CLAIM_KM, LIVE_RESOLVER_OPTIONS, LIVE_IDENTITY_RULES, SWARM_CELL_ABSOLUTE } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { LogBuffer } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
@@ -25,6 +25,10 @@ const obs = (provider: string, id: string, over: Partial<RawObs> = {}): RawObs =
 const live = (map: ReadonlyMap<string, EventNode>): EventNode[] => [...map.values()].filter((n) => n.state === 'live');
 const idsOf = (n: EventNode): string => n.provenance.map((r) => `${r.provider}:${r.nativeId}`).sort().join(' ');
 const rowOf = (n: EventNode, provider: string) => n.provenance.find((r) => r.provider === provider)!;
+const straysOf = (n: EventNode): string => n.provenance.filter((r) => r.stray).map((r) => r.provider).sort().join(' ');
+/** More small quakes around a place, ten minutes apart, than a cell holds before it counts as dense. */
+const swarm = (lat: number, lon: number): RawObs[] =>
+  Array.from({ length: SWARM_CELL_ABSOLUTE + 5 }, (_, i) => obs('ncedc', `s${i}`, { lat, lon, mag: 1, eventTimeMs: AT - (i + 1) * 600_000 }));
 const solution = (n: EventNode): unknown[] => [n.feedId, n.eventTimeMs, n.lat, n.lon, n.depth, n.mag, n.status, n.chosenProvider, n.revision, n.geohash];
 
 /** One run a call, each with a Resolver of its own over the same events; `heal` ends the run with the whole fold pass. */
@@ -72,6 +76,12 @@ test('a reviewed row without a magnitude, or far below it, does not represent th
     feed.run([obs('ga', 'g1', { status: 'reviewed', mag })]);
     assert.deepEqual([idsOf(feed.event), feed.event.chosenProvider, feed.event.mag], ['ga:g1 usgs:us1', 'usgs', 4], `M${mag}`);
   }
+});
+
+test('a row that disagrees with a higher-priority source’s rules out no third one that agrees with it', () => {
+  const feed = new Feed();
+  feed.run([obs('usgs', 'us1', { status: 'automatic' }), obs('emsc', 'e1', { mag: 5.8, status: 'automatic' }), obs('ga', 'g1', { mag: 4.5, status: 'reviewed' })]);
+  assert.deepEqual([feed.event.provenance.length, feed.event.chosenProvider], [3, 'ga']);
 });
 
 test('the same row still represents the event inside its agency’s own region', () => {
@@ -210,6 +220,227 @@ test('when two events fold, a plain http row and a marked row do not count for w
   fold(marked);
 });
 
+test('a row left behind holds no other agency back: a small revision of the one that stands counts as usual', () => {
+  const copied = { fields: { auth: 'INGV' } };
+  const small = { lat: 38 + 2 / KM_PER_DEG };
+  const ingv = (over: Partial<RawObs> = {}): RawObs => obs('ingv', 'i1', { status: 'automatic', ...over });
+  for (const [label, rows, away, revised] of [
+    ['778 km', [ingv(), obs('ga', 'g1')], { lat: 45, mag: 4.5 }, [ingv(small)]],
+    ['10 minutes', [ingv(), obs('ga', 'g1')], { eventTimeMs: AT + 600_000, mag: 4.9 }, [ingv(small)]],
+    ['778 km, EMSC', [obs('emsc', 'e1'), obs('ga', 'g1')], { lat: 45 }, [obs('emsc', 'e1', small)]],
+    ['778 km, EMSC’s copy beside', [ingv(), obs('emsc', 'e1', copied), obs('ga', 'g1')], { lat: 45, mag: 4.5 }, [ingv(small), obs('emsc', 'e1', { ...small, ...copied })]],
+  ] as const) {
+    const feed = new Feed();
+    feed.run([...rows]);
+    feed.run([obs('ga', 'g1', away)]);
+    const [id, chosen] = [feed.event.feedId, feed.event.chosenProvider];
+    assert.deepEqual([straysOf(feed.event), chosen === 'ga', feed.event.lat], ['ga', false, 38], label);
+    for (const raw of revised) {
+      feed.run([raw]);
+      assert.deepEqual([straysOf(feed.event), feed.last.strayed.length, feed.event.chosenProvider], ['ga', 0, chosen], `${label}, then ${raw.provider}`);
+    }
+    assert.deepEqual([feed.event.feedId, feed.event.lat, feed.event.eventTimeMs, feed.event.mag], [id, small.lat, AT, 4], label);
+  }
+});
+
+test('a marked row that is revised again keeps the mark until it matches another agency’s row', () => {
+  const m6 = { mag: 6, magType: 'mw' };
+  const feed = new Feed();
+  feed.run([obs('usgs', 'us1', m6), obs('geofon', 'f1', m6), obs('ingv', 'i1', m6)]);
+  for (const [km, mag, stray] of [[167, 6.5, true], [167, 6.6, true], [60, 6.1, true], [30, 7.5, true], [30, 6.2, undefined]] as const) {
+    feed.run([obs('ingv', 'i1', { ...m6, mag, lat: 38 + km / KM_PER_DEG })]);
+    assert.equal(rowOf(feed.event, 'ingv').stray, stray, `${km} km, M${mag}`);
+  }
+});
+
+test('of an event’s rows one always stands, and a marked one never represents it, whatever the sources revise or withdraw', () => {
+  // A fixed sequence of numbers in 0..1 (a linear congruential generator).
+  let state = 20261220;
+  const next = (): number => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const sources = [['ingv', 'i1', {}], ['emsc', 'e1', { auth: 'INGV' }], ['ga', 'g1', {}], ['geofon', 'f1', {}]] as const;
+  let marked = 0;
+  for (let round = 0; round < 60; round++) {
+    const feed = new Feed();
+    feed.run(sources.slice(0, 2 + (round % 3)).map(([p, id, fields]) => obs(p, id, { fields })));
+    for (let step = 0; step < 12; step++) {
+      // Each run reads the events as the one before stored them.
+      for (const [id, n] of feed.map) feed.map.set(id, JSON.parse(JSON.stringify(n)) as EventNode);
+      const rows = live(feed.map).flatMap((n) => n.provenance);
+      const row = rows[Math.floor(next() * rows.length)]!;
+      const revised = obs(row.provider, row.nativeId, { lat: 38 + Math.round(next() * 4) * 1.5 * next(), eventTimeMs: AT + (next() < 0.2 ? 90_000 : 0), mag: 4 + next(), fields: row.fields });
+      feed.run([revised]);
+      if (step === 9) feed.last.tombstoneProvider(revised, iso(NOW));
+      for (const n of live(feed.map)) {
+        marked += n.provenance.filter((r) => r.stray).length;
+        assert.ok(n.provenance.some((r) => !r.stray), `round ${round}, step ${step}: ${idsOf(n)}`);
+        assert.ok(!n.provenance.find((r) => r.chosen)!.stray, `round ${round}, step ${step}: ${n.chosenProvider}`);
+      }
+    }
+  }
+  assert.ok(marked > 100, `${marked} marks seen`);
+});
+
+test('when the last row that stands beside two marked ones is withdrawn, one of the two stands again', () => {
+  const feed = new Feed();
+  feed.run([obs('ga', 'g1'), obs('geofon', 'f1'), obs('ingv', 'i1')]);
+  feed.run([obs('ga', 'g1', { lat: 45 }), obs('geofon', 'f1', { lat: 30 })]);
+  assert.deepEqual([straysOf(feed.event), feed.event.chosenProvider], ['ga geofon', 'ingv']);
+  feed.last.tombstoneProvider(obs('ingv', 'i1'), iso(NOW + 600_000));
+  assert.deepEqual([idsOf(feed.event), straysOf(feed.event), feed.event.chosenProvider, feed.event.lat], ['ga:g1 geofon:f1', 'geofon', 'ga', 45]);
+});
+
+test('a plain http row is no second agency beside an https one: it neither holds its revision back nor vouches for it, nor lifts a mark', () => {
+  const at = { lat: 39.3, lon: 29 };
+  const start = (rows: RawObs[], koeri: number): Feed => {
+    const feed = new Feed();
+    feed.run(rows);
+    assert.ok(feed.last.joinHttpsEvent(obs('koeri', 'k1', { ...at, lat: koeri }), iso(NOW + 300_000))?.changed);
+    return feed;
+  };
+  const alone = start([obs('afad', 'a1', at)], 39.3);
+  alone.run([obs('afad', 'a1', { ...at, lat: 41 })]);
+  assert.deepEqual([idsOf(alone.event), straysOf(alone.event), alone.event.lat], ['afad:a1 koeri:k1', '', 41]);
+
+  // KOERI's row 33 km north of EMSC's; AFAD's revision another 33 km north of that.
+  const feed = start([obs('emsc', 'e1', at), obs('afad', 'a1', at)], 39.35);
+  feed.last.joinHttpsEvent(obs('koeri', 'k1', { ...at, lat: 39.6 }), iso(NOW + 300_000));
+  feed.run([obs('afad', 'a1', { ...at, lat: 39.9 })]);
+  assert.deepEqual([rowOf(feed.event, 'koeri').lat, straysOf(feed.event), feed.event.chosenProvider], [39.6, 'afad', 'emsc']);
+  feed.last.joinHttpsEvent(obs('koeri', 'k1', { ...at, lat: 39.7 }), iso(NOW + 600_000));
+  assert.deepEqual([rowOf(feed.event, 'koeri').lat, straysOf(feed.event), feed.event.chosenProvider], [39.7, 'afad', 'emsc']);
+  // 78 km from EMSC's row, but still beside an https one.
+  assert.equal(feed.last.joinHttpsEvent(obs('koeri', 'k1', { ...at, lat: 40 }), iso(NOW + 900_000))?.moveHeld, undefined);
+  assert.deepEqual([rowOf(feed.event, 'koeri').lat, straysOf(feed.event), feed.event.chosenProvider], [40, 'afad', 'emsc']);
+});
+
+test('two agencies whose revisions agree with each other both count, whichever left the others first', () => {
+  const feed = new Feed();
+  feed.run([obs('geofon', 'f1'), obs('ga', 'g1'), obs('ingv', 'i1')]);
+  feed.run([obs('ga', 'g1', { lat: 39 })]);
+  assert.equal(straysOf(feed.event), 'ga');
+  feed.run([obs('ingv', 'i1', { lat: 39.1 })]);
+  assert.deepEqual([straysOf(feed.event), feed.last.strayed], ['', []]);
+});
+
+test('RESIF’s row is no second agency beside RéNaSS’s: one catalogue, which moves its event alone', () => {
+  const at = { lat: 45, lon: 3 };
+  const feed = new Feed();
+  feed.run([obs('renass', 'fr2026x', at), obs('resif', 'fr2026x', at)]);
+  feed.run([obs('renass', 'fr2026x', { ...at, lat: 46 })]);
+  assert.deepEqual([feed.event.provenance.length, straysOf(feed.event)], [2, '']);
+});
+
+test('in a swarm cell a marked row joins no report or event by a copy of its solution or by an id it names', () => {
+  const at = { lat: 38.05, lon: 15.05 };
+  for (const [label, marked, far, copy] of [
+    ['EMSC’s copy', obs('ingv', 'i1', at), { mag: 6 }, obs('emsc', 'e2', { ...at, mag: 6, fields: { auth: 'INGV' } })],
+    ['ISC’s copy', obs('geofon', 'f1', at), { mag: 6 }, obs('isc', '7', { ...at, mag: 6, fields: { Author: 'GFZ' } })],
+    // Too far for the ComCat id to hold (COMCAT_CLAIM_KM), so the two events are judged by their place.
+    ['an id', obs('scedc', '123', at), { lat: 45 }, comcat('ci123', ['ci123'], at)],
+  ] as const) {
+    const feed = new Feed();
+    feed.run([obs('ga', 'g1', at), marked]);
+    feed.run(swarm(at.lat, at.lon));
+    feed.run([{ ...marked, ...far }]);
+    feed.run([copy], true);
+    feed.run([copy], true);
+    const own = `${copy.provider}:${copy.providerEventId}`;
+    const ids = live(feed.map).filter((n) => !idsOf(n).startsWith('ncedc:')).map(idsOf).sort();
+    assert.deepEqual(ids, [own, `ga:g1 ${marked.provider}:${marked.providerEventId}`].sort(), label);
+    assert.equal(live(feed.map).filter((n) => straysOf(n)).length, 1, label);
+  }
+});
+
+test('two events do not fold by the revised id of a marked row', () => {
+  // PHIVOLCS's second bulletin stands in an event of its own before the first one's row moves beside it.
+  const at = { lat: 12, lon: 124, status: 'reviewed' };
+  const far = { ...at, lat: 12.6 };
+  const feed = new Feed();
+  feed.run([obs('usgs', 'us1', at), obs('phivolcs', '2026_1220_1100', at)]);
+  feed.run([obs('phivolcs', '2026_1220_110005', { ...far, lat: 12.9 })]);
+  feed.run([obs('phivolcs', '2026_1220_1100', far)], true);
+  feed.run([obs('phivolcs', '2026_1220_110005', { ...far, lat: 12.8 })], true);
+  assert.deepEqual(live(feed.map).map(idsOf).sort(), ['phivolcs:2026_1220_1100 usgs:us1', 'phivolcs:2026_1220_110005']);
+});
+
+test('EMSC’s copy of a marked row’s solution stays in the event it is in', () => {
+  const north = { lat: 38 + 30 / KM_PER_DEG, mag: 5.5 };
+  const emsc = obs('emsc', 'e1', { ...north, fields: { auth: 'INGV' } });
+  const feed = new Feed();
+  feed.run([obs('ga', 'g1'), obs('ingv', 'i1')]);
+  feed.run([obs('geofon', 'f1', north), emsc]);
+  const ids = ['emsc:e1 geofon:f1', 'ga:g1 ingv:i1'];
+  assert.deepEqual(live(feed.map).map(idsOf).sort(), ids);
+  feed.run([obs('ingv', 'i1', north)]);
+  assert.equal(feed.last.strayed.length, 1);
+  feed.run([emsc], true);
+  assert.deepEqual([live(feed.map).map(idsOf).sort(), feed.last.rehomedCopies], [ids, []]);
+});
+
+test('a reviewed report does not join the event of its automatic twin once that row is marked', () => {
+  // OVSICORI publishes the review of an automatic solution under a higher id.
+  const at = { lat: 9.5, lon: -84 };
+  const moved = { ...at, lat: 10.1, status: 'automatic' };
+  const start = (revised: boolean): string[] => {
+    const feed = new Feed();
+    feed.run([obs('emsc', 'e1', at), obs('ovsicori', '1450001', { ...at, status: 'automatic' })]);
+    if (revised) feed.run([obs('ovsicori', '1450001', moved)]);
+    feed.run([obs('ovsicori', '1450009', { ...(revised ? moved : at), status: 'reviewed' })], true);
+    return live(feed.map).map(idsOf).sort();
+  };
+  assert.deepEqual(start(false), ['emsc:e1 ovsicori:1450001 ovsicori:1450009']);
+  assert.deepEqual(start(true), ['emsc:e1 ovsicori:1450001', 'ovsicori:1450009']);
+});
+
+test('a marked AEC row does not keep other agencies’ reports out of its event', () => {
+  const feed = new Feed();
+  feed.run([obs('emsc', 'e1', { lat: 61, lon: -150 }), obs('aec', 'aka2026x', { lat: 61, lon: -150, status: 'automatic' })]);
+  feed.run([obs('aec', 'aka2026x', { lat: 61, lon: -150, status: 'automatic', eventTimeMs: AT + 70_000 })]);
+  assert.equal(straysOf(feed.event), 'aec');
+  feed.run([obs('geofon', 'f1', { lat: 61, lon: -150 })]);
+  assert.equal(idsOf(feed.event), 'aec:aka2026x emsc:e1 geofon:f1');
+});
+
+test('a report where a marked row now lies starts its own event, or is held, when the usual rules keep the two apart', () => {
+  // EMSC's row and the region's agency's, which moves 111 km north of it.
+  const start = (marked: RawObs, more: RawObs[] = []): Feed => {
+    const feed = new Feed();
+    feed.run([obs('emsc', 'e1', { lat: marked.lat, lon: marked.lon }), marked]);
+    if (more.length) feed.run(more);
+    feed.run([{ ...marked, lat: marked.lat + 1 }]);
+    assert.equal(feed.last.strayed.length, 1);
+    return feed;
+  };
+  const joined = (feed: Feed, report: RawObs): boolean => {
+    feed.run([report]);
+    return live(feed.map).some((n) => n.provenance.length > 2 && idsOf(n).includes(`${report.provider}:${report.providerEventId}`));
+  };
+  const ingv = obs('ingv', 'i1', { lat: 38.05, lon: 15.05 });
+  const there = { lat: 39.05, lon: 15.05 };
+  assert.equal(joined(start(ingv), obs('geofon', 'f1', there)), true, 'nothing keeps them apart');
+  assert.equal(joined(start(ingv), obs('geofon', 'f1', { ...there, lat: 39.35 })), false, '33 km from the row, beyond the window of an M4');
+  assert.equal(joined(start(ingv, swarm(39.05, 15.05)), obs('geofon', 'f1', there)), false, 'the report in a swarm cell');
+  assert.equal(joined(start(ingv, swarm(38.05, 15.05)), obs('geofon', 'f1', there)), false, 'the event in a swarm cell');
+  assert.equal(joined(start(ingv), obs('emsc', 'e2', there)), false, 'another quake of EMSC’s, whose row the event holds');
+  const aec = obs('aec', 'aka2026x', { lat: 62, lon: -150, status: 'automatic', eventTimeMs: AT + 20_000 });
+  assert.equal(joined(start(obs('geofon', 'f1', { lat: 61, lon: -150 })), aec), false, 'AEC’s, 20 s from the event');
+
+  const http = start(obs('afad', 'a1', { lat: 39.3, lon: 29 }));
+  assert.equal(http.last.joinHttpsEvent(obs('koeri', 'k1', { lat: 40.3, lon: 29 }), iso(NOW + 900_000)), null, 'KOERI’s is held');
+  assert.deepEqual([idsOf(http.event), straysOf(http.event)], ['afad:a1 emsc:e1', 'afad']);
+});
+
+test('the mark goes when its event folds with one that holds another agency’s row where it lies', () => {
+  const feed = new Feed();
+  const usgs = obs('usgs', 'us1', { lat: 38.6, status: 'reviewed' });
+  feed.run([obs('geofon', 'f1'), obs('ga', 'g1')]);
+  feed.run([usgs, obs('ingv', 'i1', { lat: 38.6 })]);
+  feed.run([obs('ga', 'g1', { lat: 38.85 })]);
+  assert.deepEqual(live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort(), [['ga:g1 geofon:f1', 'ga'], ['ingv:i1 usgs:us1', '']]);
+  feed.run([{ ...usgs, lat: 38.05 }]);
+  assert.deepEqual([idsOf(feed.event), straysOf(feed.event)], ['ga:g1 geofon:f1 ingv:i1 usgs:us1', '']);
+});
+
 test('a source alone in its event, or with EMSC’s copy of its solution only, moves it as before', () => {
   for (const beside of [[], [obs('emsc', 'e1', { fields: { auth: 'INGV' } })]]) {
     const feed = new Feed();
@@ -237,6 +468,10 @@ test('a row read over plain http only adds to its event until its source reports
   rowOf(feed.event, 'igp').cleartext = true;
   feed.run([obs('emsc', 'e1', { depth: 11 })]);
   assert.equal(feed.event.chosenProvider, 'emsc');
+  const only = structuredClone(feed.event);
+  only.provenance = only.provenance.filter((r) => r.provider === 'igp');
+  const alone = new Resolver(new Map([[only.feedId, only]]), prio, cfg, NOW, LIVE_RESOLVER_OPTIONS);
+  assert.equal(alone.joinHttpsEvent(obs('koeri', 'k0'), iso(NOW)), null, 'nor is an event of it alone one an https source reports');
   const lines = feed.run([igp]);
   assert.deepEqual([lines.length, rowOf(feed.event, 'igp').cleartext, feed.event.chosenProvider], [1, undefined, 'igp']);
   assert.equal(feed.run([igp]).length, 0);

@@ -1016,7 +1016,8 @@ their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in 
   magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
   fill from them when no other row has one.
 - **They stay with the event.** A revision that would take their row away from every https row of its event (by more than
-  60 s, 50 km or one magnitude unit) is held as well, and the stored row stays.
+  60 s, 50 km or one magnitude unit; 60 s or 300 km for a row that lay beside none before) is held as well, and the stored
+  row stays.
 - **They keep no event alive.** When the last https row of an event is withdrawn, the rows of these sources leave with it
   (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`). Beside a held
   solution of a regional agency (*Regional agencies outside their own region*) their row does not count either: the event
@@ -1055,8 +1056,10 @@ An event several agencies report shows one agency's solution, and each of them c
   into it (`rows_strayed`). It counts in full again once the rows match, by a revision of either side or because another
   agency reports the quake where the row now lies: that report joins the event when it also lies within 60 s and 300 km
   of the rows left behind and no other event takes it. An OVSICORI solution outside its region holds no other agency's
-  row back, as it never represents the event beside one. A row joined from farther off (by an id, or by a wider window)
-  may move within 300 km of the others. ComCat's revisions always apply, a source alone in its event moves it freely,
+  row back, as it never represents the event beside one, and neither does a row that is itself marked: the agency whose
+  row stands revises it as usual. At least one row of an event is always unmarked: when the last such row leaves, the
+  marked row stored first counts in full again. A row joined from farther off (by an id, or by a wider window) may move
+  within 300 km of the others. ComCat's revisions always apply, a source alone in its event moves it freely,
   and EMSC's copy of a source's own solution is no second agency.
 - **An id joins within limits.** An AEC, NCEDC or SCEDC report and the ComCat event of its id are one event within 500 km
   and 60 s. Farther apart they stay two events, in later runs and heals too (`id_joins_refused`), and the id belongs to
@@ -1065,14 +1068,14 @@ An event several agencies report shows one agency's solution, and each of them c
 - **A late report is withheld only beside an event an https source speaks for** (*Late publications*).
 
 Measured by replaying the observation log of 2026-09-01 to 2027-01-01 in half-hour steps with and without the rules
-(`scripts/replay-dedup.ts --source-trust`), over the events since 2026-09-09 (114 days, about 124,000 live events):
+(`scripts/replay-dedup.ts --source-trust`), over the events since 2026-09-09 (114 days, about 125,000 live events):
 
 - 42 events have another representative, 21 events are two, and 4 that were two are one. Two of the 21 are ComCat ids on
   another quake: the M6.7 of 2026-11-28 off Kamchatka (`us6000ue3p`) had joined AEC's automatic M3.7 in the Aleutians,
   1,413 km and 170 s away, as an M5.0 off Japan had another, 3,063 km away, on 12-11. A third such join was refused
-  (1,689 km). In the other 19 (15 of them M4 to M4.9) EMSC revised its solution away from the rest
+  (1,689 km). In the other 19 (15 of them M4 to M4.9) one source, mostly EMSC, revised its solution away from the rest
   to where another agency's event of the quake stood: the two events no longer fold.
-- 373 revisions were marked, about three a day (232 EMSC's, 42 AEC's, 38 SCEDC's), and two of KOERI's held.
+- 374 revisions were marked, about three a day (231 EMSC's, 42 AEC's, 38 SCEDC's), and two of KOERI's held.
 - Ranking the stored rows of the 126,183 live events published for 2026-09-01 to 12-21 anew changes the representative
   of one: Geosphere Austria's M3.8 gives way to KAGSR's M4.9 in Kamchatka (`efd_01M4EBMFEGA5816NWPRKX4CEST`).
 

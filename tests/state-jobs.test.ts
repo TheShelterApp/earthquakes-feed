@@ -289,11 +289,12 @@ test('rehearsal: the whole client path (persist, shadow and authoritative hydrat
   const dir = mkdtempSync(join(tmpdir(), 'state-rehearsal-'));
   try {
     const steps = await rehearse(new FsBackend(dir), { nodesPerDay: 20 });
-    assert.equal(steps.length, 7);
+    assert.equal(steps.length, 8);
     assert.match(steps[0]!, /^persist: 3 day blob\(s\) uploaded/);
     assert.match(steps[3]!, /byte for byte/);
     assert.match(steps[4]!, /^restore: a backup archive of the generation verified and its 3 blob\(s\) PUT again/);
-    assert.match(steps[5]!, /would delete 0/);
+    assert.match(steps[5]!, /^versions: 3 version\(s\) packed from the store, verified, and PUT again/);
+    assert.match(steps[6]!, /would delete 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -355,7 +356,7 @@ test('workflows: storage phase 3b has no kill switch: every production job sets 
   }
   assert.doesNotMatch(action, /vars\.FEED_STATE_BACKEND/);
   const count = (text: string): number => (text.match(/\n {10}FEED_STATE_BACKEND: worker\n/g) ?? []).length;
-  for (const [f, n] of [['aggregate.yml', 2], ['derive.yml', 1], ['first-solutions.yml', 1], ['state-gc.yml', 1], ['state-backup.yml', 1], ['health.yml', 1]] as const) {
+  for (const [f, n] of [['aggregate.yml', 2], ['derive.yml', 1], ['first-solutions.yml', 1], ['state-gc.yml', 1], ['state-backup.yml', 2], ['health.yml', 1]] as const) {
     assert.equal(count(wf(f)), n, f);
   }
   assert.equal((action.match(/\n {8}FEED_STATE_BACKEND: worker\n/g) ?? []).length, 1, 'derive-publish: the re-hydrate');

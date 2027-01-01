@@ -93,7 +93,7 @@ export const BLOB_GZIP_OS = 3;
  * nodes equal, and a local persist (a dry run, a disaster replay) could never leave a production generation as it was.
  * The byte is informational for every gunzip; with it pinned the blob is the runners' byte for byte (same zlib).
  */
-export function gzipDay(text: string): Buffer {
+export function gzipDay(text: string | Uint8Array): Buffer {
   const gz = gzipSync(text, { level: BLOB_GZIP_LEVEL });
   gz[9] = BLOB_GZIP_OS;
   return gz;

@@ -85,7 +85,7 @@ export function writeTar(members: ReadonlyMap<string, Uint8Array>): Buffer {
     let sum = 0;
     for (const b of h) sum += b;
     h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'latin1');
-    parts.push(h, Buffer.from(data), Buffer.alloc((BLOCK - (data.length % BLOCK)) % BLOCK, 0));
+    parts.push(h, Buffer.from(data.buffer, data.byteOffset, data.byteLength), Buffer.alloc((BLOCK - (data.length % BLOCK)) % BLOCK, 0));
   }
   parts.push(Buffer.alloc(2 * BLOCK, 0));
   return Buffer.concat(parts);
@@ -166,7 +166,8 @@ export interface BackupIo {
   fileAt(ref: string, path: string): Promise<Buffer | null>;
   /** The Release's assets, or null when there is no Release `tag` (drafts included). */
   assets(tag: string): ReleaseAsset[] | null;
-  createDraft(tag: string): void;
+  /** A new draft Release `tag`; `notes` is its text (the daily states' by default). */
+  createDraft(tag: string, notes?: string): void;
   upload(tag: string, file: string): void;
   isDraft(tag: string): boolean | null;
   publish(tag: string): void;
@@ -222,8 +223,8 @@ export function githubBackupIo(token: string, repo: string = REPO): BackupIo {
           return { name: name!, size: Number(size), state: state ?? '', digest: digest || null };
         });
     },
-    createDraft(tag) {
-      gh(['release', 'create', tag, '-R', repo, '--draft', '--latest=false', '--title', tag, '--notes', `Daily states of the earthquakes-feed state store (storage phase 3): state-YYYY-MM-DD.tar.zst holds the generation at the last data commit before 00:00 UTC of that day, its cursors and every blob it names. Format and restore: APIs.md, Repository size.`]);
+    createDraft(tag, notes = `Daily states of the earthquakes-feed state store (storage phase 3): state-YYYY-MM-DD.tar.zst holds the generation at the last data commit before 00:00 UTC of that day, its cursors and every blob it names. Format and restore: APIs.md, Repository size.`) {
+      gh(['release', 'create', tag, '-R', repo, '--draft', '--latest=false', '--title', tag, '--notes', notes]);
     },
     upload(tag, file) {
       // No --clobber, ever: an existing name makes the upload fail.

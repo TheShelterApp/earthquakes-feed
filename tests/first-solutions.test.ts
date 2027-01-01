@@ -14,7 +14,9 @@ import {
   EMPTY_DAY_RETRIES,
   GONE_STREAK_LIMIT,
   type HttpAnswer,
+  MAX_DAY_EVENTS,
   MAX_MONTHS_PER_LANE,
+  MAX_RECORDS_PER_LANE,
   type LaneContext,
   Pacer,
   TOO_LARGE_RETRIES,
@@ -28,8 +30,10 @@ import {
   fetchPolitely,
   firstSolutionsLimits,
   idsInPartition,
+  noteLaneRun,
   reopenChangedDeepMonths,
   runLane,
+  runLanes,
   unfrozenFromEventMap,
   validateAdoptedOutput,
 } from '../src/first-solutions-collect.js';
@@ -53,6 +57,7 @@ import {
   FirstSolutionIndex,
   type HistorySource,
   HISTORY_SOURCES,
+  MAX_EVENT_SOLUTIONS,
   lastSegment,
   mergeRecords,
   parseComcatSuperseded,
@@ -952,4 +957,238 @@ test('lane: a day of 150,000 reports is recorded', async () => {
   const res = await runLane(source('geofon'), newSourceCursor(), ctx);
   assert.equal(res.error, null);
   assert.equal(res.records.length, ids.length);
+});
+
+// --- one lane's failure, the run's time, very large answers ----------------------------------------------------------
+
+test('lane: one-event source — a stored id that is not well-formed text is recorded as missing and the next is asked', async () => {
+  const days = { '2026-07-04': partitionLine('usgs', ['u1', 'u2\ud800', 'u3']) };
+  const cur = newSourceCursor();
+  const ctx = laneCtx(days, () => ({ status: 200, body: fixture('comcat-superseded-us7000st0n.json'), retryAfterMs: null }));
+  const res = await runLane(source('usgs'), cur, ctx);
+  assert.equal(res.error, null);
+  assert.deepEqual(res.records.map((r) => [r.provider_event_id, r.missing ?? null]), [
+    ['u1', null],
+    ['u2\ud800', 'id is not well-formed text'],
+    ['u3', null],
+  ]);
+  assert.equal(res.requests, 2, 'no request for it');
+  assert.deepEqual(cur.done, [['2026-07-01', '2026-07-04']]);
+});
+
+test('lane: a streak of missing answers with such an id inside it drops the whole streak and no earlier record', async () => {
+  const gone = Array.from({ length: GONE_STREAK_LIMIT + 5 }, (_, i) => `b${String(i).padStart(3, '0')}`);
+  const cur = newSourceCursor();
+  const ctx = laneCtx({ '2026-07-04': partitionLine('usgs', ['a0', 'b010\ud800', ...gone]) }, (url) =>
+    url.includes('eventid=a0&') ? { status: 200, body: fixture('comcat-superseded-us7000st0n.json'), retryAfterMs: null } : { status: 404, body: '', retryAfterMs: null },
+  );
+  const res = await runLane(source('usgs'), cur, ctx);
+  assert.match(res.error ?? '', /answers in a row without the event/);
+  assert.deepEqual(res.records.map((r) => r.provider_event_id), ['a0']);
+  assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 1 });
+});
+
+test('lanes: a lane that throws keeps its cursor and reports the error; the other lanes get their chunks', async () => {
+  // GeoNet's lane finishes a day without reports and then throws building a request; GEOFON's throws packing its
+  // records (a stored id that cannot be compared); USGS's goes through.
+  const geofonOdd = JSON.stringify({ type: 'Feature', id: 'efd_odd', properties: { feed: { provenance: [{ provider: 'geofon', native_id: { toString: 0, valueOf: 0 } }] } } });
+  const days = { '2026-07-03': `${partitionLine('geonet', ['g1'])}\n${partitionLine('usgs', ['u1'])}\n${geofonOdd}` };
+  const geonet: HistorySource = {
+    ...source('geonet'),
+    url: () => {
+      throw new Error('no address for this report');
+    },
+  };
+  const ctx = laneCtx(days, (url) =>
+    url.includes('starttime=')
+      ? { status: 200, body: fixture('geofon-allorigins-2026-09-11T1150.xml'), retryAfterMs: null }
+      : { status: 200, body: fixture('comcat-superseded-us7000st0n.json'), retryAfterMs: null },
+  );
+  const cursor = newCursor();
+  const before = new Map<string, string>();
+  for (const p of ['geonet', 'geofon', 'usgs']) {
+    cursor.sources[p] = newSourceCursor();
+    before.set(p, JSON.stringify(cursor.sources[p]));
+  }
+  const lanes = await runLanes([geonet, source('geofon'), source('usgs')], cursor, before, ctx, 'r1-1');
+  assert.deepEqual(lanes.map((l) => [l.res.provider, l.res.records.length, l.chunks.length]), [
+    ['geonet', 0, 0],
+    ['geofon', 0, 0],
+    ['usgs', 1, 1],
+  ]);
+  assert.equal(lanes[0]!.res.error, 'no address for this report');
+  assert.ok(lanes[1]!.res.error, 'the packing error is the lane\'s own');
+  for (const p of ['geonet', 'geofon']) assert.equal(JSON.stringify(cursor.sources[p]), before.get(p), p);
+  assert.deepEqual(cursor.sources['usgs']!.done, [['2026-07-01', '2026-07-04']]);
+  noteLaneRun(cursor.sources['geonet']!, lanes[0]!.res, COLLECTED);
+  assert.deepEqual([cursor.sources['geonet']!.failures, cursor.sources['geonet']!.lastError], [1, 'no address for this report']);
+});
+
+const manyEvents = (n: number): string => `<quakeml><eventParameters>${Array.from({ length: n }, (_, i) => `<event publicID="x/e${i}"/>`).join('')}</eventParameters></quakeml>`;
+
+test('lanes: a day answer with too many events counts as over its cap, for its own lane only', async () => {
+  const body = manyEvents(200_000);
+  assert.ok(MAX_DAY_EVENTS < 200_000);
+  const days = { '2026-07-04': `${partitionLine('geofon', ['gfz2026big'])}\n${partitionLine('knmi', ['knmi2025evlc'])}` };
+  const ctx = laneCtx(days, (url) => ({ status: 200, body: url.includes('geofon') ? body : fixture('knmi-allorigins-2025-03-10.xml'), retryAfterMs: null }));
+  const cursor = newCursor();
+  const before = new Map<string, string>();
+  for (const p of ['geofon', 'knmi']) {
+    cursor.sources[p] = newSourceCursor();
+    before.set(p, JSON.stringify(cursor.sources[p]));
+  }
+  const lanes = await runLanes([source('geofon'), source('knmi')], cursor, before, ctx, 'r1-1');
+  assert.equal(lanes[0]!.res.error, `2026-07-04: over ${MAX_DAY_EVENTS} events in the day answer; asked again next run (1/${TOO_LARGE_RETRIES})`);
+  assert.equal(lanes[0]!.res.records.length, 0);
+  assert.deepEqual(cursor.sources['geofon']!.pending, { day: '2026-07-04', offset: 0, tooLarge: 1 });
+  assert.equal(cursor.sources['geofon']!.contentDay, undefined);
+  assert.equal(lanes[1]!.res.error, null);
+  assert.deepEqual(lanes[1]!.chunks.map((c) => c.line.records), [1]);
+  await runLane(source('geofon'), cursor.sources['geofon']!, ctx);
+  const third = await runLane(source('geofon'), cursor.sources['geofon']!, ctx);
+  assert.equal(third.error, null);
+  assert.deepEqual(third.records.map((r) => [r.provider_event_id, r.missing]), [['gfz2026big', 'answer too large']]);
+  assert.deepEqual(cursor.sources['geofon']!.done, [['2026-07-01', '2026-07-04']]);
+});
+
+test('lane: a lane takes no further day once it holds MAX_RECORDS_PER_LANE records, and counts no failure', async () => {
+  const ids = (from: number, n: number): string => partitionLine('geofon', Array.from({ length: n }, (_, i) => `g${from + i}`));
+  const days = { '2026-07-04': ids(0, 150_000), '2026-07-03': ids(200_000, MAX_RECORDS_PER_LANE - 150_000), '2026-07-02': ids(900_000, 1) };
+  const cur: SourceCursor = { ...newSourceCursor(), failures: 3 };
+  const res = await runLane(source('geofon'), cur, laneCtx(days, () => ({ status: 200, body: '<quakeml><eventParameters/></quakeml>', retryAfterMs: null })));
+  assert.equal(res.error, null);
+  assert.equal(res.records.length, MAX_RECORDS_PER_LANE);
+  assert.equal(res.recordCapAt, '2026-07-02');
+  assert.deepEqual(cur.done, [['2026-07-03', '2026-07-04']]);
+  noteLaneRun(cur, res, COLLECTED);
+  assert.equal(cur.failures, 0);
+});
+
+/** A lane context on its own clock, with the pauses it waited. */
+function timedCtx(days: Record<string, string>, deadlineMs: number, get: (url: string) => HttpAnswer): LaneContext & { waits: number[]; calls: string[] } {
+  const c = clock();
+  const waits: number[] = [];
+  const wait = async (ms: number): Promise<void> => {
+    waits.push(ms);
+    await c.wait(ms);
+  };
+  const calls: string[] = [];
+  const base = laneCtx(days, get);
+  return {
+    ...base,
+    deadlineMs,
+    now: c.now,
+    wait,
+    pacer: new Pacer(1000, c.now, c.wait),
+    get: async (url) => {
+      calls.push(url);
+      c.advance(100);
+      return get(url);
+    },
+    waits,
+    calls,
+  };
+}
+
+const busy: HttpAnswer = { status: 429, body: '', retryAfterMs: 120_000 };
+
+test('lane: a retry pause that would end after the run\'s budget is not waited; no failure, and the report stays pending', async () => {
+  const days = { '2026-07-04': partitionLine('usgs', ['u1', 'u2']) };
+  const ok: HttpAnswer = { status: 200, body: fixture('comcat-superseded-us7000st0n.json'), retryAfterMs: null };
+  const cur = newSourceCursor();
+  const ctx = timedCtx(days, 60_000, (url) => (url.includes('eventid=u2&') ? busy : ok));
+  const res = await runLane(source('usgs'), cur, ctx);
+  assert.deepEqual(ctx.waits, []);
+  assert.deepEqual([res.error, res.outOfTime, res.requests, res.records.length], [null, true, 2, 1]);
+  assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 1 });
+  noteLaneRun(cur, res, COLLECTED);
+  assert.equal(cur.failures, 0);
+  // Stopped before any report: the failures counted so far stay as they were.
+  const failing: SourceCursor = { ...newSourceCursor(), failures: 5, lastError: 'HTTP 503' };
+  const none = await runLane(source('usgs'), failing, timedCtx(days, 60_000, () => busy));
+  noteLaneRun(failing, none, COLLECTED);
+  assert.deepEqual([failing.failures, failing.lastError, failing.requests, failing.pending], [5, 'HTTP 503', 1, { day: '2026-07-04', offset: 0 }]);
+});
+
+test('lane: day source — the day query and the check of the last day with content stop at the budget too', async () => {
+  const days = { '2026-07-04': partitionLine('geofon', ['gfz2026gone']) };
+  for (const get of [(): HttpAnswer => busy, (url: string): HttpAnswer => (url.includes('starttime=2026-06-30') ? busy : { status: 204, body: '', retryAfterMs: null })]) {
+    const cur: SourceCursor = { ...newSourceCursor(), contentDay: '2026-06-30', pending: { day: '2026-07-04', offset: 0, empty: 1 } };
+    const ctx = timedCtx(days, 60_000, get);
+    const res = await runLane(source('geofon'), cur, ctx);
+    assert.deepEqual(ctx.waits, []);
+    assert.deepEqual([res.error, res.outOfTime, res.records.length, res.daysDone.length], [null, true, 0, 0]);
+    assert.deepEqual(cur.pending, { day: '2026-07-04', offset: 0, empty: 1 });
+  }
+});
+
+test('fetch: no retry starts after the run\'s deadline, also when a pause ran long', async () => {
+  const c = clock();
+  const pacer = new Pacer(1000, c.now, c.wait);
+  let asked = 0;
+  const get = async (): Promise<HttpAnswer> => {
+    asked++;
+    return { status: 503, body: '', retryAfterMs: null };
+  };
+  const src = { timeoutMs: 1, accept: '*/*', unit: 'event' as const };
+  const slow = async (): Promise<void> => c.advance(20_000);
+  assert.deepEqual(await fetchPolitely('https://h.example/a', src, pacer, get, slow, { deadlineMs: 10_000, now: c.now }), { kind: 'budget', attempts: 1 });
+  assert.equal(asked, 1);
+  // A first attempt is made even when the deadline has passed.
+  assert.deepEqual(await fetchPolitely('https://h.example/b', src, pacer, get, c.wait, { deadlineMs: 0, now: c.now }), { kind: 'budget', attempts: 1 });
+  assert.equal(asked, 2);
+});
+
+// --- QuakeML of many origins ---------------------------------------------------------------------------------------------
+
+/** One event of `n` origins and `n` magnitudes, every id distinct or one shared by all. */
+function wideEvent(n: number, shared: boolean, i = 0): string {
+  const id = (k: number): string => (shared ? 'o' : `o${k}`);
+  const origins = Array.from({ length: n }, (_, k) => `<origin publicID="${id(k)}"><creationInfo><creationTime>2026-07-04T00:00:00Z</creationTime></creationInfo></origin>`).join('');
+  const mags = Array.from({ length: n }, (_, k) => `<magnitude publicID="m${k}"><originID>${id(k)}</originID></magnitude>`).join('');
+  return `<event publicID="x/e${i}"><preferredMagnitudeID>m${n - 1}</preferredMagnitudeID>${origins}${mags}</event>`;
+}
+const quakeml = (events: string): string => `<quakeml><eventParameters>${events}</eventParameters></quakeml>`;
+const parseWide = (body: string): FirstSolutionRecord[] => parseQuakemlAllOrigins(body, 'geofon', '2026-07-04', COLLECTED, lastSegment);
+function within2s<T>(run: () => T): T {
+  const from = performance.now();
+  const out = run();
+  const ms = performance.now() - from;
+  assert.ok(ms < 2_000, `took ${Math.round(ms)} ms`);
+  return out;
+}
+
+test('quakeml: events of the most origins and magnitudes parse in time that grows with their number', () => {
+  for (const shared of [false, true]) {
+    const body = quakeml([0, 1, 2].map((i) => wideEvent(MAX_EVENT_SOLUTIONS, shared, i)).join(''));
+    const recs = within2s(() => parseWide(body));
+    assert.deepEqual(recs.map((r) => r.undated), [MAX_EVENT_SOLUTIONS, MAX_EVENT_SOLUTIONS, MAX_EVENT_SOLUTIONS]);
+  }
+  // Many origins of one publicID, and one magnitude of many elements.
+  const origins = '<origin publicID="o"><creationInfo><creationTime>2026-07-04T00:00:00Z</creationTime></creationInfo></origin>'.repeat(MAX_EVENT_SOLUTIONS);
+  const heavy = quakeml(`<event publicID="x/e">${origins}<magnitude><originID>o</originID>${'<c/>'.repeat(200_000)}<type>Mw</type></magnitude></event>`);
+  within2s(() => parseWide(heavy));
+});
+
+test('quakeml: an event with more origins or magnitudes than the limit is an unreadable answer', () => {
+  for (const shared of [false, true]) {
+    const body = quakeml(wideEvent(50_000, shared));
+    within2s(() => assert.throws(() => parseWide(body), /over 10000 origins or magnitudes/));
+  }
+  const magnitudes = quakeml(`<event publicID="x/e">${'<magnitude/>'.repeat(MAX_EVENT_SOLUTIONS + 1)}</event>`);
+  assert.throws(() => parseWide(magnitudes), /over 10000 origins or magnitudes/);
+});
+
+test('quakeml: an origin takes the preferred magnitude, else its first of that type, else its first', () => {
+  const origin = (id: string, minute: number): string =>
+    `<origin publicID="${id}"><time><value>2026-07-04T00:00:00Z</value></time><latitude><value>1</value></latitude><longitude><value>2</value></longitude><creationInfo><creationTime>2026-07-04T00:0${minute}:00Z</creationTime></creationInfo></origin>`;
+  const mag = (id: string, originId: string, type: string, value: number): string =>
+    `<magnitude publicID="${id}"><originID>${originId}</originID><type>${type}</type><mag><value>${value}</value></mag></magnitude>`;
+  const [r] = parseWide(
+    quakeml(
+      `<event publicID="x/e"><preferredMagnitudeID>p</preferredMagnitudeID>${origin('a', 1)}${origin('b', 2)}${origin('c', 3)}${origin('d', 4)}` +
+        `${mag('1', 'a', 'mb', 1)}${mag('2', 'a', 'Mw', 2)}${mag('p', 'a', 'Mw', 3)}${mag('3', 'b', 'mb', 4)}${mag('4', 'b', 'Mw', 5)}${mag('5', 'b', 'Mw', 6)}${mag('6', 'c', 'ML', 7)}${mag('7', 'c', 'mb', 8)}</event>`,
+    ),
+  );
+  assert.deepEqual(r!.versions.map((v) => [v.mag, v.magType]), [[3, 'Mw'], [5, 'Mw'], [7, 'ML'], [null, null]]);
 });

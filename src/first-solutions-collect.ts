@@ -55,9 +55,11 @@ import type { EventNode } from './types.js';
  * Politeness: one lane per source, every source on its own host, requests in a lane strictly one after another and
  * at least FIRST_SOLUTIONS_MIN_INTERVAL_MS (1 s) apart, the feed's User-Agent, Retry-After honoured, transient errors
  * retried three times with growing pauses (2 s, 8 s, 30 s), then the lane stops for the run and resumes where it stood.
- * An answer over its cap (src/fetch-body.ts) is not asked again in the run: the lane stops there, and after
- * TOO_LARGE_RETRIES such runs the day, or the one report, is recorded as missing.
- * A run stops taking work after FIRST_SOLUTIONS_BUDGET_MS (30 min), so the job ends far inside its 45-minute timeout.
+ * An answer over its cap (src/fetch-body.ts, or MAX_DAY_EVENTS events for a day) is not asked again in the run: the
+ * lane stops there, and after TOO_LARGE_RETRIES such runs the day, or the one report, is recorded as missing.
+ * A run stops taking work after FIRST_SOLUTIONS_BUDGET_MS (30 min), so the job ends far inside its 45-minute timeout: a
+ * retry pause that would end later is not waited, and the lane resumes there next run, with no failure counted.
+ * A lane that fails with an error of its own loses its work of the run; the other lanes are uploaded (runLanes).
  *
  * Environment: DATA_DIR (a checkout of `data`, read only), FIRST_SOLUTIONS_OUT (output directory, default
  * `first-solutions-out`), FIRST_SOLUTIONS_UPLOAD=1 (upload the chunks; without it nothing leaves the machine),
@@ -91,6 +93,11 @@ export const TOO_LARGE_RETRIES = 3;
  *  per request and would otherwise reach dozens of months in one run (GEOFON's 1,170 days with reports at 1–3 s each)
  *  and push the uploads past the job's timeout, run after run. The one-event sources cover one or two months a run. */
 export const MAX_MONTHS_PER_LANE = 6;
+/** A day answer with more events than this counts as over its cap (TOO_LARGE_RETRIES). Far above a real day: in the
+ *  day partitions of the `data` tree on 2027-01-01 no `day` source had more than 89 reports on one day. */
+export const MAX_DAY_EVENTS = 20_000;
+/** A lane takes no further day once it holds this many records of the run: they are all in memory until the upload. */
+export const MAX_RECORDS_PER_LANE = 200_000;
 
 export interface HttpAnswer {
   status: number;
@@ -137,15 +144,26 @@ export type Fetched =
   | { kind: 'ok'; status: number; body: string; attempts: number }
   | { kind: 'gone'; status: number; attempts: number }
   | { kind: 'too_large'; error: string; attempts: number }
+  /** The run's time is up: neither an answer nor the source's failure. */
+  | { kind: 'budget'; attempts: number }
   | { kind: 'fail'; error: string; attempts: number };
 
 /** One request with pacing and retries: 2xx with content is `ok`; 204, 404, 409, 410 and other 4xx (but 429) are
  *  `gone`; 429, 5xx, timeouts and network errors are retried, then `fail`; an answer over the source's cap is
- *  `too_large` at once. */
-export async function fetchPolitely(url: string, src: Pick<HistorySource, 'timeoutMs' | 'accept' | 'unit'>, pacer: Pacer, get: HttpGet, wait: (ms: number) => Promise<void> = sleep): Promise<Fetched> {
+ *  `too_large` at once. With the run's deadline, a pause that would end after it is not waited and no retry starts
+ *  after it: both are `budget`. The first attempt is always made. */
+export async function fetchPolitely(
+  url: string,
+  src: Pick<HistorySource, 'timeoutMs' | 'accept' | 'unit'>,
+  pacer: Pacer,
+  get: HttpGet,
+  wait: (ms: number) => Promise<void> = sleep,
+  run: Pick<LaneContext, 'deadlineMs' | 'now'> = { deadlineMs: Infinity, now: Date.now },
+): Promise<Fetched> {
   let lastError = '';
   for (let attempt = 0; attempt <= RETRY_PAUSES_MS.length; attempt++) {
     await pacer.before(url);
+    if (attempt > 0 && run.now() > run.deadlineMs) return { kind: 'budget', attempts: attempt };
     let ans: HttpAnswer | null = null;
     try {
       ans = await get(url, { timeoutMs: src.timeoutMs, accept: src.accept, maxBytes: src.unit === 'day' ? BODY_CAPS.firstSolutionsDay : BODY_CAPS.firstSolutionsEvent });
@@ -161,7 +179,9 @@ export async function fetchPolitely(url: string, src: Pick<HistorySource, 'timeo
       if (ans.retryAfterMs != null && ans.retryAfterMs > MAX_RETRY_AFTER_MS) return { kind: 'fail', error: `${lastError}, Retry-After ${Math.round(ans.retryAfterMs / 1000)} s`, attempts: attempt + 1 };
     }
     if (attempt === RETRY_PAUSES_MS.length) break;
-    await wait(Math.max(RETRY_PAUSES_MS[attempt]!, ans?.retryAfterMs ?? 0));
+    const pause = Math.max(RETRY_PAUSES_MS[attempt]!, ans?.retryAfterMs ?? 0);
+    if (run.now() + pause > run.deadlineMs) return { kind: 'budget', attempts: attempt + 1 };
+    await wait(pause);
   }
   return { kind: 'fail', error: lastError || 'no answer', attempts: RETRY_PAUSES_MS.length + 1 };
 }
@@ -398,6 +418,10 @@ export interface LaneResult {
   error: string | null;
   /** The day the lane stopped before because of MAX_MONTHS_PER_LANE (not a failure: the next run starts there). */
   monthCapAt?: string;
+  /** The same for MAX_RECORDS_PER_LANE. */
+  recordCapAt?: string;
+  /** A request was given up because the run's time was up (`budget`): not a failure either. */
+  outOfTime?: boolean;
 }
 
 function parseAnswer(src: HistorySource, body: string, id: string, day: string, collected: string): FirstSolutionRecord {
@@ -434,6 +458,10 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
   const months = new Set<string>();
   let counted = 0;
   for (let day = take(); day != null && ctx.now() < ctx.deadlineMs; day = take()) {
+    if (out.records.length >= MAX_RECORDS_PER_LANE) {
+      out.recordCapAt = day;
+      break;
+    }
     for (; counted < out.records.length; counted++) months.add(out.records[counted]!.day.slice(0, 7));
     if (!months.has(day.slice(0, 7)) && months.size >= MAX_MONTHS_PER_LANE) {
       out.monthCapAt = day;
@@ -456,18 +484,33 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         finishDay(day);
         continue;
       }
-      const res = await fetchPolitely(src.url(day), src, ctx.pacer, ctx.get, ctx.wait);
+      const res = await fetchPolitely(src.url(day), src, ctx.pacer, ctx.get, ctx.wait, ctx);
       out.requests += res.attempts;
       if (res.kind === 'fail') {
         out.error = `${day}: ${res.error}`;
         break;
       }
-      let recs: FirstSolutionRecord[];
-      if (res.kind === 'too_large') {
+      if (res.kind === 'budget') {
+        out.outOfTime = true;
+        break;
+      }
+      let recs: FirstSolutionRecord[] = [];
+      /** Why the answer is over its cap, when it is. */
+      let tooLarge = res.kind === 'too_large' ? res.error : null;
+      if (res.kind === 'ok') {
+        try {
+          recs = parseQuakemlAllOrigins(res.body, src.provider, day, collected, src.idOf ?? ((p) => p));
+        } catch (err) {
+          out.error = `${day}: unreadable answer: ${err instanceof Error ? err.message : String(err)}`;
+          break;
+        }
+        if (recs.length > MAX_DAY_EVENTS) tooLarge = `over ${MAX_DAY_EVENTS} events in the day answer`;
+      }
+      if (tooLarge != null) {
         const tries = (cur.pending?.day === day ? (cur.pending.tooLarge ?? 0) : 0) + 1;
         if (tries < TOO_LARGE_RETRIES) {
           setPending({ day, offset: 0, tooLarge: tries });
-          out.error = `${day}: ${res.error}; asked again next run (${tries}/${TOO_LARGE_RETRIES})`;
+          out.error = `${day}: ${tooLarge}; asked again next run (${tries}/${TOO_LARGE_RETRIES})`;
           break;
         }
         recs = ids.map((id) => missingRecord(src, { provider: src.provider, providerEventId: id, day, collected }, 'answer too large'));
@@ -484,8 +527,12 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         // that day still has content the node is up and the empty day is real, recorded at once.
         let alive = false;
         if (cur.contentDay && cur.contentDay !== day) {
-          const probe = await fetchPolitely(src.url(cur.contentDay), src, ctx.pacer, ctx.get, ctx.wait);
+          const probe = await fetchPolitely(src.url(cur.contentDay), src, ctx.pacer, ctx.get, ctx.wait, ctx);
           out.requests += probe.attempts;
+          if (probe.kind === 'budget') {
+            out.outOfTime = true;
+            break;
+          }
           if (probe.kind === 'fail') {
             out.error = `${day}: no content (HTTP ${res.status}), and the check of ${cur.contentDay} failed: ${probe.error}`;
             break;
@@ -503,12 +550,6 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         }
         recs = ids.map((id) => missingRecord(src, { provider: src.provider, providerEventId: id, day, collected }, `http ${res.status}`));
       } else {
-        try {
-          recs = parseQuakemlAllOrigins(res.body, src.provider, day, collected, src.idOf ?? ((p) => p));
-        } catch (err) {
-          out.error = `${day}: unreadable answer: ${err instanceof Error ? err.message : String(err)}`;
-          break;
-        }
         if (moveCursor && recs.length) cur.contentDay = day;
         const have = new Set(recs.map((r) => r.provider_event_id));
         for (const id of ids) if (!have.has(id)) recs.push(missingRecord(src, { provider: src.provider, providerEventId: id, day, collected }, 'not in the day answer'));
@@ -525,13 +566,25 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
     let held = cur.pending?.day === day && moveCursor && cur.pending.tooLargeId != null ? { tooLargeId: cur.pending.tooLargeId, tooLarge: cur.pending.tooLarge ?? 0 } : null;
     let streakStart = -1;
     let streakRecords = 0;
+    /** Where the streak's records begin in out.records. */
+    let streakFrom = 0;
     for (; i < ids.length; i++) {
       if (ctx.now() >= ctx.deadlineMs) break;
       const id = ids[i]!;
-      const res = await fetchPolitely(src.url(id), src, ctx.pacer, ctx.get, ctx.wait);
+      // No request address can be built from a surrogate without its pair. Admission refuses such an id (admit.ts);
+      // one that a stored partition holds is recorded as missing.
+      if (/\p{Cs}/u.test(id)) {
+        out.records.push(missingRecord(src, { provider: src.provider, providerEventId: id, day, collected: ctx.collectedAt() }, 'id is not well-formed text'));
+        continue;
+      }
+      const res = await fetchPolitely(src.url(id), src, ctx.pacer, ctx.get, ctx.wait, ctx);
       out.requests += res.attempts;
       if (res.kind === 'fail') {
         out.error = `${src.provider}:${id}: ${res.error}`;
+        break;
+      }
+      if (res.kind === 'budget') {
+        out.outOfTime = true;
         break;
       }
       const at = ctx.collectedAt();
@@ -548,11 +601,14 @@ export async function runLane(src: HistorySource, cur: SourceCursor, ctx: LaneCo
         continue;
       }
       if (res.kind === 'gone') {
-        if (streakStart < 0) streakStart = i;
+        if (streakStart < 0) {
+          streakStart = i;
+          streakFrom = out.records.length;
+        }
         streakRecords++;
         out.records.push(missingRecord(src, { provider: src.provider, providerEventId: id, day, collected: at }, `http ${res.status}`));
         if (streakRecords >= GONE_STREAK_LIMIT) {
-          out.records.splice(out.records.length - streakRecords, streakRecords);
+          out.records.splice(streakFrom);
           i = streakStart;
           out.error = `${src.provider}: ${GONE_STREAK_LIMIT} answers in a row without the event (last HTTP ${res.status}); stopped at ${ids[streakStart]} of ${day}`;
           break;
@@ -627,6 +683,48 @@ export function buildChunks(provider: string, records: FirstSolutionRecord[], ru
     });
   }
   return out;
+}
+
+/** The lane's run, entered in its cursor. A run with nothing to do leaves it as it was, so the commit job has nothing to
+ *  commit. An error counts a failure; a run that the time budget stopped before it got any record counts neither a
+ *  failure nor an answer. */
+export function noteLaneRun(cur: SourceCursor, res: LaneResult, at: string): void {
+  if (res.requests === 0 && res.daysDone.length === 0 && !res.error) return;
+  cur.requests += res.requests;
+  cur.records += res.records.length;
+  cur.lastRun = at;
+  if (res.error) recordFailure(cur, res.error, at);
+  else if (res.requests > 0 && !(res.outOfTime && !res.records.length)) recordAnswer(cur);
+}
+
+export interface LaneOutput {
+  res: LaneResult;
+  chunks: ReturnType<typeof buildChunks>;
+}
+
+/** Walk the sources side by side and pack each one's records into chunks. A lane that throws in either gives the run no
+ *  records: its cursor goes back to `before` (the run's starting point, JSON by provider) and its result carries the
+ *  error. The other lanes go on. */
+export async function runLanes(
+  sources: readonly HistorySource[],
+  cursor: FirstSolutionsCursor,
+  before: ReadonlyMap<string, string>,
+  ctx: LaneContext,
+  run: string,
+): Promise<LaneOutput[]> {
+  return Promise.all(
+    sources.map(async (s): Promise<LaneOutput> => {
+      try {
+        const res = await runLane(s, cursor.sources[s.provider]!, ctx);
+        return { res, chunks: buildChunks(s.provider, res.records, run) };
+      } catch (err) {
+        cursor.sources[s.provider] = JSON.parse(before.get(s.provider)!) as SourceCursor;
+        console.error(crashText(`first-solutions ${s.provider}: the lane failed:`, err));
+        console.log(annotate('warning', `first-solutions ${s.provider}: the lane failed, its work of this run is asked again next run: ${errorLine(err)}`));
+        return { res: { provider: s.provider, records: [], requests: 0, daysDone: [], error: errorLine(err) }, chunks: [] };
+      }
+    }),
+  );
 }
 
 function ensureRelease(tag: string): void {
@@ -967,23 +1065,22 @@ async function main(): Promise<void> {
     deepKeyOf,
   };
   logLine(`first-solutions: run ${run}, budget ${Math.round(budgetMs / 1000)} s, target ${walkStart}${walkStart !== targetStart ? ` (deep history from ${walkStart}, 3-year layer from ${targetStart})` : ''}, settled to ${settledEnd}, sources ${sources.map((s) => s.provider).join(',')}${days ? `, one-off days ${days.join(',')}` : ''}`);
-  let results: LaneResult[];
+  let lanes: LaneOutput[];
   try {
-    results = await Promise.all(sources.map((s) => runLane(s, cursor.sources[s.provider]!, ctx)));
+    lanes = await runLanes(sources, cursor, before, ctx, run);
   } finally {
     partitions.close();
   }
   // One bounded line, once: the log line below, summary.json and the cursor all hold this text.
-  for (const r of results) if (r.error) r.error = logSafe(r.error);
+  for (const { res } of lanes) if (res.error) res.error = logSafe(res.error);
 
   mkdirSync(join(outDir, 'chunks'), { recursive: true });
   const newLines: ChunkLine[] = [];
   const blockers: string[] = [];
   const summary: Record<string, unknown> = {};
   const nowIso = isoFromMs(Date.now());
-  for (const res of results) {
+  for (const { res, chunks } of lanes) {
     const cur = cursor.sources[res.provider]!;
-    const chunks = buildChunks(res.provider, res.records, run);
     let uploadError: string | null = null;
     for (const c of chunks) {
       const file = join(outDir, 'chunks', c.line.asset);
@@ -1007,19 +1104,12 @@ async function main(): Promise<void> {
       continue;
     }
     newLines.push(...chunks.map((c) => c.line));
-    // A run with nothing to do leaves the cursor byte-identical, so the commit job has nothing to commit.
-    if (!onlyIds && (res.requests > 0 || res.daysDone.length > 0 || res.error)) {
-      cur.requests += res.requests;
-      cur.records += res.records.length;
-      cur.lastRun = nowIso;
-      if (res.error) recordFailure(cur, res.error, nowIso);
-      else if (res.requests > 0) recordAnswer(cur);
-    }
+    if (!onlyIds) noteLaneRun(cur, res, nowIso);
     const level = stallLevel(cur);
     const left = daysLeft(cur, plan(HISTORY_SOURCES.find((s) => s.provider === res.provider)!));
     summary[res.provider] = { requests: res.requests, records: res.records.length, days: res.daysDone.length, pending: cur.pending ?? null, days_left: left, failures: cur.failures, error: res.error };
     logLine(
-      `first-solutions ${res.provider}: ${res.requests} request(s), ${res.records.length} record(s), ${res.daysDone.length} day(s) done${res.daysDone.length ? ` (${res.daysDone[0]}..${res.daysDone[res.daysDone.length - 1]})` : ''}, pending ${cur.pending ? `${cur.pending.day}+${cur.pending.offset}` : 'none'}, ${left} day(s) left${res.error ? `, stopped: ${res.error}` : ''}${res.monthCapAt ? `, stopped before ${res.monthCapAt}: ${MAX_MONTHS_PER_LANE} event months this run` : ''}`,
+      `first-solutions ${res.provider}: ${res.requests} request(s), ${res.records.length} record(s), ${res.daysDone.length} day(s) done${res.daysDone.length ? ` (${res.daysDone[0]}..${res.daysDone[res.daysDone.length - 1]})` : ''}, pending ${cur.pending ? `${cur.pending.day}+${cur.pending.offset}` : 'none'}, ${left} day(s) left${res.error ? `, stopped: ${res.error}` : ''}${res.monthCapAt ? `, stopped before ${res.monthCapAt}: ${MAX_MONTHS_PER_LANE} event months this run` : ''}${res.recordCapAt ? `, stopped before ${res.recordCapAt}: ${MAX_RECORDS_PER_LANE} records this run` : ''}${res.outOfTime ? ', stopped at the time budget' : ''}`,
     );
     if (level === 'warn') console.log(annotate('warning', `first-solutions ${res.provider}: ${cur.failures} failed runs in a row since ${cur.failingSince}: ${cur.lastError}`));
   }

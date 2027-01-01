@@ -86,8 +86,8 @@ export interface FirstSolutionRecord {
   /** When the provider deleted the event (ComCat: the latest `DELETE` origin product), if it did. */
   deleted?: string;
   /** Why there are no versions: the provider has no such event (`http 404`, `http 204`, `http 409`), keeps no history
-   *  for it (`no history`), the day's answer did not list it (`not in the day answer`), or the answer was over its cap
-   *  in run after run (`answer too large`). */
+   *  for it (`no history`), the day's answer did not list it (`not in the day answer`), the answer was over its cap in
+   *  run after run (`answer too large`), or no request can name the id (`id is not well-formed text`). */
   missing?: string;
   /** When the request was answered; a version published later is not in `versions`. */
   collected: string;
@@ -346,15 +346,27 @@ export function parseGeonetHistory(body: string, b: RecordBase): FirstSolutionRe
   return rec;
 }
 
-/** The magnitude a QuakeML origin carried: the event's preferred magnitude when it belongs to this origin, else this
- *  origin's magnitude of the preferred one's type, else its first. */
-function originMagnitude(originId: string, mags: XmlNode[], preferredMagId: string | null): XmlNode | undefined {
-  const own = mags.filter((m) => textAt(m, 'originID') === originId);
-  if (!own.length) return undefined;
+/** The most origins, and the most magnitudes, one event may hold: an answer with more is unreadable. */
+export const MAX_EVENT_SOLUTIONS = 10_000;
+
+/** The magnitude each origin of an event carried, by the origin's publicID: the event's preferred magnitude when it
+ *  belongs to that origin, else the origin's first magnitude of the preferred one's type, else its first. One pass over
+ *  the magnitudes, and each chosen one is read once, however many origins the event lists. */
+function originMagnitudes(mags: XmlNode[], preferredMagId: string | null): Map<string, { mag: number | null; magType: string | null }> {
   const preferred = preferredMagId ? mags.find((m) => m.attrs['publicID'] === preferredMagId) : undefined;
-  if (preferred && own.includes(preferred)) return preferred;
   const type = preferred ? textAt(preferred, 'type') : null;
-  return (type && own.find((m) => textAt(m, 'type') === type)) || own[0];
+  const chosen = new Map<string, XmlNode>();
+  const typed = new Set<string>();
+  for (const m of mags) {
+    const origin = textAt(m, 'originID');
+    if (origin == null) continue;
+    const ofType = type != null && textAt(m, 'type') === type;
+    if (!chosen.has(origin) || (ofType && !typed.has(origin))) chosen.set(origin, m);
+    if (ofType) typed.add(origin);
+  }
+  const preferredOrigin = preferred ? textAt(preferred, 'originID') : null;
+  if (preferredOrigin != null) chosen.set(preferredOrigin, preferred!);
+  return new Map([...chosen].map(([origin, m]) => [origin, { mag: finite(textAt(m, 'mag', 'value')), magType: textAt(m, 'type') }]));
 }
 
 /** QuakeML with all origins: one record per event. `idOf` gives the feed's native id of an event publicID; a
@@ -375,18 +387,22 @@ export function parseQuakemlAllOrigins(
     const publicID = ev.attrs['publicID'] ?? '';
     const id = requestedId && events.length === 1 ? requestedId : idOf(publicID);
     if (!id) continue;
+    const origins = childrenNamed(ev, 'origin');
     const mags = childrenNamed(ev, 'magnitude');
-    const preferredMagId = textAt(ev, 'preferredMagnitudeID');
+    if (origins.length > MAX_EVENT_SOLUTIONS || mags.length > MAX_EVENT_SOLUTIONS) {
+      throw new Error(`quakeml: an event with over ${MAX_EVENT_SOLUTIONS} origins or magnitudes`);
+    }
+    const magnitudes = originMagnitudes(mags, textAt(ev, 'preferredMagnitudeID'));
     const versions: ProviderVersion[] = [];
     let undated = 0;
-    for (const o of childrenNamed(ev, 'origin')) {
+    for (const o of origins) {
       const ci = child(o, 'creationInfo');
       const published = isoOf(textAt(ci, 'creationTime'));
       if (!published) {
         undated++;
         continue;
       }
-      const m = originMagnitude(o.attrs['publicID'] ?? '', mags, preferredMagId);
+      const m = magnitudes.get(o.attrs['publicID'] ?? '');
       const depthM = finite(textAt(o, 'depth', 'value'));
       const v = version({
         published,
@@ -394,8 +410,8 @@ export function parseQuakemlAllOrigins(
         lat: finite(textAt(o, 'latitude', 'value')),
         lon: finite(textAt(o, 'longitude', 'value')),
         depthKm: depthM == null ? null : depthM / 1000,
-        mag: finite(textAt(m, 'mag', 'value')),
-        magType: textAt(m, 'type'),
+        mag: m?.mag ?? null,
+        magType: m?.magType ?? null,
         status: lower(textAt(o, 'evaluationMode')) ?? lower(textAt(o, 'evaluationStatus')),
         evaluation: lower(textAt(o, 'evaluationStatus')),
         source: textAt(ci, 'agencyID') ?? textAt(ci, 'author'),

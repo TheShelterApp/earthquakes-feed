@@ -28,6 +28,8 @@ export interface LateWithheld {
   nearProviders: string[];
   km: number;
   dtS: number;
+  /** The report itself, for the next runs (src/late-withheld.ts). */
+  report: RawObs;
 }
 
 export interface SweepResult {
@@ -159,6 +161,7 @@ export function revisionSweep(
         nearProviders: [...new Set(out.near.provenance.map((r) => r.provider))].sort(),
         km: out.km,
         dtS: out.dtMs / 1000,
+        report: raw,
       });
       return;
     }

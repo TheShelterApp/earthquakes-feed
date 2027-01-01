@@ -3,7 +3,7 @@ import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
+import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LATE_WITHHELD_MAX, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
 import { HISTORY_FILE_WARN_BYTES, appendObservations, eventDayKey, loadState, saveEventMap, saveMeta } from './bitemporal.js';
 import { liveFloor } from './event-map-store.js';
 import { onboardStep } from './onboard.js';
@@ -22,6 +22,7 @@ import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
 import { capRows } from './row-cap.js';
+import { loadLateWithheld, retryLateWithheld, saveLateWithheld } from './late-withheld.js';
 import { joinCleartextRows, splitCleartext } from './cleartext.js';
 import { DayBudget, LogLimit, loadLogCounts, saveLogCounts } from './budget.js';
 import type { ProviderStatus, RawObs } from './types.js';
@@ -242,12 +243,7 @@ async function main(): Promise<void> {
     const id = r.spec.provider.id;
     if ((heldAll[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
   }
-  const revisions = sweep.revisions;
-  const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
-  for (const m of sweep.lateMinted) {
-    logLine(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
-  }
   for (const w of sweep.lateWithheld) {
     logLine(`  late withheld ${w.provider}:${w.providerEventId} M${w.mag ?? '?'} ${w.eventTime}: beside ${w.nearFeedId} [${w.nearProviders.join(',')}] ${w.km.toFixed(1)} km ${w.dtS.toFixed(1)} s`);
   }
@@ -277,6 +273,23 @@ async function main(): Promise<void> {
       log.record(w.raw, w.result, 'tombstone', COMCAT_DELETE_REASON);
       comcatTwinsWithdrawn++;
     }
+  }
+  // The late reports withheld beside another source's event, this run's and the earlier runs', looked at once more now that
+  // the deletes are in (src/late-withheld.ts): status `late_withheld_kept` counts those that stay.
+  const withheldReports = loadLateWithheld(paths.lateWithheld, nowMs);
+  if (withheldReports.unreadable) console.warn(annotate('warning', `left out ${withheldReports.unreadable} unreadable entries of ${relative(DATA_DIR, paths.lateWithheld)}`, 'Late reports'));
+  const retried = retryLateWithheld(resolver, log, withheldReports.reports, {
+    withheld: sweep.lateWithheld.map((w) => w.report),
+    deletes: [...deletes, ...zeroed],
+    watermarks: state.watermarks,
+    ingestTime,
+    nowMs,
+  });
+  if (retried.dropped) console.warn(annotate('warning', `dropped the oldest ${retried.dropped} withheld late reports, over the ${LATE_WITHHELD_MAX} kept`, 'Late reports'));
+  const revisions = sweep.revisions + retried.revisions;
+  const lateMinted = sweep.lateMinted.length + retried.lateMinted.length;
+  for (const m of [...sweep.lateMinted, ...retried.lateMinted]) {
+    logLine(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
   }
   // FEED-5: preliminary rows whose reviewed solution is in the map or in this run's answer leave their events
   // (op:tombstone with a reason), on days the manifest does not call frozen. Before the reports below join: an event that
@@ -326,6 +339,11 @@ async function main(): Promise<void> {
   for (const c of resolver.rehomedCopies) logLine(`  copy re-homed ${c}`);
   // EMSC rows moved by the re-point guard (Resolver.rehomeStranded, round 14): status `rows_rehomed`.
   for (const c of resolver.rehomedStranded) logLine(`  re-pointed row re-homed ${c}`);
+  // Revisions that left the other sources' rows of their event behind (Resolver.strays; status `rows_strayed`), and joins
+  // by a ComCat id of a report too far from the row that names it (Resolver.claimHolds; status `id_joins_refused`).
+  for (const c of resolver.strayed) logLine(`  row marked as a stray ${c}`);
+  for (const c of resolver.movesHeld) logLine(`  revision of a plain http source held ${c}`);
+  for (const c of resolver.claimsRefused) logLine(`  join by ComCat id refused ${c}`);
 
   if (tally.bad_coords) {
     console.warn(
@@ -461,6 +479,7 @@ async function main(): Promise<void> {
     revisions,
     late_minted: lateMinted,
     late_withheld: lateWithheld,
+    late_withheld_kept: withheldReports.reports.size,
     tombstoned,
     comcat_twins_withdrawn: comcatTwinsWithdrawn,
     twin_withheld: twinWithheld.length,
@@ -472,6 +491,8 @@ async function main(): Promise<void> {
     copies_rehomed: resolver.rehomedCopies.length,
     rows_rehomed: resolver.rehomedStranded.length,
     rows_revised: log.rowsRevised,
+    ...(resolver.strayed.length ? { rows_strayed: resolver.strayed.length } : {}),
+    ...(resolver.claimsRefused.size ? { id_joins_refused: resolver.claimsRefused.size } : {}),
     ...(feedSide.regularHeal ? { heal_merged: feedSide.regularHeal.merged, ...(feedSide.regularHeal.capped ? { heal_capped: true } : {}) } : {}),
     ...(heal ? { heal } : {}),
     ...(correction ? { correction } : {}),
@@ -497,6 +518,7 @@ async function main(): Promise<void> {
   saveActivity(paths.providerActivity, activity);
   saveBreakers(paths.providerBreakers, breakers.index);
   saveLogCounts(paths.logCounts, logLimit.counts());
+  saveLateWithheld(paths.lateWithheld, withheldReports.reports);
   saveSweepCursors(DATA_DIR, nextCursors(cursors, sweepRuns));
 
   // Onboard a newly-added source's recent live window [liveDay, now-lookback] into the

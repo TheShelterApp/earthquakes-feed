@@ -66,7 +66,7 @@ if (epochArg != null && !/^(0|[1-9][0-9]*)$/.test(epochArg)) {
   console.error(`heal-dryrun: --epoch must be an integer of 0 or more, not ${JSON.stringify(epochArg)}`);
   process.exit(2);
 }
-const rules = epochArg != null ? { ...liveIdentityRules(Number(epochArg)), cleartextAddsOnly: LIVE_RESOLVER_OPTIONS.rules.cleartextAddsOnly } : LIVE_RESOLVER_OPTIONS.rules;
+const rules = epochArg != null ? { ...liveIdentityRules(Number(epochArg)), cleartextAddsOnly: LIVE_RESOLVER_OPTIONS.rules.cleartextAddsOnly, sourceTrust: LIVE_RESOLVER_OPTIONS.rules.sourceTrust } : LIVE_RESOLVER_OPTIONS.rules;
 const resolver = new Resolver(state.eventMap, priorityMap(registry), configMap(registry), nowMs, { ...LIVE_RESOLVER_OPTIONS, rules });
 const log = new LogBuffer(head.seq, ingestTime);
 const scratch = mkdtempSync(join(tmpdir(), 'heal-dryrun-'));

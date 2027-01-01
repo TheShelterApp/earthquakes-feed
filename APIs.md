@@ -651,12 +651,14 @@ source's `providers.<id>.parse_ms`
 (the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
 warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
-see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
+see below), `coordinateless_retracted`, `late_minted`, `late_withheld` and `late_withheld_kept` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions, counted in rows (since round 26, see *Regional agencies outside their
 own region*), `rederived` when a run re-derived an event's representative (since round 27, same section);
-`cleartext_held` (reports of a plain http source that no event of an https source takes; also on the source's
+`cleartext_held` (reports of a plain http source that no event of an https source takes, or that would leave it; also on the source's
 `providers.<id>` entry when it is not zero; usually not 0, and no fault of the source) and, when a run withdrew any,
 `cleartext_retracted` (rows of events only such sources report), see *Sources asked over plain http*;
+when not zero, `rows_strayed` (revisions that left the other agencies' rows of their event behind) and `id_joins_refused`
+(reports too far from the event their ComCat id names), see *What one source decides in an event*;
 `budget_dropped` (rows left out over their source's budget for an event day, or over its limit for the day's log),
 `budget_trimmed` (new rows stored without their `fields`, their source being near its budget for an event day),
 `revisions_held` (revisions left out over their source's limit) and `log_lines_shortened` (log lines written without
@@ -1040,6 +1042,9 @@ their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in 
 - **They represent no event** that holds an https source's row, whatever status they give: the event's time, place and
   magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
   fill from them when no other row has one.
+- **They stay with the event.** A revision that would take their row away from every https row of its event (by more than
+  60 s, 50 km or one magnitude unit; 60 s or 300 km for a row that lay beside none before) is held as well, and the stored
+  row stays.
 - **They keep no event alive.** When the last https row of an event is withdrawn, the rows of these sources leave with it
   (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`). Beside a held
   solution of a regional agency (*Regional agencies outside their own region*) their row does not count either: the event
@@ -1061,6 +1066,47 @@ events a cell some groups changed: 30 events came apart (one M5 near Crete on 12
 
 The registry loader refuses a `base` or `fallbackBase` that is not https for every other source, so a new plain http
 source is added to `CLEARTEXT_PROVIDERS` first.
+
+## What one source decides in an event
+
+An event several agencies report shows one agency's solution, and each of them can revise its own at any time. Since
+2027-01 these rules limit what a single source changes in an event others report too (`IdentityRules.sourceTrust` in
+[`src/config.ts`](src/config.ts); aggregate's alone, so offline rebuilds keep the former order):
+
+- **A solution that disagrees does not represent the event.** A reviewed solution leads an automatic one, whichever
+  source it is from. A row without a magnitude, or more than one magnitude unit from the magnitude of a higher-priority
+  source's row (`priority` in the registry), no longer does. A regional agency's row inside its own region
+  (*Regional agencies outside their own region*) is exempt.
+- **A revision that leaves the others behind moves nothing.** When a source revises a solution that lay beside another
+  agency's row of the event (within 60 s, 50 km and one magnitude unit) to one that lies beside none of them, the new
+  solution is stored in `feed.provenance[]` and logged, but it does not represent the event, and it folds no other event
+  into it (`rows_strayed`). It counts in full again once the rows match, by a revision of either side or because another
+  agency reports the quake where the row now lies: that report joins the event when it also lies within 60 s and 300 km
+  of the rows left behind and no other event takes it. An OVSICORI solution outside its region holds no other agency's
+  row back, as it never represents the event beside one, and neither does a row that is itself marked: the agency whose
+  row stands revises it as usual. At least one row of an event is always unmarked: when the last such row leaves, the
+  marked row stored first counts in full again. A row joined from farther off (by an id, or by a wider window) may move
+  within 300 km of the others. ComCat's revisions always apply, a source alone in its event moves it freely,
+  and EMSC's copy of a source's own solution is no second agency.
+- **An id joins within limits.** An AEC, NCEDC or SCEDC report and the ComCat event of its id are one event within 500 km
+  and 60 s. Farther apart they stay two events, in later runs and heals too (`id_joins_refused`), and the id belongs to
+  ComCat's. An AEC id is read as a ComCat id only when it starts with `ak`.
+- **When two events fold**, a plain http source's row and a row left behind do not count for which feed id stays.
+- **A late report is withheld only beside an event an https source speaks for** (*Late publications*).
+
+Measured by replaying the observation log of 2026-09-01 to 2027-01-01 in half-hour steps with and without the rules
+(`scripts/replay-dedup.ts --source-trust`), over the events since 2026-09-09 (114 days, about 125,000 live events):
+
+- 42 events have another representative, 21 events are two, and 4 that were two are one. Two of the 21 are ComCat ids on
+  another quake: the M6.7 of 2026-11-28 off Kamchatka (`us6000ue3p`) had joined AEC's automatic M3.7 in the Aleutians,
+  1,413 km and 170 s away, as an M5.0 off Japan had another, 3,063 km away, on 12-11. A third such join was refused
+  (1,689 km). In the other 19 (15 of them M4 to M4.9) one source, mostly EMSC, revised its solution away from the rest
+  to where another agency's event of the quake stood: the two events no longer fold.
+- 374 revisions were marked, about three a day (231 EMSC's, 42 AEC's, 38 SCEDC's), and two of KOERI's held.
+- Ranking the stored rows of the 126,183 live events published for 2026-09-01 to 12-21 anew changes the representative
+  of one: Geosphere Austria's M3.8 gives way to KAGSR's M4.9 in Kamchatka (`efd_01M4EBMFEGA5816NWPRKX4CEST`).
+
+An event keeps its stored representative until the first run with the rules re-derives it (`rederived`).
 
 ## Regional agencies outside their own region
 
@@ -1142,7 +1188,8 @@ no other agency's event within 60 s and 300 km).
 
 An event's representative is re-derived from its rows whenever one of them changes. Since round 27 every run also
 re-derives, in the hot window, an event whose stored representative is a row these rules rank behind another of its rows
-(an OVSICORI row outside its region beside another agency's own solution, or an automatic row beside its review), so an
+(an OVSICORI row outside its region beside another agency's own solution, an automatic row beside its review, or a row
+*What one source decides in an event* rules out), so an
 event positioned before a rule does not keep that row until one of its rows happens to change: an `op:correction` line
 with `reason` "representative re-derived: …", status `rederived` when it is not zero (on 2026-10-14, 13 events of the
 Panama sequence, e.g. `efd_01M4W5P9F0ZAGGCN86AH8ZGDTR`, OVSICORI's automatic M4.2 174 km from EMSC's own M4.7, which
@@ -1448,7 +1495,13 @@ rolling summary only while its origin is inside that summary's window. Its log l
 `status.json` counts the run's additions as `late_minted`. A late event whose origin is older
 than 7 days is not added. A late ComCat report within ±60 s, 50 km and one magnitude unit of
 another source's live event is withheld (`late_withheld`) rather than added as a second event:
-it is most likely that quake, which the feed already shows. A consumer that alerts on new events
+it is most likely that quake, which the feed already shows. Since 2027-01 only an event that an https
+source reports counts, a global network or an agency inside its own region (*Regional agencies outside
+their own region*), and an event without a magnitude withholds no report of M5.5 or more. A withheld
+report is kept in `knowledge/index/late-withheld.json` (at most 200, the newest origins;
+`late_withheld_kept`) and looked at again every run: it is added once no such event stands beside it,
+joins one that takes it by the usual rules, gives way to a newer version of itself, and leaves the list
+when ComCat deletes it or its origin is past the 7 days. A consumer that alerts on new events
 must gate on `properties.time`, not on arrival; the feed never presents a late event as a recent
 one. Because a late event (like a revision or an upstream delete) can still change a day up to
 10 days old, `manifest.partitions[].frozen` turns true only after that (it was 3 days until
@@ -2972,7 +3025,8 @@ after that review, so before this source 40 % of AEC's M ≥ 2.5 events never re
 An automatic solution nobody has confirmed can be a false event: a consumer that alerts should
 not act on a feature whose only provenance row is an `aec` row with status `automatic`.
 AEC's `event_name` is the event's ComCat id (`aka2026…`), so the feed joins it to the `usgs` row
-of the same id exactly, whatever the distance between the two solutions: the AEC row carries the
+of the same id exactly when the two solutions lie within 500 km and 60 s (*What one source decides in
+an event*), and only ids that start with `ak` are read so: the AEC row carries the
 alias `usgs:<id>` and a ComCat event that lists the id in its `ids` (under another preferred id,
 such as `us7000…`) is the same event. The reviewed ComCat solution leads when both exist. An AEC
 report that matches no event by id or by the usual time-and-place rules is not added when another
@@ -2996,7 +3050,7 @@ forward-only: no backfill before its first run beyond the 7-day window that run 
 The `ncedc` and `scedc` sources read the Northern and Southern California networks' own catalogues.
 Their event ids are the ids ComCat gives the same events with the network's prefix (NCEDC
 `75438707` is ComCat `nc75438707`, SCEDC `41341119` is `ci41341119`), so since 2026-10-01 the feed
-joins such a row to ComCat's row of that id exactly, in either arrival order and also when ComCat
+joins such a row to ComCat's row of that id exactly (since 2027-01 within 500 km and 60 s), in either arrival order and also when ComCat
 prefers another id and lists the network's id in `ids`. Before that nothing linked the two ids, and
 where many small quakes fall into one cell (The Geysers) the feed joins two reports only on a shared
 id, so the regional row and ComCat's row of the same event were published as two events (286 NCEDC

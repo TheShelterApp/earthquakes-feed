@@ -5,6 +5,7 @@
  * Usage:
  *   npx tsx scripts/replay-dedup.ts --logs <lines.ndjson>... [--baseline <dedup.ts>] [--heal] [--out <report.md>]
  *   npx tsx scripts/replay-dedup.ts --logs <lines.ndjson>... --live [--from <iso>] [--out <change log prefix>]
+ *   npx tsx scripts/replay-dedup.ts --logs <lines.ndjson>... --source-trust [--from <iso>] [--out <report.md>]
  *
  * Input: observation-log lines (op observe / tombstone), e.g. exported from the data branch:
  *   for h in $(git ls-tree --name-only origin/data:knowledge/observations/ingest=2026/09/25); do
@@ -25,6 +26,12 @@
  * once with aggregate's LIVE_RESOLVER_OPTIONS and once with its identity rules alone, and compares the change lines the
  * two write, from the first run at or after --from on: they must be the same bytes (exit 1 when they are not). --out
  * writes both change logs (<prefix>.live.ndjson, <prefix>.plain.ndjson).
+ *
+ * --source-trust replays the same way twice, with config IdentityRules `sourceTrust` on and off, and lists what the rule
+ * changes in the events as the feed last held them: another representative, one event that is several and several that are
+ * one, other events whose rows differ, the rows marked as strays, the revisions of plain http sources held and the joins
+ * by a ComCat id refused. --from leaves out the events with an older origin (the first runs start from an empty map).
+ * Late reports are in the log only once they were added, so the withholding of late reports does not show.
  *
  * The report lists: node counts, every logged group the new rules fold together (with each
  * member's solution, its distance / Δt to the survivor and whether it joined at first sight
@@ -78,6 +85,10 @@ if (args.includes('--live')) {
   compareLiveOptions();
   process.exit();
 }
+if (args.includes('--source-trust')) {
+  compareSourceTrust();
+  process.exit();
+}
 const key = (o: { provider: string; provider_event_id: string }): string => `${o.provider}:${o.provider_event_id}`;
 const registryPath = resolve(new URL('../providers/registry.json', import.meta.url).pathname);
 const registry = loadRegistry(registryPath);
@@ -86,54 +97,147 @@ const cfg = configMap(registry);
 const lastIngestMs = lines.reduce((m, o) => Math.max(m, Date.parse(o.ingest_time)), -Infinity);
 const nowMs = lastIngestMs + 3600_000;
 
-/** --live: the change lines of a run-by-run replay with aggregate's Resolver options against those without. */
-function compareLiveOptions(): void {
+/** A run-by-run replay of the log as aggregate takes it in, with these Resolver options. `onRun` sees each run once its
+ *  steps are done, `onLeave` each event that leaves the loaded days. */
+function replayRuns(
+  options: ConstructorParameters<typeof Resolver>[4],
+  onRun: (at: string, resolver: Resolver, log: LogBuffer) => void,
+  onLeave: (node: EventNode) => void = () => {},
+): { map: Map<string, EventNode>; runs: number } {
   const providers = loadRegistry(resolve(new URL('../providers/registry.json', import.meta.url).pathname));
-  const from = opt('--from') ?? '';
   const runs = new Map<string, Observation[]>();
   for (const o of lines) (runs.get(o.ingest_time) ?? runs.set(o.ingest_time, []).get(o.ingest_time)!).push(o);
+  const map = new Map<string, EventNode>();
+  const scratch = mkdtempSync(join(tmpdir(), 'replay-live-'));
+  let seq = 0;
+  for (const [at, reports] of runs) {
+    const nowMs = Date.parse(at);
+    // aggregate loads the last LIVE_INDEX_DAYS of events.
+    for (const [id, n] of map) {
+      if (n.eventTimeMs >= nowMs - LIVE_INDEX_DAYS * 86_400_000) continue;
+      onLeave(n);
+      map.delete(id);
+    }
+    const resolver = new Resolver(map, priorityMap(providers), configMap(providers), nowMs, options);
+    const log = new LogBuffer(seq, at);
+    const cleartext: RawObs[] = [];
+    for (const o of reports) {
+      const raw = observationToRaw(o);
+      if (o.op === 'observe' && CLEARTEXT_PROVIDERS.has(o.provider)) cleartext.push(raw);
+      else if (o.op === 'observe') log.recordIngest(raw, resolver.ingest(raw, at));
+      else if (o.op === 'tombstone' && !o.reason?.startsWith(REHOMED_REASON_PREFIX)) {
+        const r = resolver.tombstoneProvider(raw, at);
+        if (r?.changed) log.record(raw, r, 'tombstone', o.reason);
+      }
+    }
+    joinCleartextRows(resolver, log, cleartext, at);
+    // A clock that stands still: the comparison must not depend on the heal's time limit.
+    runFeedSideSteps(scratch, resolver, log, { healDue: false, loadDays: LIVE_INDEX_DAYS, ingestTime: at, now: () => 0 });
+    seq = log.seq;
+    onRun(at, resolver, log);
+  }
+  rmSync(scratch, { recursive: true, force: true });
+  return { map, runs: runs.size };
+}
+
+/** --live: the change lines of a run-by-run replay with aggregate's Resolver options against those without. */
+function compareLiveOptions(): void {
+  const from = opt('--from') ?? '';
   const results = (['live', 'plain'] as const).map((name) => {
-    const map = new Map<string, EventNode>();
-    const scratch = mkdtempSync(join(tmpdir(), 'replay-live-'));
     const changeLog: string[] = [];
-    let seq = 0;
     let held = 0;
     let folds = 0;
     const started = performance.now();
-    for (const [at, reports] of runs) {
-      const nowMs = Date.parse(at);
-      // aggregate loads the last LIVE_INDEX_DAYS of events.
-      for (const [id, n] of map) if (n.eventTimeMs < nowMs - LIVE_INDEX_DAYS * 86_400_000) map.delete(id);
-      const resolver = new Resolver(map, priorityMap(providers), configMap(providers), nowMs, name === 'live' ? LIVE_RESOLVER_OPTIONS : { rules: LIVE_RESOLVER_OPTIONS.rules });
-      const log = new LogBuffer(seq, at);
-      const cleartext: RawObs[] = [];
-      for (const o of reports) {
-        const raw = observationToRaw(o);
-        if (o.op === 'observe' && CLEARTEXT_PROVIDERS.has(o.provider)) cleartext.push(raw);
-        else if (o.op === 'observe') log.recordIngest(raw, resolver.ingest(raw, at));
-        else if (o.op === 'tombstone' && !o.reason?.startsWith(REHOMED_REASON_PREFIX)) {
-          const r = resolver.tombstoneProvider(raw, at);
-          if (r?.changed) log.record(raw, r, 'tombstone', o.reason);
-        }
-      }
-      joinCleartextRows(resolver, log, cleartext, at);
-      // A clock that stands still: the comparison must not depend on the heal's time limit.
-      runFeedSideSteps(scratch, resolver, log, { healDue: false, loadDays: LIVE_INDEX_DAYS, ingestTime: at, now: () => 0 });
-      seq = log.seq;
+    const { runs } = replayRuns(name === 'live' ? LIVE_RESOLVER_OPTIONS : { rules: LIVE_RESOLVER_OPTIONS.rules }, (at, resolver, log) => {
       held += resolver.rowsHeld.size;
       folds += log.merged;
       if (at >= from) for (const l of log.lines) changeLog.push(JSON.stringify(l));
-    }
-    rmSync(scratch, { recursive: true, force: true });
+    });
     const text = changeLog.join('\n') + '\n';
     if (opt('--out')) writeFileSync(`${opt('--out')}.${name}.ndjson`, text);
     const sha256 = createHash('sha256').update(text).digest('hex');
-    console.log(`${name}: ${runs.size} runs, ${changeLog.length} change lines (${folds} op:merge in all), rows held ${held}, sha256 ${sha256}, ${((performance.now() - started) / 1000).toFixed(0)} s`);
+    console.log(`${name}: ${runs} runs, ${changeLog.length} change lines (${folds} op:merge in all), rows held ${held}, sha256 ${sha256}, ${((performance.now() - started) / 1000).toFixed(0)} s`);
     return sha256;
   });
   const same = results[0] === results[1];
   console.log(same ? 'byte-identical change logs' : 'the change logs DIFFER');
   process.exitCode = same ? 0 : 1;
+}
+
+/** --source-trust: the events of a run-by-run replay with the rule against those without. */
+function compareSourceTrust(): void {
+  const fromMs = Date.parse(opt('--from') ?? '1970-01-01T00:00:00Z');
+  const [on, off] = ([true, false] as const).map((sourceTrust) => {
+    const live = new Map<string, EventNode>();
+    const notes: Record<'strayed' | 'movesHeld' | 'claimsRefused', Set<string>> = { strayed: new Set(), movesHeld: new Set(), claimsRefused: new Set() };
+    const keep = (n: EventNode): void => void (n.state === 'live' && n.eventTimeMs >= fromMs && live.set(n.feedId, n));
+    const options = { ...LIVE_RESOLVER_OPTIONS, rules: { ...LIVE_RESOLVER_OPTIONS.rules, sourceTrust } };
+    const { map } = replayRuns(options, (_at, r) => {
+      for (const k of ['strayed', 'movesHeld', 'claimsRefused'] as const) for (const line of r[k]) notes[k].add(line);
+    }, keep);
+    for (const n of map.values()) keep(n);
+    const home = new Map<string, EventNode>();
+    // A line for an event that left the loaded days brings its row back as an event of its own in the replay: the row
+    // belongs to the event that held it first.
+    for (const n of live.values()) {
+      for (const r of n.provenance) {
+        const k = `${r.provider}:${r.nativeId}`;
+        if (!home.has(k)) home.set(k, n);
+      }
+    }
+    return { live, home, notes };
+  }) as [SourceTrustSide, SourceTrustSide];
+  const row = (n: EventNode): string => {
+    const c = n.provenance.find((r) => r.chosen)!;
+    return `${c.provider}:${c.nativeId} M${c.mag ?? '?'} ${c.status ?? '-'} ${c.lat}, ${c.lon} ${isoFromMs(c.eventTimeMs)}`;
+  };
+  const keysOf = (n: EventNode): string[] => n.provenance.map((r) => `${r.provider}:${r.nativeId}`).sort();
+  const named = (n: EventNode): string => `${n.feedId} M${n.mag ?? '?'} [${keysOf(n).join(' ')}]`;
+  const other: string[] = [];
+  for (const n of on.live.values()) {
+    const c = n.provenance.find((r) => r.chosen)!;
+    const was = off.home.get(`${c.provider}:${c.nativeId}`);
+    const w = was?.provenance.find((r) => r.chosen);
+    if (!was || !w || on.home.get(`${c.provider}:${c.nativeId}`) !== n) continue;
+    if (w.provider !== c.provider || w.nativeId !== c.nativeId) {
+      other.push(`- ${n.feedId}: ${row(was)} -> ${row(n)} (${haversineKm(was.lat, was.lon, n.lat, n.lon).toFixed(0)} km; ${n.provenance.length} rows)`);
+    }
+  }
+  /** The events of `a` whose rows `b` holds otherwise: over several of its events, or (`rest`) in one with other rows. */
+  const against = (a: SourceTrustSide, b: SourceTrustSide): { several: string[]; rest: string[] } => {
+    const out = { several: [] as string[], rest: [] as string[] };
+    for (const n of a.live.values()) {
+      const keys = keysOf(n);
+      if (a.home.get(keys[0]!) !== n) continue;
+      const homes = [...new Set(keys.map((k) => b.home.get(k)))].filter((h) => h !== undefined);
+      if (homes.length === 1 && keysOf(homes[0]!).join(' ') === keys.join(' ')) continue;
+      (homes.length > 1 ? out.several : out.rest).push(`- ${named(n)}: ${homes.map(named).join(' and ') || 'none'}`);
+    }
+    return out;
+  };
+  const split = against(off, on);
+  const joined = against(on, off);
+  const section = (title: string, list: readonly string[]): string[] => [`## ${title} (${list.length})`, '', ...(list.length ? list : ['None.']), ''];
+  const noted = (k: keyof SourceTrustSide['notes']): string[] => [...on.notes[k]].map((l) => `- ${l}`);
+  const report = [
+    `# Source trust replay: ${lines.length} log lines, ${on.live.size} live events with the rule, ${off.live.size} without`,
+    '',
+    ...section('Events with another representative', other),
+    ...section('Events without the rule that are several with it', split.several),
+    ...section('Events with the rule that are several without it', joined.several),
+    ...section('Other events without the rule whose rows differ with it', split.rest),
+    ...section('Rows marked as strays', noted('strayed')),
+    ...section('Revisions of plain http sources held', noted('movesHeld')),
+    ...section('Joins by a ComCat id refused', noted('claimsRefused')),
+  ];
+  if (opt('--out')) writeFileSync(opt('--out')!, report.join('\n'));
+  console.log(report.filter((l) => l.startsWith('#')).join('\n'));
+}
+
+interface SourceTrustSide {
+  live: Map<string, EventNode>;
+  home: Map<string, EventNode>;
+  notes: Record<'strayed' | 'movesHeld' | 'claimsRefused', Set<string>>;
 }
 
 interface Run {

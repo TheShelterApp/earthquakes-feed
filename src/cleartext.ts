@@ -2,6 +2,7 @@ import type { LogLimit } from './budget.js';
 import { CLEARTEXT_PROVIDERS } from './config.js';
 import type { Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
+import { oneRowPerId, type DedupedRows } from './row-cap.js';
 import type { RawObs } from './types.js';
 
 /**
@@ -28,6 +29,9 @@ export interface CleartextJoins {
    *  behind (IngestResult.moveHeld). */
   held: Record<string, number>;
   heldTotal: number;
+  /** One row per id among the reports that have such an event (row-cap.ts oneRowPerId): a report no event takes never
+   *  displaces one that has one. */
+  once: DedupedRows;
 }
 
 /**
@@ -54,7 +58,8 @@ export function joinCleartextRows(
     if (resolver.findsHttpsEvent(raw)) placed.push(raw);
     else hold(raw);
   }
-  for (const raw of opts.admit ? opts.admit(placed) : placed) {
+  const once = oneRowPerId(placed);
+  for (const raw of opts.admit ? opts.admit(once.rows) : once.rows) {
     const kind = resolver.reportKind(raw);
     if (opts.limit?.holds(raw, kind)) continue;
     const linesBefore = log.lines.length;
@@ -71,5 +76,5 @@ export function joinCleartextRows(
     log.recordIngest(raw, r);
     opts.limit?.countRevision(raw, kind, log.lines.length - linesBefore);
   }
-  return { held, heldTotal };
+  return { held, heldTotal, once };
 }

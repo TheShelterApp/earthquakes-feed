@@ -645,7 +645,8 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
 `fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
 source's `providers.<id>` entry or sweep outcome when they are not zero), `row_cap` (rows of live answers left out over
-their source's row cap; also on the source's `providers.<id>` entry when it is not zero) and `rows_held` (rows not stored
+their source's row cap; also on the source's `providers.<id>` entry when it is not zero), `duplicate_ids` (rows of live
+answers left out because the answer lists their id more than once, the same way, 0 on a usual day) and `rows_held` (rows not stored
 because their event holds the most rows of one source), both 0 on a usual day (see *What a source may answer*), a custom
 source's `providers.<id>.parse_ms`
 (the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
@@ -1567,6 +1568,12 @@ request like any other error; the other sources go on.
   without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
   data rows fail the request. What their rows may do in the feed is narrower too: *Sources asked over plain http*.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
+- **One row per id** ([`src/row-cap.ts`](src/row-cap.ts)): when one answer lists an id more than once inside the hot
+  window, one of those rows is ingested: a row with a place before one without, then the one with the newest update
+  stamp, or, with equal stamps or none, the last in ingest order (origin time, then the answer's order). A plain http
+  source's row is chosen among those that an event of an https source takes (*Sources asked over plain http*). The
+  others count in `duplicate_ids` and a warning names the source and ids. A sweep's answer holds one row per id
+  already, over all its pages.
 - **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
   time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
   has one (30 for SSN, whose RSS lists its last 15 items). The rest count in `row_cap`: they withdraw nothing and do not

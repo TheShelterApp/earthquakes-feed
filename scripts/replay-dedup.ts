@@ -21,9 +21,10 @@
  * op:merge / op:correction lines are not replayed: the rules under test make their own folds.
  *
  * --live replays the lines run by run as aggregate does (a new Resolver at each ingest time over the hot window, the
- * run's reports, then the feed-side steps with the regular heal), once with aggregate's LIVE_RESOLVER_OPTIONS and once
- * with none, and compares the change lines the two write, from the first run at or after --from on: they must be the
- * same bytes (exit 1 when they are not). --out writes both change logs (<prefix>.live.ndjson, <prefix>.plain.ndjson).
+ * run's reports, those of plain http sources last (src/cleartext.ts), then the feed-side steps with the regular heal),
+ * once with aggregate's LIVE_RESOLVER_OPTIONS and once with its identity rules alone, and compares the change lines the
+ * two write, from the first run at or after --from on: they must be the same bytes (exit 1 when they are not). --out
+ * writes both change logs (<prefix>.live.ndjson, <prefix>.plain.ndjson).
  *
  * The report lists: node counts, every logged group the new rules fold together (with each
  * member's solution, its distance / Δt to the survivor and whether it joined at first sight
@@ -35,13 +36,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS } from '../src/config.js';
+import { joinCleartextRows } from '../src/cleartext.js';
+import { CLEARTEXT_PROVIDERS, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS } from '../src/config.js';
 import { REHOMED_REASON_PREFIX, Resolver } from '../src/dedup.js';
 import { haversineKm } from '../src/geo.js';
 import { runFeedSideSteps } from '../src/heal.js';
 import { LogBuffer, observationToRaw } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import type { EventNode, Observation } from '../src/types.js';
+import type { EventNode, Observation, RawObs } from '../src/types.js';
 import { isoFromMs } from '../src/util.js';
 
 interface ResolverLike {
@@ -102,16 +104,19 @@ function compareLiveOptions(): void {
       const nowMs = Date.parse(at);
       // aggregate loads the last LIVE_INDEX_DAYS of events.
       for (const [id, n] of map) if (n.eventTimeMs < nowMs - LIVE_INDEX_DAYS * 86_400_000) map.delete(id);
-      const resolver = new Resolver(map, priorityMap(providers), configMap(providers), nowMs, name === 'live' ? LIVE_RESOLVER_OPTIONS : {});
+      const resolver = new Resolver(map, priorityMap(providers), configMap(providers), nowMs, name === 'live' ? LIVE_RESOLVER_OPTIONS : { rules: LIVE_RESOLVER_OPTIONS.rules });
       const log = new LogBuffer(seq, at);
+      const cleartext: RawObs[] = [];
       for (const o of reports) {
         const raw = observationToRaw(o);
-        if (o.op === 'observe') log.recordIngest(raw, resolver.ingest(raw, at));
+        if (o.op === 'observe' && CLEARTEXT_PROVIDERS.has(o.provider)) cleartext.push(raw);
+        else if (o.op === 'observe') log.recordIngest(raw, resolver.ingest(raw, at));
         else if (o.op === 'tombstone' && !o.reason?.startsWith(REHOMED_REASON_PREFIX)) {
           const r = resolver.tombstoneProvider(raw, at);
           if (r?.changed) log.record(raw, r, 'tombstone', o.reason);
         }
       }
+      joinCleartextRows(resolver, log, cleartext, at);
       // A clock that stands still: the comparison must not depend on the heal's time limit.
       runFeedSideSteps(scratch, resolver, log, { healDue: false, loadDays: LIVE_INDEX_DAYS, ingestTime: at, now: () => 0 });
       seq = log.seq;

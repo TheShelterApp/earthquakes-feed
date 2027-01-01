@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { outsideAuthority } from '../src/authority.js';
-import { AUTHORITY_WINDOW, DENSITY_AS_OF_PAIR_MAX_DT_MS, ISC_COPY_DT_MS, ISC_COPY_KM, type IdentityRules, LIVE_IDENTITY_RULES, REMERGE_EPOCH, SWARM_CELL_ABSOLUTE, identityRules, liveIdentityRules } from '../src/config.js';
+import { AUTHORITY_WINDOW, DENSITY_AS_OF_PAIR_MAX_DT_MS, ISC_COPY_DT_MS, ISC_COPY_KM, type IdentityRules, LIVE_IDENTITY_RULES, LIVE_RESOLVER_OPTIONS, REMERGE_EPOCH, SWARM_CELL_ABSOLUTE, identityRules, liveIdentityRules } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
 import { anchorCounts, remergeGateProblems, remergeNodes, snapshotUnit, swarmCellsAsOf } from '../src/remerge.js';
@@ -80,11 +80,13 @@ const swarm = (lat: number, lon: number, at: number, n = SWARM_CELL_ABSOLUTE + 1
   );
 
 test('identityRules: epoch 1 adds nothing, epoch 2 adds all four rules; the live Resolver runs the current epoch without the offline density', () => {
-  assert.deepEqual(identityRules(0), { iscCopies: false, authorityWindow: false, densityAsOfPair: false, largeQuakesInSwarms: false });
-  assert.deepEqual(identityRules(1), { iscCopies: false, authorityWindow: false, densityAsOfPair: false, largeQuakesInSwarms: false });
-  assert.deepEqual(identityRules(2), { iscCopies: true, authorityWindow: true, densityAsOfPair: true, largeQuakesInSwarms: true });
+  assert.deepEqual(identityRules(0), { iscCopies: false, authorityWindow: false, densityAsOfPair: false, largeQuakesInSwarms: false, cleartextAddsOnly: false });
+  assert.deepEqual(identityRules(1), { iscCopies: false, authorityWindow: false, densityAsOfPair: false, largeQuakesInSwarms: false, cleartextAddsOnly: false });
+  assert.deepEqual(identityRules(2), { iscCopies: true, authorityWindow: true, densityAsOfPair: true, largeQuakesInSwarms: true, cleartextAddsOnly: false });
   assert.deepEqual(LIVE_IDENTITY_RULES, { ...identityRules(REMERGE_EPOCH), densityAsOfPair: false });
   assert.deepEqual(liveIdentityRules(2), { ...identityRules(2), densityAsOfPair: false });
+  // The plain http sources' rule is aggregate's alone: no epoch has it, so what the offline builders write stays as it was.
+  assert.deepEqual(LIVE_RESOLVER_OPTIONS.rules, { ...LIVE_IDENTITY_RULES, cleartextAddsOnly: true });
 });
 
 // --- ISC's copies ---

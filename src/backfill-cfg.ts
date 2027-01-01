@@ -1,3 +1,4 @@
+import { CLEARTEXT_PROVIDERS } from './config.js';
 import type { ProviderConfig } from './types.js';
 
 export interface BackfillCfg {
@@ -9,8 +10,10 @@ export interface BackfillCfg {
 
 /** A provider is backfill/onboarding-eligible if it is FDSN or one of the time-range custom
  *  APIs (afad/kagsr), unless the registry explicitly disables it. Forward-only sources
- *  (no historical time-range API) return null — they can't be walked backward. */
+ *  (no historical time-range API) return null — they can't be walked backward. So does a source asked over plain http,
+ *  whatever the registry says: these paths mint events, and it may only add to one (src/cleartext.ts). */
 export function backfillCfg(p: ProviderConfig): BackfillCfg | null {
+  if (CLEARTEXT_PROVIDERS.has(p.id)) return null;
   const eligible = p.adapter === 'fdsn' || p.id === 'afad' || p.id === 'kagsr';
   const enabled = p.backfill?.enabled ?? eligible;
   if (!enabled) return null;

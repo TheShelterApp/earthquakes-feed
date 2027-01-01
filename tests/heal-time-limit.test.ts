@@ -29,7 +29,7 @@ const obs = (provider: string, id: string, over: Partial<RawObs> = {}): RawObs =
 /** `n` small events of one 0.2 degree cell, evenly over the two days that end a day before NOW. */
 const cellRows = (n: number): RawObs[] =>
   Array.from({ length: n }, (_, i) =>
-    obs('koeri', `k${String(i).padStart(5, '0')}`, {
+    obs('afad', `a${String(i).padStart(5, '0')}`, {
       eventTimeMs: NOW - 3 * DAY + i * Math.floor((2 * DAY) / n), lat: 38.41 + ((i * 7919) % 1000) / 10_000, lon: 27.01 + ((i * 104_729) % 1000) / 10_000, mag: 1 + (i % 10) / 10,
     }),
   );
@@ -154,7 +154,7 @@ test('the time index changes nothing: every observation-log fixture gives the sa
       if (opts === LIVE_RESOLVER_OPTIONS) folds += log.merged;
       return JSON.stringify([log.lines, [...map.values()]]);
     };
-    assert.equal(replay(LIVE_RESOLVER_OPTIONS), replay({}), f);
+    assert.equal(replay(LIVE_RESOLVER_OPTIONS), replay({ rules: LIVE_RESOLVER_OPTIONS.rules }), f);
   }
   assert.ok(files.length >= 15 && folds > 10, `${files.length} fixtures, ${folds} folds`);
 });

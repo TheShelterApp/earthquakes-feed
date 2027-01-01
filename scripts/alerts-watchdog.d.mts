@@ -2,6 +2,7 @@
 // without `npm ci`). Only the tests import it from TypeScript.
 
 import type { Finding } from './lib/findings.mjs';
+import type { BreakerRow, UsageDataset, UsageRequest, UsageValues } from './lib/cf-usage.mjs';
 
 export const STATUS_URL: string;
 export const GRAPHQL_URL: string;
@@ -89,17 +90,25 @@ export interface UsageWindow {
   dayFraction: number;
 }
 export function usageWindow(nowMs: number): UsageWindow;
-export function buildUsageRequest(
-  accountTag: string,
-  nowMs: number,
-): { query: string; variables: { accountTag: string; datetimeStart: string; datetimeEnd: string; date: string } };
+/** One request per dataset for the current UTC day (R2 operations: the month to date). */
+export function buildUsageRequests(accountTag: string, nowMs: number): Record<UsageDataset, UsageRequest>;
 
+/** A dataset (or the breaker's status file) that could not be read, by name. */
+export interface Unreadable {
+  dataset: string;
+  message: string;
+}
 export type UsageResult =
-  | { ok: true; workersRequests: number; d1RowsWritten: number }
-  | { ok: false; kind: 'auth' | 'graphql' | 'shape'; message: string };
-/** `secrets` (the token, the account id) are redacted from the API's error messages before they are cut to length. */
-export function parseUsageResponse(json: unknown, opts?: { secrets?: ReadonlyArray<string | undefined> }): UsageResult;
-/** Every message of the result has the token and the account id redacted. */
+  | (UsageValues & { ok: true; unreadable?: Unreadable[]; breaker?: BreakerRow[] })
+  | { ok: false; kind: 'auth' | 'graphql' | 'shape'; message: string; breaker?: BreakerRow[] };
+/** One dataset's answer. `secrets` (the token, the account id) are redacted from the API's error messages before they
+ *  are cut to length. */
+export function parseUsageResponse(
+  json: unknown,
+  dataset: UsageDataset,
+  opts?: { secrets?: ReadonlyArray<string | undefined> },
+): { ok: true; values: UsageValues } | { ok: false; kind: 'auth' | 'graphql' | 'shape'; message: string };
+/** The usage and the breaker's status; every message of the result has the token and the account id redacted. */
 export function fetchUsage(opts: {
   token: string;
   accountTag: string;

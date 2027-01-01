@@ -18,6 +18,7 @@ import {
   evaluateRepoGrowth,
   evaluateStateBackup,
   evaluateStateBudget,
+  evaluateStateEdgeBlock,
   evaluateStateQuota,
   quotaOf,
   evaluateStateGc,
@@ -1255,7 +1256,7 @@ test('main: every network call failing still writes a document: unreachable mani
   assert.match(doc.findings[3].text, /^feed:repo-size, feed:size, walks:history:\*, walks:first-solutions:\*, walks:backfill:\*, walks:archive:\*, walks:remerge:\*, walks:stats:\*, feed:writer-queue, feed:state-shadow, feed:state-gc, feed:state-backup, feed:repo-growth, platform:cf-token-expiry:api not judged this run: the feed evaluator's GitHub reads failed/);
   assert.ok(doc.findings[3].text.length <= 500);
   assert.match(doc.findings[2].text, /^feed:state-budget not judged this run: the state Worker's budget could not be read \(the OIDC token request failed/);
-  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join('\n'), /queue time unknown \(network error: .*\): counted as 0/);
 });
 
@@ -1270,7 +1271,7 @@ test('main: no GH_TOKEN (a local run): the GitHub parts are unjudged, nothing is
   const doc = JSON.parse(printed);
   assert.ok(parseFindingsDocument(doc).ok);
   assert.deepEqual(doc.findings, []);
-  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join(), /GitHub parts not judged: no GH_TOKEN or GITHUB_REPOSITORY \(a local run\)/);
   assert.match(doc.notes.join(), /state budget: no OIDC token \(a local run\)/);
   // A token without the run id: the queue time is 0, with a note.
@@ -1292,7 +1293,7 @@ test('main: in Actions, no GH_TOKEN or a failed created_at read is watcher:feed-
   };
   // GH_TOKEN dropped from the feed job: every GitHub part unjudged, and the watcher names the cause once.
   const noToken = (await findingsOf({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '4242', FEED_STATE_BACKEND: 'worker' })).doc;
-  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.deepEqual(noToken.findings.map((f) => [f.key, f.members]), [
     ['watcher:feed-state', undefined],
     ['watcher:feed-github', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples', 'cf-token-expiry']],
@@ -1774,6 +1775,32 @@ test('feed:state-quota: a 1027 or a platform 429 on health\'s budget read, or a 
   assert.match(fromMarker.findings[0]!.text, /^hydrate of run 7/);
   assert.deepEqual(evaluateStateQuota({ stateBudget: { ok: true, json: {} }, stateShadow: shadow([marker(HOUR, 'transport')]) }, NOW), { findings: [], unjudged: [], notes: [] });
   assert.deepEqual(evaluateStateQuota({ stateBudget: { ok: false, message: 'no token' }, stateShadow: { ok: false, message: 'x' } as never }, NOW).unjudged, ['feed:state-quota']);
+});
+
+test('feed:state-edge-block: Cloudflare\'s block page on health\'s budget read, or an edge-block step in a recent marker, is P1', () => {
+  const marker = (ageMs: number, kind: string) => ({ createdAtMs: NOW - ageMs, runId: 7, steps: { hydrate: { ok: false, summary: 'failed: a Cloudflare block page', error_kind: kind } } });
+  const shadow = (ms: unknown[]) => ({ ok: true as const, markers: ms as never });
+  const blocked = { ok: false as const, message: 'GET /v1/budget: HTTP 403', status: 403, body: '<!DOCTYPE html>', edgeBlock: true };
+  const fromBudget = evaluateStateEdgeBlock({ stateBudget: blocked, stateShadow: null }, NOW);
+  assert.deepEqual(fromBudget.findings.map((f) => [f.key, f.severity, f.sinceMs]), [['feed:state-edge-block', 'P1', NOW]]);
+  assert.match(fromBudget.findings[0]!.text, /feed-state-callers or worker-hosts-allowlist/);
+  const fromMarker = evaluateStateEdgeBlock({ stateBudget: { ok: true, json: {} }, stateShadow: shadow([marker(HOUR, 'edge-block'), marker(3 * HOUR, 'edge-block')]) }, NOW);
+  assert.deepEqual(fromMarker.findings.map((f) => [f.key, f.sinceMs]), [['feed:state-edge-block', NOW - HOUR]], 'only markers within 2 h');
+  assert.match(fromMarker.findings[0]!.text, /hydrate of run 7/);
+  const forbidden = { ok: false as const, message: 'GET /v1/budget: HTTP 403', status: 403, body: '{"error":"forbidden"}' };
+  assert.deepEqual(evaluateStateEdgeBlock({ stateBudget: forbidden, stateShadow: shadow([marker(HOUR, 'forbidden')]) }, NOW), { findings: [], unjudged: [], notes: [] });
+  assert.deepEqual(evaluateStateEdgeBlock({ stateBudget: { ok: false, message: 'no token' }, stateShadow: { ok: false, message: 'x' } as never }, NOW).unjudged, ['feed:state-edge-block']);
+});
+
+test('main: a block page on the budget read is feed:state-edge-block, not a budget watcher or a quota', async () => {
+  const c = clock();
+  const page = readFileSync(new URL('./fixtures/cf-block-page.html', import.meta.url), 'utf8');
+  const w = world([['https://feed-state.theshelter.app/v1/budget', () => new Response(page, { status: 403, headers: { 'content-type': 'text/html' } })]]);
+  const written: Record<string, string> = {};
+  assert.equal(await main({ readFile: switchesOff, argv: ['--findings', 'f.json'], env: ENV, fetchImpl: w.fetchImpl, now: c.now, sleep: c.sleep, log: () => {}, writeFile: (p, d) => void (written[p] = d) }), 0);
+  const doc = JSON.parse(written['f.json']!);
+  assert.deepEqual(doc.findings.map((f: Finding) => [f.key, f.severity]), [['feed:state-edge-block', 'P1']]);
+  assert.deepEqual(doc.unjudged, ['feed:state-budget']);
 });
 
 test('feed:repo-growth: a sample a day kept as a series; MB a day since the newest sample 6 days old, over the phase\'s 11 is P3', () => {

@@ -76,5 +76,6 @@ grep -qiF -- "$FEED_STATE_CF_EMAIL" <<<"$who" || die "wrangler is not logged in 
 msg="main $(git rev-parse --short=10 HEAD)"
 echo "state/deploy.sh: deploying $label ($host) from $msg"
 "$wrangler" deploy -c wrangler.toml --env "$env_flag" --message "$msg"
-echo "state/deploy.sh: deployed $label from $msg. Verify (state/README.md \"Verify\"): an unauthenticated call must answer 401 from the Worker:"
-echo "  curl -sS -o /dev/null -w '%{http_code}\\n' -X POST https://$host/v1/cas:batchGet"
+echo "state/deploy.sh: deployed $label from $msg. Verify (state/README.md \"Verify\"): a made-up token must answer 401 from the Worker"
+echo "(without one the zone's rule answers 403; with its network clause on, so does every call from outside GitHub's network):"
+echo "  curl -sS -o /dev/null -w '%{http_code}\\n' -X POST -H 'Authorization: Bearer ey.x.y' https://$host/v1/cas:batchGet"

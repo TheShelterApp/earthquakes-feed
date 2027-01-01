@@ -2122,7 +2122,8 @@ for ever (the Releases). Until phase 3, git kept every 5-minute version for ever
 - The coupling to the shared request cap: when the account reaches 100,000 requests a day (Error 1027 until 00:00
   UTC), the store refuses with it. In phase 3a that is a `feed:state-shadow` row. From phase 3b the feed stops until
   then; the 30-minute freshness contract is broken, and `feed:freshness` fires. `feed:state-quota` (P1) names the
-  cause: health's own budget read, or a job's state step, met a 1027 or a platform 429.
+  cause: health's own budget read, or a job's state step, met a 1027 or a platform 429. A security rule of the zone
+  that refuses the store's calls (state/README.md "Edge rules") is `feed:state-edge-block` (P1).
 
 **Outage budget (from phase 3b).** A store outage stops the feed: aggregate fails closed at its hydrate, Pages goes
 stale, and `feed:freshness` fires at 30 minutes. No data is lost for about 48 hours: the sources' live query windows

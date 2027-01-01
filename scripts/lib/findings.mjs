@@ -548,6 +548,15 @@ export const RULES = Object.freeze({
     board: 'feed', class: 'capacity', severity: 'P1', key: 'feed:state-quota', check: 'gh-capacity',
     limits: { holdMs: 2 * HOUR },
   }),
+  'feed:state-edge-block': rule('feed:state-edge-block', {
+    title: 'state store blocked by a zone security rule',
+    // Cloudflare's block page in front of the state Worker (scripts/lib/edge-block.mjs), seen by health's own GET
+    // /v1/budget or by a job (a state-shadow marker step whose error_kind is `edge-block`) in the last `holdMs`. The
+    // zone rules admit the Worker's routes and, once switched on, only GitHub's hosted runner network
+    // (state/README.md "Edge rules"): a change on GitHub's side shows here within one health run.
+    board: 'feed', class: 'config', severity: 'P1', key: 'feed:state-edge-block', check: 'gh-feed',
+    limits: { holdMs: 2 * HOUR },
+  }),
   'feed:repo-growth': rule('feed:repo-growth', {
     title: 'repository growth over budget',
     // The repository's `size` (feed:repo-size's reading) sampled about once a day (the artifact repo-size-samples the
@@ -615,11 +624,22 @@ export const RULES = Object.freeze({
   }),
   'platform:cf-usage': rule('platform:cf-usage', {
     title: 'Cloudflare account usage',
-    // Only with the CF_ANALYTICS_TOKEN secret (unset today). Workers requests and D1 rows written against the Workers
-    // Free daily caps: P1 at 95 % actual; P2 at 80 % actual or 100 % projected from 02:00 UTC; P4 from 70 % (the band
-    // that keeps an open entry open); absent below 70 % or on a new UTC day.
+    // Only with the CF_ANALYTICS_TOKEN secret (unset today). Every free limit of the account (scripts/lib/cf-usage.mjs):
+    // Workers requests, D1 rows written and read, Durable Object requests and rows written, KV reads and writes (a UTC
+    // day), R2 Class A and Class B operations (month to date) and R2 storage. P1 at 95 % actual; P2 at 80 % actual or
+    // 100 % projected (a day from 02:00 UTC, a month from its second day); P4 from 70 % (the band that keeps an open
+    // entry open); absent below 70 % or on a new UTC day. The two feed-state Workers' requests alone have a line in
+    // requests (about 2,400 a day is their normal), and the platform's quota breaker (its public status file) is a
+    // member `breaker`: stage 2 or R2 closed P1, stage 1 or R2 writes high P2. Caps: Workers Free and the R2 free tier.
     board: 'platform', class: 'capacity', severity: 'P2', key: 'platform:cf-usage', check: { P1: 'gh-deliver', P2: 'gh-capacity' },
-    limits: { p1ActualShare: 0.95, p2ActualShare: 0.8, p2ProjectedShare: 1, resolveShare: 0.7, projectFromMs: 2 * HOUR, caps: { workersRequests: 100_000, d1RowsWritten: 100_000 } },
+    limits: {
+      p1ActualShare: 0.95, p2ActualShare: 0.8, p2ProjectedShare: 1, resolveShare: 0.7, projectFromMs: 2 * HOUR, projectFromMonthMs: DAY,
+      feedStateP2Requests: 10_000, feedStateP1Requests: 25_000,
+      caps: {
+        workersRequests: 100_000, d1RowsWritten: 100_000, d1RowsRead: 5_000_000, doRequests: 100_000, doRowsWritten: 100_000,
+        kvReads: 100_000, kvWrites: 1_000, r2ClassA: 1_000_000, r2ClassB: 10_000_000, r2Storage: 10_000_000_000,
+      },
+    },
   }),
   'platform:cf-token-expiry': rule('platform:cf-token-expiry', {
     title: 'Cloudflare token expiring',

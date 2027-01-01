@@ -3,10 +3,10 @@
     "viewer": {
       "accounts": [
         {
-          "workers": [
+          "workersInvocationsAdaptive": [
             {
               "sum": {
-                "requests": 79000
+                "requests": 76600
               },
               "dimensions": {
                 "scriptName": "shelter-api-prod"
@@ -19,12 +19,21 @@
               "dimensions": {
                 "scriptName": "earthquakes-feed-heartbeat"
               }
-            }
-          ],
-          "d1": [
+            },
             {
               "sum": {
-                "rowsWritten": 60000
+                "requests": 2400
+              },
+              "dimensions": {
+                "scriptName": "earthquakes-feed-state"
+              }
+            }
+          ],
+          "d1AnalyticsAdaptiveGroups": [
+            {
+              "sum": {
+                "rowsWritten": 60000,
+                "rowsRead": 40000
               },
               "dimensions": {
                 "databaseId": "00000000-0000-4000-8000-000000000001"
@@ -32,10 +41,73 @@
             },
             {
               "sum": {
-                "rowsWritten": 25000
+                "rowsWritten": 25000,
+                "rowsRead": 40000
               },
               "dimensions": {
                 "databaseId": "00000000-0000-4000-8000-000000000002"
+              }
+            }
+          ],
+          "durableObjectsInvocationsAdaptiveGroups": [
+            {
+              "sum": {
+                "requests": 4100
+              }
+            }
+          ],
+          "durableObjectsPeriodicGroups": [
+            {
+              "sum": {
+                "rowsWritten": 3000
+              }
+            }
+          ],
+          "kvOperationsAdaptiveGroups": [
+            {
+              "sum": {
+                "requests": 5200
+              },
+              "dimensions": {
+                "actionType": "read"
+              }
+            },
+            {
+              "sum": {
+                "requests": 40
+              },
+              "dimensions": {
+                "actionType": "write"
+              }
+            }
+          ],
+          "r2OperationsAdaptiveGroups": [
+            {
+              "sum": {
+                "requests": 120000
+              },
+              "dimensions": {
+                "actionType": "GetObject"
+              }
+            },
+            {
+              "sum": {
+                "requests": 9000
+              },
+              "dimensions": {
+                "actionType": "PutObject"
+              }
+            }
+          ],
+          "r2StorageAdaptiveGroups": [
+            {
+              "max": {
+                "payloadSize": 400000000,
+                "metadataSize": 200000
+              },
+              "dimensions": {
+                "bucketName": "bucket-one",
+                "datetime": "2026-10-21T11:00:00Z"
               }
             }
           ]

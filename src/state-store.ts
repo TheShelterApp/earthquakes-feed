@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
+import { isEdgeBlock } from '../scripts/lib/edge-block.mjs';
 import { logLine } from './actions-log.js';
 
 /**
@@ -52,7 +53,9 @@ import { logLine } from './actions-log.js';
  *   copy in its isolate, colo cache or bucket); retried after at most KEYS_UNAVAILABLE_WAIT_MS whatever Retry-After says
  *   (that isolate fetches again within seconds, and the next attempt may reach another isolate), inside the deadline.
  *   A Cloudflare error 1027 (the account's daily Workers requests are used up) is kind `quota`, never retried (it
- *   lasts until 00:00 UTC); a platform 429 that outlives the retries is kind `quota` too (feed:state-quota).
+ *   lasts until 00:00 UTC); a platform 429 that outlives the retries is kind `quota` too (feed:state-quota). A 403
+ *   that is Cloudflare's block page, not the Worker's JSON, is kind `edge-block`, never retried: a security rule of the
+ *   zone refused the request (feed:state-edge-block; state/README.md "Edge rules").
  *
  * Protocol 2 (storage phase 4.0; additive, nothing in the production pipeline calls it yet): CAS refs, one per writer
  * lane (main, main-shadow, first-solutions, history), and their reflog. Every ref call sends x-feed-state-protocol 2;
@@ -222,7 +225,7 @@ export interface StateBackend {
   budget(): Promise<StateBudget | null>;
 }
 
-export type StateErrorKind = 'config' | 'auth' | 'forbidden' | 'protocol' | 'budget' | 'quota' | 'refused' | 'conflict' | 'integrity' | 'missing' | 'transport' | 'client';
+export type StateErrorKind = 'config' | 'auth' | 'forbidden' | 'edge-block' | 'protocol' | 'budget' | 'quota' | 'refused' | 'conflict' | 'integrity' | 'missing' | 'transport' | 'client';
 
 /** A store failure. `retryable` only for transport-class failures (the client has already retried those). */
 export class StateStoreError extends Error {
@@ -1149,6 +1152,10 @@ export class WorkerBackend implements StateBackend, StateRefs {
         if (isQuota1027(text)) {
           this.log(`state ${route}: HTTP ${res.status} error 1027 in ${Date.now() - t0} ms (attempt ${attempt}, request ${rid})`);
           throw new StateStoreError(`${route}: HTTP ${res.status}: Cloudflare error 1027, the account's daily Workers requests are used up until 00:00 UTC (feed:state-quota)`, 'quota', res.status);
+        }
+        if (isEdgeBlock(res.status, text)) {
+          this.log(`state ${route}: HTTP ${res.status} Cloudflare block page in ${Date.now() - t0} ms (attempt ${attempt}, request ${rid})`);
+          throw new StateStoreError(`${route}: HTTP ${res.status}: a Cloudflare block page, not the store's answer: a security rule of the zone refused the request before it reached the Worker (feed:state-edge-block; state/README.md "Edge rules")`, 'edge-block', res.status);
         }
         this.log(`state ${route}: HTTP ${res.status}${err ? ` (${err})` : ''} in ${Date.now() - t0} ms (attempt ${attempt}, request ${rid})`);
         const what = `${route}: HTTP ${res.status}${err ? ` ${err}` : ''}`;

@@ -210,3 +210,44 @@ test('aggregate run: of two KOERI quakes of one second, the one an https source 
     }
   }
 });
+
+test('aggregate run: a revision of a joined KOERI row is applied when a far row shares its id, wherever that is listed', async () => {
+  for (const farFirst of [false, true]) {
+    const w = world(['emsc', 'koeri']);
+    try {
+      const at = recent();
+      const near = (ml: number): string => koeriRow(at, 39.3, 29, ml);
+      const far = koeriRow(at, 41, 29, 5.0);
+      const answers = (rows: string[]) => ({ 'seismicportal.eu': emscAnswer(at), 'koeri.boun.edu.tr': `<pre>\n${rows.join('\n')}\n</pre>` });
+      const koeri = (): (number | null)[][] => w.lines().filter((l) => l.provider === 'koeri').map((l) => [l.lat, l.mag]);
+      await w.run(answers([near(3.0)]));
+
+      // The last listed of the two is tried first: a far row there is held (cleartext_held) before the revision is
+      // applied; listed before the revision it is not tried (duplicate_ids).
+      const counts = farFirst ? [0, 1] : [1, 0];
+      const both = farFirst ? [far, near(3.4)] : [near(3.4), far];
+      const first = await w.run(answers(both));
+      assert.deepEqual([first.status.cleartext_held, first.status.duplicate_ids], counts);
+      assert.deepEqual(koeri(), [[39.3, 3], [39.3, 3.4]]);
+      const [lines, days] = [w.lines(), w.days()];
+      const second = await w.run(answers(both));
+      assert.deepEqual([second.status.cleartext_held, second.status.duplicate_ids, second.status.new_observations], [...counts, 0]);
+      assert.deepEqual(w.lines(), lines);
+      assert.deepEqual(w.days(), days);
+
+      // After a held row the next one in the same order is tried, and one row is applied.
+      const three = await w.run(answers([near(3.6), near(3.8), far]));
+      assert.deepEqual([three.status.cleartext_held, three.status.duplicate_ids], [1, 1]);
+      assert.deepEqual(koeri(), [[39.3, 3], [39.3, 3.4], [39.3, 3.8]]);
+
+      // Every row of the id held: none counts as a duplicate, and nothing is written.
+      const stored = w.days();
+      const none = await w.run(answers([far, koeriRow(at, 42, 29, 5.0)]));
+      assert.deepEqual([none.status.cleartext_held, none.status.duplicate_ids], [2, 0]);
+      assert.equal(koeri().length, 3);
+      assert.deepEqual(w.days(), stored);
+    } finally {
+      w.remove();
+    }
+  }
+});

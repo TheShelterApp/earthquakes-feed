@@ -1570,10 +1570,13 @@ request like any other error; the other sources go on.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
 - **One row per id** ([`src/row-cap.ts`](src/row-cap.ts)): when one answer lists an id more than once inside the hot
   window, one of those rows is ingested: a row with a place before one without, then the one with the newest update
-  stamp, or, with equal stamps or none, the last in ingest order (origin time, then the answer's order). A plain http
-  source's row is chosen among those that an event of an https source takes (*Sources asked over plain http*). The
-  others count in `duplicate_ids` and a warning names the source and ids. A sweep's answer holds one row per id
-  already, over all its pages.
+  stamp, or, with equal stamps or none, the last in ingest order (origin time, then the answer's order). The others
+  count in `duplicate_ids` and a warning names the source and ids. A sweep's answer holds one row per id already, over
+  all its pages. A plain http source's row is chosen among those that an event of an https source takes (*Sources asked
+  over plain http*): a row of the id that no such event takes counts in `cleartext_held`; of the others, the first one
+  in the order above is applied, and when its event holds it (the revision would leave the https rows behind) the next
+  one is tried. A row held this way counts in `cleartext_held` too, and a row not tried because another of its id came
+  first counts in `duplicate_ids`.
 - **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
   time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
   has one (30 for SSN, whose RSS lists its last 15 items). The rest count in `row_cap`: they withdraw nothing and do not

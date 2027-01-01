@@ -2,7 +2,7 @@ import type { LogLimit } from './budget.js';
 import { CLEARTEXT_PROVIDERS } from './config.js';
 import type { Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
-import { oneRowPerId, type DedupedRows } from './row-cap.js';
+import { idOf, keeping, oneRowPerId, type DedupedRows } from './row-cap.js';
 import type { RawObs } from './types.js';
 
 /**
@@ -29,16 +29,18 @@ export interface CleartextJoins {
    *  behind (IngestResult.moveHeld). */
   held: Record<string, number>;
   heldTotal: number;
-  /** One row per id among the reports that have such an event (row-cap.ts oneRowPerId): a report no event takes never
-   *  displaces one that has one. */
+  /** One row per id among the reports that have such an event, and what was left out for it. The rows of an id are
+   *  tried in the order of row-cap.ts oneRowPerId until the event takes one: a row it holds counts in `held`, a row not
+   *  tried because another of its id came first counts here. So a row the event holds never displaces one it takes. */
   once: DedupedRows;
 }
 
 /**
  * Applies the reports of plain http sources, in the order given, to the events https sources report
  * (Resolver.joinHttpsEvent), one log line per change. `admit` (the day budget, budget.ts DayBudget.admit) chooses among
- * the ones that have such an event, so a held report takes no share of its source's budget; `limit` is the source's limit
- * on log lines, as for any report.
+ * the ones that have such an event, so a held report takes no share of its source's budget; a further row of an id,
+ * tried when the event holds the first, is weighed by the Resolver's own budget check alone. `limit` is the source's
+ * limit on log lines, as for any report.
  */
 export function joinCleartextRows(
   resolver: Resolver,
@@ -58,23 +60,33 @@ export function joinCleartextRows(
     if (resolver.findsHttpsEvent(raw)) placed.push(raw);
     else hold(raw);
   }
-  const once = oneRowPerId(placed);
-  for (const raw of opts.admit ? opts.admit(once.rows) : once.rows) {
+  /** False when the events hold the report back; true when it is applied or a limit of its source leaves it out. */
+  const join = (raw: RawObs): boolean => {
     const kind = resolver.reportKind(raw);
-    if (opts.limit?.holds(raw, kind)) continue;
+    if (opts.limit?.holds(raw, kind)) return true;
     const linesBefore = log.lines.length;
     const r = resolver.joinHttpsEvent(raw, ingestTime);
-    // An earlier report of this run took the event's place for its source (two ids of one source are two quakes).
-    if (!r) {
-      hold(raw);
-      continue;
-    }
-    if (r.moveHeld) {
-      hold(raw);
-      continue;
-    }
+    // null: an earlier report of this run took the event's place for its source (two ids of one source are two quakes).
+    if (!r || r.moveHeld) return false;
     log.recordIngest(raw, r);
     opts.limit?.countRevision(raw, kind, log.lines.length - linesBefore);
+    return true;
+  };
+  const once = oneRowPerId(placed);
+  const preferred = new Map(once.rows.map((r) => [idOf(r), r]));
+  const tried = new Set(once.rows);
+  for (const admitted of opts.admit ? opts.admit(once.rows) : once.rows) {
+    const id = idOf(admitted);
+    // `row` is the one of `placed`; the day budget may have given `admitted` as a copy of it without its fields.
+    let row = preferred.get(id)!;
+    let raw: RawObs | undefined = admitted;
+    let others: RawObs[] | undefined;
+    while (raw && !join(raw)) {
+      hold(raw);
+      others = (others ?? placed.filter((r) => idOf(r) === id)).filter((r) => r !== row);
+      raw = oneRowPerId(others).rows[0];
+      if (raw) tried.add((row = raw));
+    }
   }
-  return { held, heldTotal, once };
+  return { held, heldTotal, once: keeping(placed, (r) => tried.has(r)) };
 }

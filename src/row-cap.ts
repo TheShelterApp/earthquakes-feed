@@ -50,9 +50,11 @@ export interface DedupedRows {
   repeated: string[];
 }
 
-const idOf = (r: RawObs): string => `${r.provider}:${r.providerEventId}`;
+/** What makes two rows of an answer one report: the source and its id. */
+export const idOf = (r: RawObs): string => `${r.provider}:${r.providerEventId}`;
 
-function keeping(answer: readonly RawObs[], keep: (r: RawObs) => boolean): DedupedRows {
+/** The rows of `answer` that `keep` takes, and what the others were: their number per source and their ids. */
+export function keeping(answer: readonly RawObs[], keep: (r: RawObs) => boolean): DedupedRows {
   const rows: RawObs[] = [];
   const byProvider: Record<string, number> = {};
   const repeated = new Set<string>();

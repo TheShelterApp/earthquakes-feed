@@ -54,6 +54,15 @@
 // gaps of 2-4.5h. The 2026-07-31 12:02-12:30 Cloudflare Pages outage (522 on /pages/assets/
 // upload, 5 red derive runs, Pages copy 33 min stale — past the 30-min contract) fell entirely
 // inside the 11:01 -> 13:09 gap, so nothing was ever reported.
+//
+// After an aggregate dispatch the Worker also looks whether the feed's own runs still finish (releaseHeldGroups below).
+// The writer and health workflows take turns in repository-wide concurrency groups, which GitHub matches by name over
+// every run of the repository, pull requests included; this Worker is outside those groups. While dispatched aggregate
+// runs have not finished for 20 minutes, or health runs for 45, it cancels the unfinished pull request runs that come
+// from other repositories, at most 10 a tick. It never cancels a run of this repository, and while both finish on time it
+// lists and cancels nothing. A pull request run cancelled this way can be run again. GH_PAT's Actions: write covers it.
+import { trustedRun } from '../../scripts/lib/trusted-runs.mjs';
+
 const REPO = 'TheShelterApp/earthquakes-feed';
 
 /** The daily dispatches: [UTC hour, minute, workflow]. Their minutes are used by nothing hourly. */
@@ -93,6 +102,13 @@ export function inputsFor(workflow) {
 // AbortController + clearTimeout, not AbortSignal.timeout: a pending timer would keep the invocation open.
 const DISPATCH_TIMEOUT_MS = 10_000;
 
+const headers = (env) => ({
+  authorization: `Bearer ${env.GH_PAT}`,
+  accept: 'application/vnd.github+json',
+  'x-github-api-version': '2022-11-28',
+  'user-agent': 'earthquakes-feed-heartbeat',
+});
+
 async function dispatch(env, workflow) {
   const inputs = inputsFor(workflow);
   const abort = new AbortController();
@@ -100,19 +116,131 @@ async function dispatch(env, workflow) {
   try {
     const res = await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/${workflow}/dispatches`, {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${env.GH_PAT}`,
-        accept: 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
-        'user-agent': 'earthquakes-feed-heartbeat',
-        'content-type': 'application/json',
-      },
+      headers: { ...headers(env), 'content-type': 'application/json' },
       body: JSON.stringify(inputs ? { ref: 'main', inputs } : { ref: 'main' }),
       signal: abort.signal,
     });
     if (!res.ok) throw new Error(`GitHub ${res.status} ${(await res.text()).slice(0, 200)}`);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** The feed's own runs count as held when runs were dispatched and none has finished for this many minutes. */
+export const HELD_AFTER_MINUTES = Object.freeze({ 'aggregate.yml': 20, 'health.yml': 45 });
+/**
+ * How a run ends that had its turn in its group. Not `cancelled`: a pending health run is cancelled when a newer one
+ * joins its group, so while the group is held a cancelled run ends every 15 minutes. A failed run had its turn.
+ */
+const HAD_ITS_TURN = Object.freeze(['success', 'failure', 'timed_out']);
+/** Completed runs read per workflow and event, the newest: more than the health runs of 45 minutes. */
+const FINISHED_READ = 5;
+/** The unfinished states (scripts/writer-queue.mjs OPEN_RUN_STATUSES), the runs that may hold a group first. */
+export const UNFINISHED_STATUSES = Object.freeze(['in_progress', 'queued', 'pending', 'waiting', 'requested']);
+/** The events that start a pull request's own copy of the workflows. */
+export const PULL_REQUEST_EVENTS = Object.freeze(['pull_request', 'pull_request_review', 'pull_request_review_comment']);
+/** Unfinished runs read per state and event. Small pages: a run is about 14 KB of JSON, and the Workers free plan gives
+ *  an activation 10 ms of CPU time. */
+const UNFINISHED_READ = 20;
+/** Runs cancelled per tick at most. */
+export const MAX_CANCELS = 10;
+/** For all of releaseHeldGroups. What it did not reach, the next aggregate tick does. */
+const RELEASE_TIMEOUT_MS = 10_000;
+
+/** The runs of a listing (GET /repos/{repo}/actions/…). */
+async function listRuns(env, path, signal) {
+  const res = await fetch(`https://api.github.com/repos/${REPO}/actions/${path}`, { headers: headers(env), signal });
+  if (!res.ok) throw new Error(`GitHub ${res.status} for ${path}: ${(await res.text()).slice(0, 200)}`);
+  const body = await res.json();
+  if (!Array.isArray(body?.workflow_runs)) throw new Error(`no runs list for ${path}`);
+  return body.workflow_runs;
+}
+
+/** The newest runs of `workflow` on main that `event` started. */
+async function ownRuns(env, workflow, event, query, signal) {
+  const runs = await listRuns(env, `workflows/${workflow}/runs?branch=main&event=${event}${query}`, signal);
+  return runs.filter((run) => trustedRun(run, [workflow]));
+}
+
+/** When one of `runs` last ended after its turn (epoch ms), or -Infinity. */
+function lastFinished(runs) {
+  const ends = runs.filter((run) => HAD_ITS_TURN.includes(run.conclusion)).map((run) => Date.parse(run.updated_at));
+  return Math.max(-Infinity, ...ends.filter(Number.isFinite));
+}
+
+/**
+ * Whether the runs of `workflow` are held: null when they are not, else a few words for the log. Not held: a run
+ * finished in the last `minutes` (a dispatched one, or one of the workflow's own cron), or fewer than two were dispatched
+ * in that time (the workflow is disabled, or this Worker was down and has just dispatched the first), so none waits yet.
+ */
+async function heldFor(env, workflow, minutes, nowMs, signal) {
+  const sinceMs = nowMs - minutes * 60_000;
+  const completed = `&status=completed&per_page=${FINISHED_READ}`;
+  const dispatched = lastFinished(await ownRuns(env, workflow, 'workflow_dispatch', completed, signal));
+  if (dispatched > sinceMs) return null;
+  const [byCron, newest] = await Promise.all([
+    ownRuns(env, workflow, 'schedule', completed, signal),
+    ownRuns(env, workflow, 'workflow_dispatch', '&per_page=2', signal),
+  ]);
+  const last = Math.max(dispatched, lastFinished(byCron));
+  if (last > sinceMs || newest.filter((run) => Date.parse(run.created_at) > sinceMs).length < 2) return null;
+  return `${workflow} ${last === -Infinity ? 'has no finished run listed' : `last finished ${Math.floor((nowMs - last) / 60_000)} min ago`}`;
+}
+
+/** Whether a run is a pull request's from another repository. A deleted fork is listed as null; a run that does not say
+ *  where it comes from is left alone. */
+function fromOtherRepository(run) {
+  if (!PULL_REQUEST_EVENTS.includes(run?.event) || !Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.repository?.id)) return false;
+  if (run.head_repository === null) return true;
+  return Number.isSafeInteger(run.head_repository?.id) && run.head_repository.id !== run.repository.id;
+}
+
+/** Cancel one run and log the outcome. A refusal is not retried: the next aggregate tick lists the run again. */
+async function cancelRun(env, run, signal) {
+  // Only numbers and the event: a branch or a workflow name is the pull request's text.
+  const what = `run ${run.id} (${run.event} from ${run.head_repository ? `repository ${run.head_repository.id}` : 'a deleted repository'})`;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${REPO}/actions/runs/${run.id}/cancel`, { method: 'POST', headers: headers(env), signal });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`GitHub ${res.status} ${text.slice(0, 200)}`);
+    console.log(`cancel ${what}`);
+  } catch (err) {
+    console.error(`cancel failed ${what}: ${err}`);
+  }
+}
+
+/**
+ * While the feed's own runs are held (HELD_AFTER_MINUTES), cancel the unfinished pull request runs of other
+ * repositories, the running ones first, then the oldest, at most MAX_CANCELS. Never throws: a failure is one log line,
+ * and nothing is cancelled when the feed's own runs could not be read. At most 32 requests with the tick's dispatch (the
+ * Workers free plan allows 50 per activation).
+ */
+export async function releaseHeldGroups(env, nowMs) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), RELEASE_TIMEOUT_MS);
+  try {
+    const held = (
+      await Promise.all(Object.entries(HELD_AFTER_MINUTES).map(([workflow, minutes]) => heldFor(env, workflow, minutes, nowMs, abort.signal)))
+    ).filter((line) => line !== null);
+    if (held.length === 0) return;
+    const seen = new Set();
+    for (const status of UNFINISHED_STATUSES) {
+      const listed = await Promise.all(
+        PULL_REQUEST_EVENTS.map((event) => listRuns(env, `runs?event=${event}&status=${status}&per_page=${UNFINISHED_READ}`, abort.signal)),
+      );
+      const runs = new Map(listed.flat().filter((run) => fromOtherRepository(run) && !seen.has(run.id)).map((run) => [run.id, run]));
+      const next = [...runs.values()].sort((a, b) => a.id - b.id).slice(0, MAX_CANCELS - seen.size);
+      for (const run of next) seen.add(run.id);
+      await Promise.all(next.map((run) => cancelRun(env, run, abort.signal)));
+      if (seen.size >= MAX_CANCELS) break;
+    }
+    console.log(`held: ${held.join(', ')}; ${seen.size} pull request run(s) of other repositories to cancel`);
+  } catch (err) {
+    console.error(`release failed: ${err}`);
+  } finally {
+    clearTimeout(timer);
+    // The listings still open after another one failed.
+    abort.abort();
   }
 }
 
@@ -131,6 +259,9 @@ export const LEDGER_NAME = 'dispatch-ledger';
  *
  * If the ledger itself cannot be reached the Worker dispatches anyway (fail open): the feed's freshness must not depend
  * on the ledger, and the worst case is the pre-ledger behaviour (a duplicate dispatch while Cloudflare duplicates).
+ *
+ * An aggregate activation then runs releaseHeldGroups: after its dispatch was sent and logged, so it can neither delay
+ * nor fail it.
  */
 export async function tick(scheduledTime, env) {
   const at = new Date(scheduledTime);
@@ -164,6 +295,8 @@ export async function tick(scheduledTime, env) {
     throw err;
   }
   console.log(`dispatch ${what}`);
+  // The time now, not the scheduled one: a late activation would judge the runs by an old clock.
+  if (workflow === 'aggregate.yml') await releaseHeldGroups(env, Date.now());
 }
 
 export default {

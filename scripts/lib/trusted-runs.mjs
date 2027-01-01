@@ -6,7 +6,9 @@
 //
 // Used by scripts/feed-health.mjs (the walks' and the state store's markers, the repository-size samples),
 // src/state-gc.ts and src/state-backup.ts (the backup marker), src/first-solutions-collect.ts (an earlier run's output),
-// scripts/writer-queue.mjs (which open runs are writers) and scripts/health-liveness.mjs (health.yml's runs and its own).
+// scripts/writer-queue.mjs (which open runs are writers), scripts/health-liveness.mjs (health.yml's runs and its own) and
+// the heartbeat Worker (heartbeat/src/worker.js: when an aggregate and a health run last finished; bundled into it, so a
+// change to trustedRun reaches it with its next deploy).
 //
 // Dependency-free (Node >= 22); the caller brings the GitHub reader. Types: trusted-runs.d.mts.
 

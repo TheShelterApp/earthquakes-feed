@@ -2316,15 +2316,17 @@ export class Resolver {
   }
 
   /** FEED-5: withdraw every preliminary row (preliminary.ts `isPreliminary`, Mexico's SSN) whose reviewed solution is
-   *  in the map: a live row of the same provider, another id, origin within 60 s and position within 150 km. Same path
+   *  known: a live row or one of `reports` (the run's answers, not applied yet), of the same provider under another id,
+   *  origin within 60 s and position within 150 km. aggregate calls it before the reports of plain http sources join
+   *  (src/cleartext.ts), since an event that still holds the preliminary row takes no other id of its source. Same path
    *  as an upstream delete (the event is tombstoned when no row is left, else re-derives its solution and runs the merge
    *  pass). Only events at or after `floorMs` (the first day the manifest does not call frozen), so a frozen day never
    *  changes. Idempotent; deterministic order (event time, feed id, then row), so the log lines replay through
    *  tombstoneProvider. Each entry's `raw` is the withdrawn row as a report, `by` the superseding id. */
-  withdrawSupersededPreliminaries(floorMs: number, ingestTime: string): { raw: RawObs; result: IngestResult; by: string }[] {
+  withdrawSupersededPreliminaries(floorMs: number, ingestTime: string, reports: readonly RawObs[] = []): { raw: RawObs; result: IngestResult; by: string }[] {
     const out: { raw: RawObs; result: IngestResult; by: string }[] = [];
     const live = [...this.eventMap.values()].filter((n) => n.state === 'live');
-    const finals = finalsIndex(live.flatMap((n) => n.provenance));
+    const finals = finalsIndex<ProvenanceRow | RawObs>([...live.flatMap((n) => n.provenance), ...reports]);
     if (!finals.length) return out;
     const nodes = live
       .filter((n) => n.eventTimeMs >= floorMs && n.provenance.some(isPreliminary))
@@ -2333,11 +2335,12 @@ export class Resolver {
       const rows = node.provenance.filter(isPreliminary).sort((a, b) => (a.nativeId < b.nativeId ? -1 : a.nativeId > b.nativeId ? 1 : 0));
       for (const row of rows) {
         if (node.state !== 'live') break;
-        const final = supersedingFinal(row, finals);
+        // A reviewed report under the row's own id is a revision of it.
+        const final = supersedingFinal(row, finals.filter((f) => nativeIdOf(f) !== row.nativeId));
         if (!final) continue;
         const idx = node.provenance.indexOf(row);
         if (idx < 0) continue;
-        out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime), by: final.nativeId });
+        out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime), by: nativeIdOf(final) });
       }
     }
     return out;

@@ -15,6 +15,7 @@ import { CLEARTEXT_ONLY_REASON, HELD_REASON, Resolver } from '../src/dedup.js';
 import { emptyGeneration, writeGeneration } from '../src/event-map-store.js';
 import { type FeedSideResult, runFeedSideSteps } from '../src/heal.js';
 import { LogBuffer } from '../src/oplog.js';
+import { PRELIMINARY_SUPERSEDED_REASON, finalsIndex, isPreliminary, supersedingFinal } from '../src/preliminary.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
 import { byIngestOrder } from '../src/quality.js';
 import { capRows, maxRowsOf } from '../src/row-cap.js';
@@ -49,7 +50,7 @@ interface Run {
 }
 
 /** Live runs over one event map, five minutes apart, in aggregate's order: the https sources' reports, the revision sweep,
- *  the deletes, the plain http sources' reports, the feed-side steps. */
+ *  the deletes, the superseded preliminary rows, the plain http sources' reports, the feed-side steps. */
 class Feed {
   readonly map = new Map<string, EventNode>();
   private seq = 0;
@@ -60,13 +61,16 @@ class Feed {
     const ingestTime = iso(this.at);
     const r = new Resolver(this.map, prio, cfg, this.at, LIVE_RESOLVER_OPTIONS);
     const log = new LogBuffer(this.seq, ingestTime);
-    const { https, cleartext } = splitCleartext(capRows(rows, cfg).rows);
+    const answered = capRows(rows, cfg).rows;
+    const finals = finalsIndex([...answered, ...live(this.map).flatMap((n) => n.provenance)]);
+    const { https, cleartext } = splitCleartext(answered.filter((x) => !(isPreliminary(x) && supersedingFinal(x, finals))));
     for (const raw of https.sort(byIngestOrder)) log.recordIngest(raw, r.ingest(raw, ingestTime));
     const sweep = revisionSweep(r, log, more.sweep ?? [], {}, ingestTime, undefined, this.at);
     for (const raw of more.deletes ?? []) {
       const t = r.tombstoneProvider(raw, ingestTime);
       if (t?.changed) log.record(raw, t, 'tombstone');
     }
+    for (const w of r.withdrawSupersededPreliminaries(0, ingestTime, cleartext)) log.record(w.raw, w.result, 'tombstone', PRELIMINARY_SUPERSEDED_REASON);
     const joins = joinCleartextRows(r, log, cleartext.sort(byIngestOrder), ingestTime);
     const dir = mkdtempSync(join(tmpdir(), 'efd-cleartext-'));
     try {
@@ -228,6 +232,47 @@ test('a plain http row does not lift the hold of a regional agency’s solution 
   }
 });
 
+/** SSN's preliminary solution of a quake EMSC reports too, and the reviewed one that replaces it under another id. */
+const emscChiapas = obs('emsc', 'e1', { lat: 15.02, lon: -93.01, mag: 4.5 });
+const preliminary = obs('mexico', 'ssn-p', { status: 'automatic', lat: 15.05, lon: -93.05, mag: 4.4, fields: { title: 'Preliminar: M 4.4, 85 km al SUROESTE de MAPASTEPEC, CHIS' } });
+const reviewed = obs('mexico', 'ssn-f', { eventTimeMs: AT - 4_000, lat: 15, lon: -93, mag: 4.4, fields: { title: '4.4, 88 km al SUROESTE de MAPASTEPEC, CHIS' } });
+const opsOf = (run: Run): unknown[] => run.lines.map((l) => [l.op, `${l.provider}:${l.provider_event_id}`, l.reason]);
+const superseded = ['tombstone', 'mexico:ssn-p', PRELIMINARY_SUPERSEDED_REASON];
+
+test('SSN’s reviewed solution takes the place of its preliminary one in an https source’s event', () => {
+  const feed = new Feed();
+  feed.run([emscChiapas, preliminary]);
+  assert.deepEqual(live(feed.map).map(idsOf), ['emsc:e1 mexico:ssn-p'], 'setup');
+  const second = feed.run([emscChiapas, reviewed]);
+  assert.deepEqual([opsOf(second), second.held], [[superseded, ['observe', 'mexico:ssn-f', undefined]], 0]);
+  assert.deepEqual(live(feed.map).map((n) => [idsOf(n), n.chosenProvider, n.mag]), [['emsc:e1 mexico:ssn-f', 'emsc', 4.5]]);
+  // The same answer again, and one that still lists the preliminary item.
+  for (const rows of [[emscChiapas, reviewed], [emscChiapas, preliminary, reviewed]]) {
+    const again = feed.run(rows);
+    assert.deepEqual([again.lines.length, again.held, live(feed.map).map(idsOf)], [0, 0, ['emsc:e1 mexico:ssn-f']]);
+  }
+});
+
+test('SSN’s preliminary row leaves its event when the event does not take the reviewed solution, which is held', () => {
+  const feed = new Feed();
+  // 111 km from the preliminary position, and farther from EMSC's than one quake of this size may be.
+  const far = { ...reviewed, lat: 14.05 };
+  feed.run([emscChiapas, preliminary]);
+  const second = feed.run([emscChiapas, far]);
+  assert.deepEqual([opsOf(second), second.held], [[superseded], 1]);
+  assert.deepEqual(live(feed.map).map(idsOf), ['emsc:e1']);
+  const third = feed.run([emscChiapas, far]);
+  assert.deepEqual([third.lines.length, third.held, live(feed.map).map(idsOf)], [0, 1, ['emsc:e1']]);
+});
+
+test('a reviewed solution under the preliminary row’s own id revises the row', () => {
+  const feed = new Feed();
+  feed.run([emscChiapas, preliminary]);
+  const second = feed.run([emscChiapas, { ...reviewed, providerEventId: 'ssn-p' }]);
+  assert.deepEqual(second.lines.map((l) => [l.op, `${l.provider}:${l.provider_event_id}`]), [['observe', 'mexico:ssn-p']]);
+  assert.deepEqual(live(feed.map).map(idsOf), ['emsc:e1 mexico:ssn-p']);
+});
+
 test('events stored before with plain http rows alone leave the live set, beside another event too; other stored ones get an https row', () => {
   // Magnitudes too far apart to be one quake at this distance, so the two stand side by side.
   const feed = storedBefore([
@@ -313,24 +358,19 @@ test('onboarding and backfill skip a plain http source whatever the registry say
 const koeriLine = (ms: number, lat: string, lon: string, ml: string): string =>
   `${iso(ms).slice(0, 10).replace(/-/g, '.')} ${iso(ms).slice(11, 19)}  ${lat.padEnd(7)}   ${lon.padEnd(7)}       16.1      -.-  ${ml}  -.-   ${'TEST'.padEnd(50)}REVISE01`;
 
-test('aggregate runs: a lone KOERI report leaves no event and no log line; one an https source confirms is stored as a second row', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'efd-cleartext-run-'));
-  try {
-    const data = join(root, 'data');
-    mkdirSync(dataPaths(data).indexDir, { recursive: true });
-    writeFileSync(dataPaths(data).head, '{"seq":0,"ingest_time":""}\n');
-    writeFileSync(dataPaths(data).watermarks, '{}\n');
-    writeGeneration(data, emptyGeneration());
-    writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: [cfg.get('usgs'), cfg.get('koeri')] }));
-    const time = Math.floor((Date.now() - 3 * 60 * MIN) / 1000) * 1000;
-    const feature = {
-      type: 'Feature', id: 'us1', geometry: { type: 'Point', coordinates: [29, 39.3, 10] },
-      properties: { mag: 4.2, magType: 'mb', place: 'Simav', time, updated: time + MIN, status: 'automatic', net: 'us', code: '1', ids: ',us1,', type: 'earthquake' },
-    };
-    const page = `<pre>\n${koeriLine(time, '39.3000', '29.0000', '4.4')}\n${koeriLine(time - 30_000, '61.2500', '-150.00', '-.-')}\n${koeriLine(time, '41.0000', '29.0000', '7.8')}\n</pre>`;
-    // The late event is in the revision sweep's answer only, 30 s and 28 km from KOERI's second line.
-    const late = { ...feature, id: 'ak9', geometry: { type: 'Point', coordinates: [-150, 61, 10] }, properties: { ...feature.properties, status: 'reviewed', net: 'ak', code: '9', ids: ',ak9,' } };
-    const run = async (live: unknown[], sweep: unknown[]): Promise<Record<string, unknown> & { providers: Record<string, Record<string, unknown>> }> => {
+type Status = Record<string, unknown> & { providers: Record<string, Record<string, unknown>> };
+
+/** An empty data folder on which aggregate itself runs, with stubbed answers: USGS's live list and revision sweep, and
+ *  the one page of the plain http source. */
+function aggregateFeed(root: string, cleartextProvider: string) {
+  const data = join(root, 'data');
+  mkdirSync(dataPaths(data).indexDir, { recursive: true });
+  writeFileSync(dataPaths(data).head, '{"seq":0,"ingest_time":""}\n');
+  writeFileSync(dataPaths(data).watermarks, '{}\n');
+  writeGeneration(data, emptyGeneration());
+  writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: [cfg.get('usgs'), cfg.get(cleartextProvider)] }));
+  return {
+    async run(page: string, live: unknown[], sweep: unknown[] = []): Promise<Status> {
       writeFileSync(
         join(root, 'answer.mjs'),
         `const geo = (f) => new Response(JSON.stringify({ type: 'FeatureCollection', features: f }));
@@ -345,19 +385,59 @@ globalThis.fetch = async (u) => {
       delete env['FEED_RECOVER'];
       delete env['RUN_INGEST_TIME'];
       await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(join(root, 'answer.mjs')).href, 'src/aggregate.ts'], { cwd: here('..'), env });
-      return JSON.parse(readFileSync(dataPaths(data).status, 'utf8')) as Awaited<ReturnType<typeof run>>;
-    };
-    const events = (): EventNode[] => live(loadEventMap(data, { sinceDays: 10, nowMs: Date.now() }));
-    const logFiles = (): string[] => (existsSync(dataPaths(data).observationsDir) ? readdirSync(dataPaths(data).observationsDir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ndjson')) : []);
+      return JSON.parse(readFileSync(dataPaths(data).status, 'utf8')) as Status;
+    },
+    events: (): EventNode[] => live(loadEventMap(data, { sinceDays: 10, nowMs: Date.now() })),
+    logFiles: (): string[] => (existsSync(dataPaths(data).observationsDir) ? readdirSync(dataPaths(data).observationsDir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ndjson')) : []),
+  };
+}
 
-    const first = await run([], []);
+const usgsFeature = (time: number, lon: number, lat: number) => ({
+  type: 'Feature', id: 'us1', geometry: { type: 'Point', coordinates: [lon, lat, 10] },
+  properties: { mag: 4.2, magType: 'mb', place: 'test', time, updated: time + MIN, status: 'automatic', net: 'us', code: '1', ids: ',us1,', type: 'earthquake' },
+});
+
+test('aggregate runs: a lone KOERI report leaves no event and no log line; one an https source confirms is stored as a second row', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-cleartext-run-'));
+  try {
+    const feed = aggregateFeed(root, 'koeri');
+    const time = Math.floor((Date.now() - 3 * 60 * MIN) / 1000) * 1000;
+    const feature = usgsFeature(time, 29, 39.3);
+    const page = `<pre>\n${koeriLine(time, '39.3000', '29.0000', '4.4')}\n${koeriLine(time - 30_000, '61.2500', '-150.00', '-.-')}\n${koeriLine(time, '41.0000', '29.0000', '7.8')}\n</pre>`;
+    // The late event is in the revision sweep's answer only, 30 s and 28 km from KOERI's second line.
+    const late = { ...feature, id: 'ak9', geometry: { type: 'Point', coordinates: [-150, 61, 10] }, properties: { ...feature.properties, status: 'reviewed', net: 'ak', code: '9', ids: ',ak9,' } };
+
+    const first = await feed.run(page, []);
     assert.deepEqual([first['cleartext_held'], first.providers['koeri']!['cleartext_held'], first['new_observations'], first['head_seq'], first['budget_dropped']], [3, 3, 0, 0, 0]);
-    assert.deepEqual([events().length, logFiles()], [0, []]);
+    assert.deepEqual([feed.events().length, feed.logFiles()], [0, []]);
     assert.ok(!(first['degraded'] as string[]).includes('koeri'), 'a held report is no fault of the source');
 
-    const second = await run([feature], [late]);
+    const second = await feed.run(page, [feature], [late]);
     assert.deepEqual([second['cleartext_held'], second['late_minted'], second['late_withheld'], second['cleartext_retracted']], [2, 1, 0, undefined]);
-    assert.deepEqual(events().map((n) => [n.chosenProvider, n.mag, n.provenance.length]).sort(), [['usgs', 4.2, 1], ['usgs', 4.2, 2]]);
+    assert.deepEqual(feed.events().map((n) => [n.chosenProvider, n.mag, n.provenance.length]).sort(), [['usgs', 4.2, 1], ['usgs', 4.2, 2]]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('aggregate runs: SSN’s reviewed item takes the place of its preliminary one in the event, and the next run writes nothing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-cleartext-ssn-'));
+  try {
+    const feed = aggregateFeed(root, 'mexico');
+    const time = Math.floor((Date.now() - 3 * 60 * MIN) / 1000) * 1000;
+    const item = (title: string, ms: number, lat: number, lon: number): string =>
+      `<rss><item><title>${title}</title><description>Fecha:${iso(ms - 6 * 60 * MIN).slice(0, 19).replace('T', ' ')} Profundidad: 10 km</description><geo:lat>${lat}</geo:lat><geo:long>${lon}</geo:long></item></rss>`;
+    const feature = usgsFeature(time, -93.01, 15.02);
+    const titles = (): unknown[] => feed.events().map((n) => [n.chosenProvider, ...n.provenance.filter((r) => r.provider === 'mexico').map((r) => r.fields['title'])]);
+
+    await feed.run(item('Preliminar: M 4.3, 85 km al SUROESTE de MAPASTEPEC, CHIS', time, 15.05, -93.05), [feature]);
+    assert.deepEqual(titles(), [['usgs', 'Preliminar: M 4.3, 85 km al SUROESTE de MAPASTEPEC, CHIS']]);
+    const final = item('4.3, 88 km al SUROESTE de MAPASTEPEC, CHIS', time - 4_000, 15, -93);
+    const second = await feed.run(final, [feature]);
+    assert.deepEqual([second['preliminary_superseded'], second['cleartext_held'], second['new_observations']], [1, 0, 2]);
+    assert.deepEqual(titles(), [['usgs', '4.3, 88 km al SUROESTE de MAPASTEPEC, CHIS']]);
+    const third = await feed.run(final, [feature]);
+    assert.deepEqual([third['preliminary_superseded'], third['cleartext_held'], third['new_observations']], [0, 0, 0]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

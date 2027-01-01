@@ -12,10 +12,10 @@ import { haversineKm } from './geo.js';
  * 3 to 111 km away (preliminary positions are rough, two decimals), none in the same feed event; 4 with no reviewed
  * item within 3 minutes.
  *
- * A preliminary row is superseded by a reviewed row of the same provider whose origin is within 60 s and position
- * within 150 km: it is withdrawn from its event (op:tombstone with PRELIMINARY_SUPERSEDED_REASON; the event is
- * tombstoned when no row is left), and a preliminary report that arrives when its reviewed one is known is not
- * ingested at all, so the pair cannot flip back and forth.
+ * A preliminary row is superseded by a reviewed solution of the same provider, in the event map or in the run's answer,
+ * whose origin is within 60 s and position within 150 km: it is withdrawn from its event (op:tombstone with
+ * PRELIMINARY_SUPERSEDED_REASON; the event is tombstoned when no row is left), and a preliminary report that arrives when
+ * its reviewed one is known is not ingested at all, so the pair cannot flip back and forth.
  */
 export const PRELIMINARY_PROVIDERS: ReadonlySet<string> = new Set(['mexico']);
 export const PRELIMINARY_SUPERSEDE_MS = 60_000;

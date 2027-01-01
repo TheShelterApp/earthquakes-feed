@@ -278,6 +278,14 @@ async function main(): Promise<void> {
       comcatTwinsWithdrawn++;
     }
   }
+  // FEED-5: preliminary rows whose reviewed solution is in the map or in this run's answer leave their events
+  // (op:tombstone with a reason), on days the manifest does not call frozen. Before the reports below join: an event that
+  // still holds the preliminary row would not take the reviewed report, another id of the same source.
+  const preliminarySuperseded = resolver.withdrawSupersededPreliminaries(correctionFloor(nowMs).floorMs, ingestTime, cleartext);
+  for (const w of preliminarySuperseded) {
+    log.record(w.raw, w.result, 'tombstone', PRELIMINARY_SUPERSEDED_REASON);
+    logLine(`  preliminary superseded ${w.raw.provider}:${w.raw.providerEventId} by ${w.by} (${w.result.node.state === 'tombstoned' ? 'event tombstoned' : `event ${w.result.node.feedId} keeps ${w.result.node.provenance.length} row(s)`})`);
+  }
   // The plain http sources' reports: each joins an event an https source reports, or is held (status `cleartext_held`).
   const joined = { droppedBy: {} as Record<string, number>, trimmed: 0 };
   const joins = joinCleartextRows(resolver, log, cleartext.sort(byIngestOrder), ingestTime, {
@@ -295,13 +303,6 @@ async function main(): Promise<void> {
   if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day or for the day's log: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
   if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
   if (logLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${logLimit.heldTotal} revisions of sources over their limit on revisions: ${JSON.stringify(logLimit.held)}`, 'Revision limit'));
-  // FEED-5: preliminary rows whose reviewed solution is now in the map leave their events (op:tombstone with a reason),
-  // on days the manifest does not call frozen.
-  const preliminarySuperseded = resolver.withdrawSupersededPreliminaries(correctionFloor(nowMs).floorMs, ingestTime);
-  for (const w of preliminarySuperseded) {
-    log.record(w.raw, w.result, 'tombstone', PRELIMINARY_SUPERSEDED_REASON);
-    logLine(`  preliminary superseded ${w.raw.provider}:${w.raw.providerEventId} by ${w.by} (${w.result.node.state === 'tombstoned' ? 'event tombstoned' : `event ${w.result.node.feedId} keeps ${w.result.node.provenance.length} row(s)`})`);
-  }
   for (const r of preliminarySkipped) logLine(`  preliminary skipped ${r.provider}:${r.providerEventId} (its reviewed solution is known)`);
 
   // Rolling-file ids that vanished (PF-5b, log only; src/absence.ts).

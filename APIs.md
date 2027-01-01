@@ -1005,10 +1005,11 @@ their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in 
 [`src/cleartext.ts`](src/cleartext.ts)):
 
 - **They mint no event.** A run applies their reports last, after the other sources' reports, the sweeps and the
-  withdrawals. One that an event of an https source takes, by the same identity rules as any report, joins it. EMSC's own
-  copy of an SSN or KOERI solution arrives over https and counts. Any other is held: nothing is stored or logged, and it
-  is looked at again when the source lists it again (KOERI lists its last 500 events, four to five days; SSN 15, about
-  half a day). So no event exists, no cell counts as a swarm and no other source's report is withheld because of them.
+  withdrawals (SSN's superseded preliminary rows among them, *Mexico (SSN)*). One that an event of an https source
+  takes, by the same identity rules as any report, joins it. EMSC's own copy of an SSN or KOERI solution arrives over
+  https and counts. Any other is held: nothing is stored or logged, and it is looked at again when the source lists it
+  again (KOERI lists its last 500 events, four to five days; SSN 15, about half a day). So no event exists, no cell
+  counts as a swarm and no other source's report is withheld because of them.
 - **They represent no event** that holds an https source's row, whatever status they give: the event's time, place and
   magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
   fill from them when no other row has one.
@@ -1022,10 +1023,10 @@ The first run with the rule withdraws the events of the hot window that only the
 representative of the events they represented (`rederived`). Older days, the archives and the history stay as published:
 offline rebuilds keep the former order (`IdentityRules.cleartextAddsOnly` is aggregate's alone).
 
-Measured by replaying the observation log of 2026-12-08 to 2027-01-01 in half-hour steps with and without the rule, over
-the events of 2026-12-13 to 12-28 (16 days, 17,945 live events without it): 953 events only SSN or KOERI report are no
+Measured by replaying the observation log of 2026-12-04 to 2027-01-01 in half-hour steps with and without the rule, over
+the events of 2026-12-13 to 12-28 (16 days, 17,978 live events without it): 953 events only SSN or KOERI report are no
 longer live (about 60 a day; of those whose report joins no other event 646 are below M2, 228 M2 to 3, 43 M3 to 4, 11 M4 to
-5 and 3 larger), and 1,030 events they represented have another agency's solution, in the median 3.4 km and 0.1 magnitude
+5 and 3 larger), and 1,030 events they represented have another agency's solution, in the median 3.5 km and 0.1 magnitude
 from theirs (nine in ten within 7.6 km and 0.3). All three events of M5 and more have another agency's event of M5.0 to
 5.3 within 113 km and 14 s. Of the 25 of M3.5 and more, 21 have another agency's event within 60 s and 200 km, and four
 (M3.5 to M4.5, all SSN's) have none. An event's place decides which grid cell it counts in, so near the swarm limit of 50
@@ -3152,10 +3153,12 @@ a magnitude (the title was read for a leading number). Since 2026-10-04 (FEED-5)
 
 - a preliminary item keeps its magnitude and place and is published with `status: automatic`; its `fields.title` is
   SSN's title, read up to 512 characters (*What a source may answer*);
-- once a reviewed SSN solution with an origin within 60 s and a position within 150 km is in the feed, the preliminary
-  row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays published,
-  non-live, for 48 h), on days the manifest does not call frozen; a preliminary item that arrives when its reviewed one
-  is already known is not ingested, so the pair never flips back;
+- once SSN lists a reviewed solution with an origin within 60 s and a position within 150 km, or one is in the feed, the
+  preliminary row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays
+  published, non-live, for 48 h), on days the manifest does not call frozen. Since 2027-01 this comes before the run
+  joins SSN's reports, so the reviewed solution can take the preliminary one's place in the same run; when no event of
+  an https source takes it, it is held and the preliminary row leaves all the same. A preliminary item that arrives when
+  its reviewed one is already known is not ingested, so the pair never flips back;
 - the first run after the change withdrew the 6 preliminary rows then in the unfrozen days (dry run on a copy of
   origin/data); older ones stay in the frozen days as they were.
 

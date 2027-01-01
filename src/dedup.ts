@@ -67,6 +67,7 @@ import { ISC_PROVIDER } from './fdsn.js';
 import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { finalsIndex, isPreliminary, supersedingFinal } from './preliminary.js';
 import { isCoordinateless } from './quality.js';
+import { AliasMap, FoldedInto } from './resolver-index.js';
 import { rowLicense } from './row-license.js';
 import type { DayBudget } from './budget.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
@@ -268,6 +269,21 @@ export interface MergeRecord {
   reason: string;
 }
 
+/** The folds of one ingest or one pass, in order, with the record of each loser kept beside them (repointRetired). */
+class Folds {
+  readonly list: MergeRecord[] = [];
+  private readonly byLoser = new Map<EventNode, MergeRecord>();
+
+  add(m: MergeRecord): void {
+    this.list.push(m);
+    this.byLoser.set(m.loser, m);
+  }
+
+  of(loser: EventNode): MergeRecord | undefined {
+    return this.byLoser.get(loser);
+  }
+}
+
 export interface IngestResult {
   /** The node the report lives in — after any merge this is the final survivor. */
   node: EventNode;
@@ -305,7 +321,9 @@ export type LateSweepOutcome =
   | { kind: 'skipped' };
 
 export class Resolver {
-  private readonly alias = new Map<string, string>();
+  private readonly alias = new AliasMap();
+  /** The superseded events each event took over (repointRetired). */
+  private readonly foldedInto: FoldedInto;
   private readonly geo = new Map<string, Set<string>>();
   private readonly hotFloor: number;
   /** The time stored update stamps are judged at (stampOf). */
@@ -404,6 +422,7 @@ export class Resolver {
     // appended nothing, no change-log line either). Folds happen only on aggregate's logged
     // path; a duplicate those paths leave heals on its next logged revision (hot window only).
     this.mergePass = opts.merge ?? true;
+    this.foldedInto = new FoldedInto(eventMap.values());
     for (const node of eventMap.values()) {
       if (node.state === 'live') {
         this.alias.set(`${node.chosenProvider}:${node.provenance.find((r) => r.chosen)?.nativeId ?? ''}`, node.feedId);
@@ -2078,6 +2097,7 @@ export class Resolver {
         return { node, changed: false, revision: 0, merges: [], overBudget: true };
       }
       this.eventMap.set(fid, node);
+      this.foldedInto.minted(fid);
       this.budget?.update(node);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
       if (comcatKey && !this.alias.has(comcatKey)) this.alias.set(comcatKey, fid);
@@ -2153,6 +2173,7 @@ export class Resolver {
     const unhidden = node.state !== 'live';
     if (unhidden) {
       node.state = 'live';
+      if (node.supersededBy) this.foldedInto.delete(node.supersededBy, node.feedId);
       delete node.supersededBy;
     }
 
@@ -2165,9 +2186,9 @@ export class Resolver {
       node.revision += 1;
       node.lastIngestTime = ingestTime;
       if (!fold) return { node, changed: true, revision: node.revision, merges: [] };
-      const merges: MergeRecord[] = [];
+      const merges = new Folds();
       const survivor = this.mergeAround(this.foldComcatTwins(node, ingestTime, merges), ingestTime, merges);
-      return { node: survivor, changed: true, revision: survivor.revision, merges };
+      return { node: survivor, changed: true, revision: survivor.revision, merges: merges.list };
     }
     // A revision of a row that represents nothing: the event is unchanged, the row is not (rowOnly).
     return { node, changed: false, revision: node.revision, merges: [], ...(rowRevised ? { rowOnly: true } : {}) };
@@ -2413,7 +2434,7 @@ export class Resolver {
    *  another id of the same ComCat event (comcatSibling: a ComCat row of one lists the other's ComCat id in `ids`), both
    *  inside the hot window. `hotOnly` (the heal): every fold needs both events inside the hot window. Bounded like
    *  mergeAround; off when merge=false. */
-  private foldComcatTwins(node: EventNode, ingestTime: string, merges: MergeRecord[], hotOnly = false): EventNode {
+  private foldComcatTwins(node: EventNode, ingestTime: string, merges: Folds, hotOnly = false): EventNode {
     if (!this.mergePass) return node;
     let cur = node;
     for (let round = 0; round < MERGE_MAX_ROUNDS && cur.state === 'live'; round++) {
@@ -2689,9 +2710,9 @@ export class Resolver {
     }
     this.reposition(node);
     if (!fold) return { node, changed: true, revision: node.revision, merges: [] };
-    const merges: MergeRecord[] = [];
+    const merges = new Folds();
     const survivor = this.mergeAround(node, ingestTime, merges);
-    return { node: survivor, changed: true, revision: survivor.revision, merges };
+    return { node: survivor, changed: true, revision: survivor.revision, merges: merges.list };
   }
 
   // --- op:merge — post-revision re-evaluation (design §8.6) ---
@@ -3013,7 +3034,7 @@ export class Resolver {
    *  duplicate minted from scattered preliminary solutions is ever healed — and only while
    *  the node is inside the hot window (HOT_WINDOW_DAYS of event time, mergeableNeighbours):
    *  a duplicate whose next revision comes later stays two ids. Off when merge=false. */
-  private mergeAround(node: EventNode, ingestTime: string, merges: MergeRecord[]): EventNode {
+  private mergeAround(node: EventNode, ingestTime: string, merges: Folds): EventNode {
     if (!this.mergePass) return node;
     let cur = node;
     for (let round = 0; round < MERGE_MAX_ROUNDS && cur.state === 'live'; round++) {
@@ -3057,24 +3078,24 @@ export class Resolver {
    *  before PF-5d, when nothing linked the two ids and a dense cell (The Geysers) joins only on a shared id. One
    *  `merges` list for the pass, like heal. A no-op when merge=false. */
   foldExactIdTwins(ingestTime: string): { merges: MergeRecord[]; survivors: EventNode[] } {
-    const merges: MergeRecord[] = [];
-    if (!this.mergePass) return { merges, survivors: [] };
+    const merges = new Folds();
+    if (!this.mergePass) return { merges: merges.list, survivors: [] };
     const byTimeThenId = (a: EventNode, b: EventNode): number =>
       a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0);
     const nodes = [...this.eventMap.values()]
       .filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && n.provenance.some((r) => COMCAT_ID_PROVIDERS.has(r.provider)))
       .sort(byTimeThenId);
     for (const node of nodes) if (node.state === 'live') this.foldComcatTwins(node, ingestTime, merges);
-    const survivors = [...new Set(merges.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
-    return { merges, survivors };
+    const survivors = [...new Set(merges.list.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
+    return { merges: merges.list, survivors };
   }
 
   /** mergeAround over the nodes `pick` returns, in event-time order (then feed id), in passes until one folds
    *  nothing: a node visited before its mutual partner formed (that partner was still paired with a better match)
    *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. */
   private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
-    const merges: MergeRecord[] = [];
-    if (!this.mergePass) return { merges, survivors: [], capped: false, stoppedAt: null };
+    const merges = new Folds();
+    if (!this.mergePass) return { merges: merges.list, survivors: [], capped: false, stoppedAt: null };
     const deadline = limit ? limit.now() + limit.ms : Infinity;
     const after = limit?.after ? { id: limit.after.feed_id, ms: Date.parse(limit.after.event_time) } : null;
     const byTimeThenId = (a: EventNode, b: EventNode): number =>
@@ -3088,9 +3109,9 @@ export class Resolver {
     let stoppedAt: HealPosition | null = null;
     let last: HealPosition | null = limit?.after ?? null;
     for (let pass = 0; pass < HEAL_MAX_PASSES && !capped; pass++) {
-      const before = merges.length;
+      const before = merges.list.length;
       for (const node of ordered(pick())) {
-        if (merges.length >= maxFolds) {
+        if (merges.list.length >= maxFolds) {
           capped = true;
           break;
         }
@@ -3104,10 +3125,10 @@ export class Resolver {
         }
         if (node.state === 'live') this.mergeAround(this.foldComcatTwins(node, ingestTime, merges, true), ingestTime, merges);
       }
-      if (merges.length === before) break;
+      if (merges.list.length === before) break;
     }
-    const survivors = [...new Set(merges.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
-    return { merges, survivors, capped, stoppedAt };
+    const survivors = [...new Set(merges.list.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
+    return { merges: merges.list, survivors, capped, stoppedAt };
   }
 
   /** Survivor = most providers → higher status → richer chosen solution → lower priority
@@ -3140,7 +3161,7 @@ export class Resolver {
    *  state 'superseded', supersededBy, out of the spatial index. Both revisions bump, so a
    *  consumer keyed on (id, revision) sees both changes. The survivor's first-seen facts
    *  become the earlier of the two — the feed learned of this event when it saw either id. */
-  private mergeNodes(x: EventNode, y: EventNode, reason: string, ingestTime: string, merges: MergeRecord[]): EventNode {
+  private mergeNodes(x: EventNode, y: EventNode, reason: string, ingestTime: string, merges: Folds): EventNode {
     const [survivor, loser] = this.survivorFirst(x, y);
     const frozen = loser.provenance.map((r) => ({ ...r }));
     for (const r of loser.provenance) {
@@ -3158,7 +3179,7 @@ export class Resolver {
     }
     this.settleStrays(survivor);
     for (const k of loser.aliases) if (!survivor.aliases.includes(k)) survivor.aliases.push(k);
-    for (const [k, v] of this.alias) if (v === loser.feedId) this.alias.set(k, survivor.feedId);
+    this.alias.repoint(loser.feedId, survivor.feedId);
     if (loser.firstIngestTime < survivor.firstIngestTime) survivor.firstIngestTime = loser.firstIngestTime;
     if (loser.firstSeenSeq >= 0 && (survivor.firstSeenSeq < 0 || loser.firstSeenSeq < survivor.firstSeenSeq)) {
       survivor.firstSeenSeq = loser.firstSeenSeq;
@@ -3171,10 +3192,11 @@ export class Resolver {
     loser.provenance = frozen;
     loser.state = 'superseded';
     loser.supersededBy = survivor.feedId;
+    this.foldedInto.add(survivor.feedId, loser.feedId);
     loser.revision += 1;
     loser.lastIngestTime = ingestTime;
     this.budget?.update(loser);
-    merges.push({ survivor, loser, reason });
+    merges.add({ survivor, loser, reason });
     this.repointRetired(loser, survivor, ingestTime, merges);
     return survivor;
   }
@@ -3184,11 +3206,13 @@ export class Resolver {
    *  survivor: one retired in this same ingest just has its pending op:merge re-aimed (no
    *  second revision); one retired in an earlier run moves a revision and gets its own
    *  op:merge line, so its partition line and the change-log say where it went. */
-  private repointRetired(retired: EventNode, survivor: EventNode, ingestTime: string, merges: MergeRecord[]): void {
-    for (const n of this.eventMap.values()) {
-      if (n.state !== 'superseded' || n.supersededBy !== retired.feedId) continue;
+  private repointRetired(retired: EventNode, survivor: EventNode, ingestTime: string, merges: Folds): void {
+    for (const id of this.foldedInto.of(retired.feedId)) {
+      const n = this.eventMap.get(id)!;
+      this.foldedInto.delete(retired.feedId, id);
+      this.foldedInto.add(survivor.feedId, id);
       n.supersededBy = survivor.feedId;
-      const pending = merges.find((m) => m.loser === n);
+      const pending = merges.of(n);
       if (pending) {
         pending.survivor = survivor;
         pending.reason += `; then ${retired.feedId} folded into ${survivor.feedId}`;
@@ -3196,7 +3220,7 @@ export class Resolver {
       }
       n.revision += 1;
       n.lastIngestTime = ingestTime;
-      merges.push({ survivor, loser: n, reason: `re-point: ${retired.feedId} folded into ${survivor.feedId}` });
+      merges.add({ survivor, loser: n, reason: `re-point: ${retired.feedId} folded into ${survivor.feedId}` });
     }
   }
 }

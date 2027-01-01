@@ -175,7 +175,7 @@ test('the file: kept in key order, gone when empty, and what is not a report in 
   }
 });
 
-test('aggregate runs: a withheld report is kept in the file, and added by the run that moves its neighbour away unless the source deletes it', async () => {
+test('aggregate runs: a withheld report is kept in the file, and added by the run that moves its neighbour away unless the source deletes it; the status counts marked rows and refused joins', async () => {
   const root = mkdtempSync(join(tmpdir(), 'efd-withheld-run-'));
   try {
     const paths = dataPaths(join(root, 'data'));
@@ -183,18 +183,19 @@ test('aggregate runs: a withheld report is kept in the file, and added by the ru
     writeFileSync(paths.head, '{"seq":0,"ingest_time":""}\n');
     writeFileSync(paths.watermarks, '{}\n');
     writeGeneration(join(root, 'data'), emptyGeneration());
-    writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: [cfg.get('usgs'), cfg.get('emsc')] }));
+    writeFileSync(join(root, 'registry.json'), JSON.stringify({ providers: [cfg.get('usgs'), cfg.get('emsc'), cfg.get('scedc')] }));
     const time = Date.now() - 3 * 3600_000;
     const feature = (id: string, lat: number, over: object) => ({
       type: 'Feature', id, geometry: { type: 'Point', coordinates: [3, lat, 10] }, properties: { mag: 4, place: 'test', type: 'earthquake', ...over },
     });
-    const run = async (emscLat: number, sweep: unknown[], deleted: unknown[] = []): Promise<Record<string, unknown>> => {
+    const run = async (emscLat: number, sweep: unknown[], deleted: unknown[] = [], scedc = ''): Promise<Record<string, unknown>> => {
       const emsc = [feature('e1', emscLat, { time: iso(time), lastupdate: iso(time + 60_000), unid: 'e1', auth: 'INGV' })];
       writeFileSync(
         join(root, 'answer.mjs'),
         `const geo = (f) => new Response(JSON.stringify({ type: 'FeatureCollection', features: f }));
 globalThis.fetch = async (u) => {
   const url = String(u);
+  if (url.includes('scedc')) return url.includes('updatedafter') || !${JSON.stringify(scedc)} ? new Response(null, { status: 204 }) : new Response(${JSON.stringify(scedc)});
   if (url.includes('includedeleted')) return geo(url.includes('usgs.gov') ? ${JSON.stringify(deleted)} : []);
   if (url.includes('updatedafter')) return geo(url.includes('usgs.gov') ? ${JSON.stringify(sweep)} : []);
   return geo(url.includes('usgs.gov') ? [] : ${JSON.stringify(emsc)});
@@ -217,6 +218,14 @@ globalThis.fetch = async (u) => {
     const second = feature('us8', north(40) + 3, { time: time + 20_000, updated: time + 3600_000, status: 'reviewed', net: 'us', code: '8', ids: ',us8,' });
     assert.deepEqual(of(await run(48, [second])), [1, 1, 0, true]);
     assert.deepEqual(of(await run(51, [], [{ ...second, properties: { ...second.properties, status: 'deleted' } }])), [0, 0, 0, false]);
+
+    const counts = (s: Record<string, unknown>): unknown[] => [s['rows_strayed'], s['id_joins_refused']];
+    const beside = feature('us7', 51, { time, updated: time + 3600_000, status: 'reviewed', net: 'us', code: '7', ids: ',us7,' });
+    assert.deepEqual(counts(await run(51, [beside])), [undefined, undefined], 'left out at zero');
+    assert.deepEqual(counts(await run(54, [])), [1, undefined], 'EMSC’s revision leaves ComCat’s row behind');
+    const far = feature('ci123', 20, { time, updated: time + 3600_000, status: 'reviewed', net: 'ci', code: '123', ids: ',ci123,' });
+    const text = `#EventID | Time | Latitude | Longitude | Depth/km | Author | Catalog | Contributor | ContributorID | MagType | Magnitude | MagAuthor | EventLocationName\n123|${iso(time)}|34|-118|10|CI|SCEDC|CI|123|ml|4|CI|test\n`;
+    assert.deepEqual(counts(await run(54, [far], [], text)), [undefined, 1], 'the id names a ComCat event too far off');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

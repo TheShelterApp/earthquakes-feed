@@ -1940,7 +1940,9 @@ export class Resolver {
     const row = node.provenance[idx];
     if (!row || Resolver.solutionEqual(row, corrected)) return null;
     if (row.eventTimeMs !== corrected.eventTimeMs || row.lat !== corrected.lat || row.lon !== corrected.lon || row.depth !== corrected.depth) return null;
-    node.provenance[idx] = this.makeRow(corrected);
+    // Our own re-read: the row stays marked, and read over plain http, as it was.
+    node.provenance[idx] = { ...this.makeRow(corrected), ...(row.stray ? { stray: true as const } : {}), ...(row.cleartext ? { cleartext: true as const } : {}) };
+    this.settleStrays(node);
     this.reposition(node);
     node.revision += 1;
     node.lastIngestTime = ingestTime;

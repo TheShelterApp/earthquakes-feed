@@ -65,6 +65,23 @@ test('the rule is aggregate’s alone: the offline builders’ Resolver ranks, m
   feed.run([obs('ga', 'g1', { status: 'reviewed', mag: 1, lat: 42 })]);
   assert.equal(feed.event.chosenProvider, 'ga');
   assert.ok(feed.event.provenance.every((r) => !('stray' in r) && !('cleartext' in r)));
+  // An id joins at any distance.
+  const reports = [alaska('aka2026x'), comcat('aka2026x', ['aka2026x'], { lat: 51.5 - 2000 / KM_PER_DEG })];
+  for (const order of [reports, [...reports].reverse()]) {
+    const joined = new Feed({});
+    for (const raw of order) {
+      joined.run([raw]);
+      assert.equal(joined.last.claimsRefused.size, 0);
+    }
+    assert.equal(idsOf(joined.event), 'aec:aka2026x usgs:aka2026x');
+  }
+  // So do two events fold by an id ComCat lists later.
+  const at = { lat: 51.5 - 2000 / KM_PER_DEG };
+  const folded = new Feed({});
+  folded.run([alaska('aka2026x'), comcat('us7000x', ['us7000x'], at)]);
+  assert.equal(live(folded.map).length, 2);
+  folded.run([comcat('us7000x', ['us7000x', 'aka2026x'], at)]);
+  assert.deepEqual([idsOf(folded.event), folded.last.claimsRefused.size], ['aec:aka2026x usgs:us7000x', 0]);
 });
 
 test('a reviewed row without a magnitude, or far below it, does not represent the event beside a higher-priority source’s', () => {
@@ -75,6 +92,24 @@ test('a reviewed row without a magnitude, or far below it, does not represent th
     assert.equal(feed.event.chosenProvider, 'ga', 'the status leads among rows that agree');
     feed.run([obs('ga', 'g1', { status: 'reviewed', mag })]);
     assert.deepEqual([idsOf(feed.event), feed.event.chosenProvider, feed.event.mag], ['ga:g1 usgs:us1', 'usgs', 4], `M${mag}`);
+  }
+});
+
+test('the magnitudes alone decide it: more than one unit from a higher-priority source’s, with no row marked', () => {
+  const auto = { status: 'automatic' };
+  const reviewed = { status: 'reviewed' };
+  const at = { lat: 45, lon: -100 };
+  const ci = obs('usgs', 'ci123', { ...auto, ...at, mag: 3, knownAliasIds: ['usgs:ci123'], fields: { ids: ',ci123,', net: 'ci', code: '123' } });
+  for (const [label, runs, chosen, mag] of [
+    ['ComCat’s revision', [obs('usgs', 'us1', auto), obs('ga', 'g1', reviewed), obs('usgs', 'us1', { ...auto, mag: 6.5 })], 'usgs', 6.5],
+    ['a first report', [obs('usgs', 'us1', { ...auto, mag: 4.5 }), obs('ga', 'g1', { ...reviewed, mag: 5.6 })], 'usgs', 4.5],
+    ['exactly one unit', [obs('usgs', 'us1', { ...auto, mag: 4.5 }), obs('ga', 'g1', { ...reviewed, mag: 5.5 })], 'ga', 5.5],
+    ['a report joined by its id', [ci, obs('scedc', '123', { ...reviewed, ...at, mag: 6.8 })], 'usgs', 3],
+    ['no magnitude to compare with', [obs('usgs', 'us1', { ...auto, mag: null }), obs('ga', 'g1', reviewed)], 'ga', 4],
+  ] as const) {
+    const feed = new Feed();
+    for (const raw of runs) feed.run([raw]);
+    assert.deepEqual([feed.event.provenance.length, straysOf(feed.event), feed.event.chosenProvider, feed.event.mag], [2, '', chosen, mag], label);
   }
 });
 
@@ -479,6 +514,30 @@ test('a row read over plain http only adds to its event until its source reports
   const resolver = new Resolver(feed.map, prio, cfg, NOW, LIVE_RESOLVER_OPTIONS);
   const joined = resolver.joinHttpsEvent(obs('koeri', 'k1', { lat: 20 }), iso(NOW))!;
   assert.equal(rowOf(joined.node, 'koeri').cleartext, true, 'a row stored now says so');
+});
+
+test('a one-time correction that fills a stored row keeps its marks, and lifts the first once the rows match', () => {
+  const ga = { status: 'reviewed', lat: 45 };
+  const start = (over: Partial<RawObs>): Feed => {
+    const feed = new Feed();
+    feed.run([obs('usgs', 'us1', { status: 'automatic' }), obs('ga', 'g1', { status: 'reviewed' })]);
+    feed.run([obs('ga', 'g1', { status: 'reviewed', ...over })]);
+    assert.deepEqual([straysOf(feed.event), feed.event.chosenProvider], ['ga', 'usgs']);
+    return feed;
+  };
+  const feed = start(ga);
+  assert.equal(feed.last.fillReport(obs('ga', 'g1', { ...ga, place: 'filled' }), iso(NOW + 900_000))?.changed, true);
+  assert.deepEqual([rowOf(feed.event, 'ga').place, straysOf(feed.event), feed.event.chosenProvider, feed.event.lat], ['filled', 'ga', 'usgs', 38]);
+  const magnitude = start({ mag: 2 });
+  magnitude.last.fillReport(obs('ga', 'g1', { status: 'reviewed', mag: 4.1 }), iso(NOW + 900_000));
+  assert.deepEqual([straysOf(magnitude.event), magnitude.event.chosenProvider, magnitude.event.mag], ['', 'ga', 4.1]);
+
+  // IGP stands for a source whose address has become https since the row was stored.
+  const http = new Feed();
+  http.run([obs('emsc', 'e1'), obs('igp', '2026-1', { status: 'reviewed' })]);
+  rowOf(http.event, 'igp').cleartext = true;
+  http.last.fillReport(obs('igp', '2026-1', { status: 'reviewed', place: 'filled' }), iso(NOW + 900_000));
+  assert.deepEqual([rowOf(http.event, 'igp').place, rowOf(http.event, 'igp').cleartext, http.event.chosenProvider], ['filled', true, 'emsc']);
 });
 
 // --- ids ---

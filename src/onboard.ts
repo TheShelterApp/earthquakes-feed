@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { errorLine } from './actions-log.js';
 import { admissionFields } from './admit.js';
 import { FETCH_LIMIT, QUERY_LOOKBACK_MS, dataPaths, envNumber } from './config.js';
 import { backfillCfg } from './backfill-cfg.js';
@@ -10,10 +11,16 @@ import type { Head, ProviderConfig } from './types.js';
 
 const DAY = 86_400_000;
 const ONBOARD_CHUNK_DAYS = envNumber('ONBOARD_CHUNK_DAYS', 7);
+/** A pending source with this many failed tries in a row is warned about (about a day of 5-minute runs). */
+export const ONBOARD_WARN_FAILURES = 288;
 
 interface Pending {
   recentBackTo: string; // walks back from now-lookback toward liveDay
   windowDays: number;
+  /** Failed fetches in a row; absent after a chunk that was merged. */
+  failures?: number;
+  /** When the source was last asked; absent: never. */
+  lastTriedMs?: number;
 }
 interface OnboardState {
   onboarded: string[];
@@ -32,6 +39,8 @@ export interface OnboardResult {
   done?: boolean;
   overflow?: boolean;
   note?: string;
+  /** Set from ONBOARD_WARN_FAILURES failed tries in a row on; aggregate prints it as a warning. */
+  warning?: string;
   /** What the ingest screen kept out of this chunk (the live path's door) — reported, never
    *  silent. */
   screened?: { bad_coords: number; coordinateless: number };
@@ -44,7 +53,8 @@ export interface OnboardResult {
 
 /**
  * Fill the recent LIVE window [liveDay, now-QUERY_LOOKBACK] for a newly-added source, so it
- * has NO coverage gap between the live 2-day path and deep backfill. One paced chunk per run:
+ * has NO coverage gap between the live 2-day path and deep backfill. One paced chunk per run, of the
+ * pending source asked longest ago (one never asked first, ties by id), so sources take turns:
  * fetch the chunk, load the event_map shards it spans, dedup-merge the new source in
  * (load-merge-save — never clobbers aggregate's concurrent live updates), save. Writes only
  * event_map shards ≥ liveDay (never moves the boundary); derive rebuilds their partitions.
@@ -97,7 +107,8 @@ export async function onboardStep(
   }
 
   const save = (): void => writeFileSync(f, JSON.stringify(st, null, 2) + '\n');
-  const pendingIds = Object.keys(st.pending).sort();
+  const triedAt = (id: string): number => st.pending[id]!.lastTriedMs ?? 0;
+  const pendingIds = Object.keys(st.pending).sort((a, b) => triedAt(a) - triedAt(b) || (a < b ? -1 : 1));
   if (!pendingIds.length) {
     save();
     return { note: 'nothing pending' };
@@ -125,17 +136,28 @@ export async function onboardStep(
     return { provider: id, done: true };
   }
 
-  const res = await fetchWindow(p, startMs, endMs, cfg.minmag);
+  // Saved before the source is asked: a step that fails from here on still leaves it behind the others.
+  cur.lastTriedMs = nowMs;
+  save();
+  const failed = (error: string): OnboardResult => {
+    cur.failures = (cur.failures ?? 0) + 1;
+    save();
+    const warning = cur.failures >= ONBOARD_WARN_FAILURES ? `${id} has failed ${cur.failures} tries in a row (last error: ${error}); its recent window is not filled` : undefined;
+    return { provider: id, note: `fetch failed: ${error}`, ...(warning ? { warning } : {}) };
+  };
+  let res: WindowOutcome;
+  try {
+    res = await fetchWindow(p, startMs, endMs, cfg.minmag);
+  } catch (err) {
+    return failed(errorLine(err));
+  }
   // Overflow with room to narrow: shrink and retry next run (ingest nothing this run).
   if (res.overflow && cur.windowDays > 1) {
     cur.windowDays = Math.max(1, Math.floor(cur.windowDays / 2));
     save();
     return { provider: id, overflow: true, note: `narrowed to ${cur.windowDays}d` };
   }
-  if (!res.status.ok) {
-    save();
-    return { provider: id, note: `fetch failed: ${res.status.error ?? 'unknown'}` };
-  }
+  if (!res.status.ok) return failed(res.status.error ?? 'unknown');
 
   // Load the event_map shards spanning the chunk, merge the source in, save (load-merge-save).
   const sinceDays = Math.ceil((nowMs - startMs) / DAY) + 2;
@@ -165,6 +187,7 @@ export async function onboardStep(
   saveEventMap(root, map);
 
   cur.recentBackTo = eventDayKey(startMs);
+  delete cur.failures;
   // Saturated day (overflow even at 1-day): accept partial + reset window; else grow when sparse.
   if (res.overflow) cur.windowDays = cfg.initialWindowDays;
   else if (res.obs.length < 0.3 * FETCH_LIMIT) cur.windowDays = Math.min(cfg.maxWindowDays, Math.ceil(cur.windowDays * 1.5));

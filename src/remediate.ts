@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,6 +35,7 @@ import {
   SATURATED_FIRST_WINDOW_MS,
   buildDayEdition,
   currentEdition,
+  dayOrder,
   dayRaws,
   editionProblems,
   editionAssetName,
@@ -54,6 +55,7 @@ import {
   pruneLateUsgs,
   pruneQueue,
   queuePlan,
+  recordAttempt,
   rawAssetName,
   rawText,
   remediationTag,
@@ -84,22 +86,33 @@ import type { EventNode, ProviderConfig, RawObs } from './types.js';
  *                             sources the onboarding bootstrap of 2026-07-05 marked complete without filling them)
  *   REMEDIATION_QUEUE_ONLY=1  the queue only, not the saturated days (the scheduled run takes both since SHLTR-151)
  *   REMEDIATION_DAYS          only these tasks, e.g. "kagsr:2025-07-30,afad:2025-08-11"
- *   REMEDIATION_MAX_DAYS      days per run (default 8)
+ *   REMEDIATION_MAX_DAYS      days of the queue per run (default 8)
  *   REMEDIATION_LATE_USGS     the late-ComCat refresh: `on` (build and publish), `plan` (ask ComCat and diff, publish
  *                             nothing), `scheduled` (the mode LATE_USGS_SCHEDULED names), blank or `off` (none); a run
  *                             given `on` or `plan` does the queue and the refresh only, not the saturated days
  *   REMEDIATION_LATE_USGS_RANGE  the refresh's days instead of the last 45: YYYY-MM-DD..YYYY-MM-DD (at most 31 days; the
  *                             catch-up of the frozen days older than 45), frozen and unarchived days only
  *   REMEDIATION_LATE_MAX_DAYS editions the refresh builds per run at most (default 40); a changed day past it waits
- *   REMEDIATION_DEADLINE_S    no refresh day starts after this many seconds of the run (default 1200)
+ *   REMEDIATION_DEADLINE_S    no refresh day starts after this many seconds of the run (default and at most 1800)
  *
- * The queue's days are taken as soon as their month is archived; the others stay queued. The refresh reads the day
+ * The queue's days are taken as soon as their month is archived; the others stay queued. Those whose last run did not
+ * fail come first, by day, then the failed ones (remediation.json `attempts`), the one that failed longest ago first. No
+ * queue day starts after QUEUE_DAYS_UNTIL_MS of the run; a day's requests end after DAY_LIMIT_MS, or at RUN_LIMIT_MS of
+ * the run when that is sooner. The index is written after every day that changed it, so a run that is stopped keeps the
+ * days it finished. The refresh reads the day
  * partitions of DATA_DIR by blob (`git cat-file`: a blobless checkout is enough). It writes nothing to DATA_DIR. One
  * request at a time, at least 1.1 s apart.
  */
 
 const SPACING_MS = 1_100;
 const DAY_MS = 86_400_000;
+/** The requests of one day of a run end this long after the day started. */
+export const DAY_LIMIT_MS = 6 * 60_000;
+/** No day of the queue starts this long after the run did: what is left is the refresh's. */
+export const QUEUE_DAYS_UNTIL_MS = 15 * 60_000;
+/** No day's requests run past this time of the run, and no refresh day starts after it; remediate.yml's step limit is
+ *  above it. */
+export const RUN_LIMIT_MS = 30 * 60_000;
 /** The sources the onboarding bootstrap of 2026-07-05 seeded as onboarded although their 48-hour live lookback never
  *  reached the live floor (2026-06-28): the seam 2026-06-28 00:00 → 07-03 05:42 UTC (APIs.md, History and backfill). */
 export const BOOTSTRAP_2026_07_05: readonly string[] = [
@@ -148,12 +161,21 @@ export function dayThrewRecorder(report: ThrewReport, threw: string[], extra?: (
   };
 }
 
+/** Write the index when its text is not `before`, whole or not at all (a run can be stopped at any moment). */
+function writeIndex(idx: RemediationIndex, before: string | null, localIndex: string): { text: string; changed: boolean } {
+  const text = indexText(idx);
+  const changed = text !== before;
+  if (changed) {
+    writeFileSync(`${localIndex}.tmp`, text);
+    renameSync(`${localIndex}.tmp`, localIndex);
+  }
+  return { text, changed };
+}
+
 /** The end of a run: the index is written (when it changed) and `changed` set before the exit code is decided, so a
  *  run where a day threw still hands the workflow the index of what the other days uploaded. Never exits itself. */
 export function finishRun(idx: RemediationIndex, before: string | null, localIndex: string, threw: readonly string[]): { changed: boolean; exitCode: number } {
-  const text = indexText(idx);
-  const changed = text !== before;
-  if (changed) writeFileSync(localIndex, text);
+  const { changed } = writeIndex(idx, before, localIndex);
   setOutput('changed', String(changed));
   return { changed, exitCode: threw.length ? 1 : 0 };
 }
@@ -163,8 +185,8 @@ export const MAX_CONSECUTIVE_DAY_ERRORS = 3;
 
 /**
  * Runs `run` for each day in order. A day that throws (an upload that reads back wrong, a gh error, an indexed asset
- * that does not match) goes to `onError` with `<day>: <message>` and the loop moves on, so the index the run writes at the
- * end keeps every entry the earlier days, and the throwing day up to its throw, pushed: their assets are already on the
+ * that does not match) goes to `onError` with `<day>: <message>` and the loop moves on, so the index the run writes
+ * keeps every entry the earlier days, and the throwing day up to its throw, pushed: their assets are already on the
  * Release. After `maxConsecutive` throws in a row no further day starts; those days are returned (asked again next
  * run). A day that does not throw ends the streak.
  */
@@ -217,6 +239,9 @@ export interface DayRunDeps {
   seqMarker: number;
   spacingMs: number;
   sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  /** No request of the day starts at or after this time of `now`. */
+  deadlineMs?: number;
 }
 
 /** A frozen day partition of the data branch, read by its blob. */
@@ -316,7 +341,7 @@ export async function remediateDay(day: string, tasks: readonly DayTask[], idx: 
     const cfg = backfillCfg(p);
     // A saturated day (a one-day window filled the cap) is asked in hour windows from the start (SHLTR-151).
     const firstWindowMs = (t.reason ?? 'saturated') === 'saturated' ? SATURATED_FIRST_WINDOW_MS : undefined;
-    const f = await fetchDayInWindows(day, (s, e) => deps.fetchWindow(p, s, e, cfg?.minmag), { spacingMs: deps.spacingMs, sleep: deps.sleep, ...(firstWindowMs ? { firstWindowMs } : {}) });
+    const f = await fetchDayInWindows(day, (s, e) => deps.fetchWindow(p, s, e, cfg?.minmag), { spacingMs: deps.spacingMs, sleep: deps.sleep, now: deps.now, deadlineMs: deps.deadlineMs, ...(firstWindowMs ? { firstWindowMs } : {}) });
     if (!f.ok) {
       res.failed.push(`${t.provider}:${day}: ${f.error} (${f.requests} request(s)); asked again next run`);
       continue;
@@ -513,8 +538,9 @@ async function main(): Promise<void> {
   const lateRange = process.env.REMEDIATION_LATE_USGS_RANGE?.trim() || '';
   if (lateRange && lateMode === 'off') throw new Error('REMEDIATION_LATE_USGS_RANGE is given without REMEDIATION_LATE_USGS on or plan');
   const lateMax = envNumber('REMEDIATION_LATE_MAX_DAYS', 40);
-  const deadlineMs = envNumber('REMEDIATION_DEADLINE_S', 1200) * 1000;
+  const deadlineMs = Math.min(envNumber('REMEDIATION_DEADLINE_S', RUN_LIMIT_MS / 1000) * 1000, RUN_LIMIT_MS);
   const startedMs = Date.now();
+  const dayDeadline = (): number => Math.min(Date.now() + DAY_LIMIT_MS, startedMs + RUN_LIMIT_MS);
   // A dispatch of the refresh does the queue and the refresh, not the saturated days.
   const lateDispatch = ['on', 'plan'].includes((process.env.REMEDIATION_LATE_USGS ?? '').trim());
   const queueOnly = process.env.REMEDIATION_QUEUE_ONLY === '1' || refill !== '' || lateDispatch;
@@ -559,7 +585,7 @@ async function main(): Promise<void> {
   }
   const byDay = tasksByDay(tasks);
   for (const d of editionOnly) if (!byDay.has(d)) byDay.set(d, []);
-  const days = [...byDay.keys()].sort();
+  const days = dayOrder([...byDay.keys()], idx.attempts);
   const runDays = days.slice(0, maxDays);
 
   const store: HistoryStore = dryRun ? new DryRunStore(new LocalStore(join(out, 'releases')), new GitHubStore(NOTES)) : new GitHubStore(NOTES);
@@ -575,8 +601,9 @@ async function main(): Promise<void> {
     queue: [] as unknown[],
     late_usgs: { mode: lateMode, range: lateRange || null, days: [] as string[], stale: [] as string[], checked: [] as LateReport[], built: [] as string[], pruned: [] as string[], planned: [] as string[], unchanged: 0, failed: [] as string[], not_reached: [] as string[] },
   };
+  const failedBefore = (d: string): string => (idx.attempts?.[d] ? ` failed ${idx.attempts[d].failures}x` : '');
   logLine(
-    `remediate: ${store.label}; ${days.length} day(s) to do (${days.map((d) => `${d}[${(byDay.get(d) ?? []).map((t) => t.provider).join(',') || 'edition'}]`).join(' ') || 'none'}); ` +
+    `remediate: ${store.label}; ${days.length} day(s) to do (${days.map((d) => `${d}[${(byDay.get(d) ?? []).map((t) => t.provider).join(',') || 'edition'}${failedBefore(d)}]`).join(' ') || 'none'}); ` +
       `${maxDays} per run; queued days waiting for their archive: ${plan.waiting.join(', ') || 'none'}` +
       (sat.waiting.length ? `; saturated days waiting for their archive: ${sat.waiting.join(', ')}` : ''),
   );
@@ -587,9 +614,22 @@ async function main(): Promise<void> {
   // turns red only after writing it (the workflow commits an index a red run wrote).
   const threw: string[] = [];
   const dayThrew = (extra?: (failure: string) => void) => dayThrewRecorder(report, threw, extra);
+  // After every day, not only at the end of the run: what a stopped run has finished is indexed.
+  let written = before;
+  const saveIndex = (): void => {
+    const { text, changed } = writeIndex(idx, written, localIndex);
+    if (changed) setOutput('changed', 'true');
+    written = text;
+  };
+  const queueThrew = dayThrew();
+  const notStarted: string[] = [];
   try {
     const unrun = await forEachDayGuarded(runDays, async (day) => {
-      const r = await remediateDay(day, byDay.get(day) ?? [], idx, { store, registry, fetchWindow: fetchProviderWindow, archives, arch, work, nowMs, seqMarker: head.seq, spacingMs: SPACING_MS });
+      if (Date.now() - startedMs >= QUEUE_DAYS_UNTIL_MS) {
+        notStarted.push(day);
+        return;
+      }
+      const r = await remediateDay(day, byDay.get(day) ?? [], idx, { store, registry, fetchWindow: fetchProviderWindow, archives, arch, work, nowMs, seqMarker: head.seq, spacingMs: SPACING_MS, deadlineMs: dayDeadline() });
       report.failed.push(...r.failed);
       for (const n of r.notFetched) {
         report.not_fetched.push(`${n.provider}:${day}: ${n.note}`);
@@ -601,7 +641,17 @@ async function main(): Promise<void> {
       }
       for (const m of r.failed) console.log(annotate('warning', `remediate: ${m}`));
       report.days.push({ day, edition: r.edition?.asset ?? null, raws: r.raws.map((x) => x.asset), stats: r.edition?.stats ?? null, failed: r.failed });
-    }, dayThrew());
+      recordAttempt(idx, day, r.failed.length > 0, nowIso);
+      saveIndex();
+    }, (day, failure) => {
+      queueThrew(day, failure);
+      recordAttempt(idx, day, true, nowIso);
+      saveIndex();
+    });
+    if (notStarted.length) {
+      report.pending += notStarted.length;
+      console.log(annotate('notice', `remediate: no queue day starts after ${QUEUE_DAYS_UNTIL_MS / 60_000} minutes of the run; ${notStarted.length} day(s) left for the next run`));
+    }
     if (unrun.length) {
       report.pending += unrun.length;
       console.log(annotate('warning', `remediate: ${MAX_CONSECUTIVE_DAY_ERRORS} days in a row threw; ${unrun.length} day(s) left for the next run`));
@@ -623,7 +673,7 @@ async function main(): Promise<void> {
       const partitions = new Map<string, FrozenPartition>();
       const lateArch = readArchivedDays(archives, new Set(lateDays.flatMap((d) => [dayShift(d, -1), dayShift(d, 1)]).filter((d) => archivedDays.has(d))));
       const lateUnrun = await forEachDayGuarded(lateDays, async (day) => {
-        if (Date.now() - startedMs > deadlineMs || report.late_usgs.built.length >= lateMax) {
+        if (Date.now() - startedMs >= deadlineMs || report.late_usgs.built.length >= lateMax) {
           report.late_usgs.not_reached.push(day);
           return;
         }
@@ -632,7 +682,7 @@ async function main(): Promise<void> {
           if (oid && !partitions.has(d) && !archivedDays.has(d)) partitions.set(d, readPartition(DATA_DIR, d, oid));
         }
         const r = await remediateDay(day, [{ provider: LATE_USGS_PROVIDER, day, reason: 'late_usgs' }], idx, {
-          store, registry, fetchWindow: fetchProviderWindow, archives, arch: lateArch, partitions, publish: lateMode === 'on', work, nowMs, seqMarker: head.seq, spacingMs: SPACING_MS,
+          store, registry, fetchWindow: fetchProviderWindow, archives, arch: lateArch, partitions, publish: lateMode === 'on', work, nowMs, seqMarker: head.seq, spacingMs: SPACING_MS, deadlineMs: dayDeadline(),
         });
         // Only the partitions of the next day's context stay in memory.
         for (const d of [...partitions.keys()]) if (d < day) partitions.delete(d);
@@ -654,6 +704,7 @@ async function main(): Promise<void> {
           if (r.late) logLine(`remediate: ${day} unchanged: ${lateLine(r.late)}`);
         }
         report.days.push({ day, edition: r.edition?.asset ?? null, raws: r.raws.map((x) => x.asset), stats: r.edition?.stats ?? null, failed: r.failed });
+        saveIndex();
       }, dayThrew((failure) => report.late_usgs.failed.push(failure)));
       if (lateUnrun.length) {
         report.late_usgs.not_reached.push(...lateUnrun);

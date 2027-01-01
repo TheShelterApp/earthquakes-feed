@@ -2591,7 +2591,12 @@ frozen days not archived yet (late ComCat):
   `retentionDays`; AFAD, SHLTR-146) is not asked and needs no raw asset: the day is built from its other sources and
   the edition names it in `not_fetched` (`provider`, `reason: "retention"`, `retained_from`, `note`), so 2026-07-01…07-03
   carry `usgs`, `emsc` and the other 12 sources, not AFAD;
-- a run works day by day (ascending, at most `max_days`); each source of the day is asked again for the whole day in
+- a run works day by day, at most `max_days` of the queued and saturated days: first those whose last run did not fail,
+  by day, then the failed ones (`attempts` in the index), the one that failed longest ago first. No such day starts 15
+  minutes or later into the run (it waits for the next one). Each day's requests, a late ComCat day's too, end after 6
+  minutes, or at 30 minutes of the run when that is sooner, and one source is sent at most 600 requests for a day; a
+  day cut so has failed and is asked again. The index is written after every day that changed it, and the `Remediate`
+  step has a limit of 38 minutes, below its job's, so a run stopped there still stores the days it finished. Each source of the day is asked again for the whole day in
   6-hour windows (a saturated day in 1-hour windows, since SHLTR-151), each halved while its answer fills the cap (down to 5 minutes; a window still full there marks the
   day `partial`), one request at a time, at least 1.1 s apart. When a source fails, the day's successful raw assets are
   uploaded and indexed, and no edition is built: the next run asks only the sources that have no raw asset of the day
@@ -2628,7 +2633,7 @@ frozen days not archived yet (late ComCat):
   gets an edition built like every other but on the day's **frozen partition** (`built_on`: `{"tag": "data", "asset":
   "events/YYYY/MM/DD.ndjson", "sha256", "blob"}`; neighbours read as consumers read them, a frozen partition counting as
   the neighbour's archived day), with ComCat's whole answer of the day as its raw asset; an unchanged day publishes
-  nothing. Each refresh of a day builds on the partition again with ComCat's newest answer, and is compared next time
+  nothing. No refresh day starts 30 minutes or later into the run. Each refresh of a day builds on the partition again with ComCat's newest answer, and is compared next time
   with that answer, so a day gets a new edition only when ComCat changed again since its last one. The index keeps one
   `late_usgs` entry per day: a new one replaces the day's earlier `late_usgs` editions and their raw assets in
   `remediation.json` and names the editions it replaced in `superseded` (their assets stay in the Release). Unlike the other editions
@@ -2659,7 +2664,8 @@ checksum, `built_from`: the raw assets, `reason`: `saturated` or `seam` (absent 
 entries of 2026-10-04: archives only), and `stats`: events before and after, new, retired, off the day, rows changed /
 unchanged, rows that joined a neighbouring day, AFAD rows re-read, rows per source before and after; `reason`
 `late_usgs` on the late ComCat entries; `not_fetched`, the sources of the day's tasks not asked, on an edition built
-without one). The archived day, its `archive-YYYY-MM` asset, the frozen partition and the
+without one). It also holds `refill_queue` and, while a queued or saturated day's last run has failed, `attempts`: by
+day, `failures` (the failed runs in a row) and `last` (when the last one was). The archived day, its `archive-YYYY-MM` asset, the frozen partition and the
 manifests (`manifest.json` and the signed v2 manifest, which list neither) are unchanged: a consumer that wants the
 repaired day reads the current edition (the highest `edition` of the day not `withdrawn`) instead of the archived day or
 the frozen partition, as the statistics builder does.

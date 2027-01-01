@@ -259,7 +259,8 @@ HTML bulletin is read by a custom adapter (hypocentre parameters only).
   again in sub-day windows by the `remediate` workflow (a saturated day in hour windows, taken by its daily run; until
   an edition completes it, backfill's marker names it on the health board) and published as one additive, immutable
   edition per day in a `remediation-YYYY` Release; refills wait in a persistent queue until
-  their month is archived, and the archived day is never rewritten. ComCat's late publications (M4.5+ solutions
+  their month is archived, and the archived day is never rewritten. A day that failed goes behind the others on the
+  next run, and each day has a time and request limit of its own. ComCat's late publications (M4.5+ solutions
   published or revised after the live day froze) are asked again once a day for the frozen, unarchived days of the
   last 45, each changed day getting a `late_usgs` edition built on its frozen partition
   ([APIs.md](APIs.md#remediation-editions-saturated-days-and-the-2026-07-seam)).
@@ -277,7 +278,9 @@ HTML bulletin is read by a custom adapter (hypocentre parameters only).
   earliest published solution ([APIs.md](APIs.md#earliest-solutions-side-index)).
 - **A newly-added source fills in automatically:** its recent live window is onboarded
   into the `event_map`, deep history is backfilled, and already-archived months are
-  pulled from their Release, merged, and re-rolled — no manual steps, no gaps.
+  pulled from their Release, merged, and re-rolled — no manual steps, no gaps. Sources waiting to be onboarded take
+  turns, one chunk a run, the one asked longest ago first; 288 failed tries in a row (about a day) put a warning on the
+  `aggregate` run.
 - **Serving split:** the live surface (summaries + recent day files + manifest) is
   published to **Cloudflare Pages** via Direct Upload (which doesn't consume the
   500 git-builds/month cap). The deploy (`scripts/pages-deploy.sh`) caps each of its

@@ -39,6 +39,8 @@ export const FIRST_WINDOW_MS = 6 * 3_600_000;
 export const SATURATED_FIRST_WINDOW_MS = 3_600_000;
 /** The smallest window; one that still fills the cap leaves the day partial (recorded). */
 export const MIN_WINDOW_MS = 5 * 60_000;
+/** The requests one source is sent for one day at most; past it the day fails and is asked again. */
+export const MAX_DAY_REQUESTS = 600;
 const DAY_MS = 86_400_000;
 
 /** Why a day is remediated: a source's backfill window filled its page cap (`saturated`, the default when absent),
@@ -134,17 +136,19 @@ export type WindowFetcher = (startMs: number, endMs: number) => Promise<{ obs: R
  * Ask the source for one UTC day in windows of FIRST_WINDOW_MS, halving every window whose answer fills the cap
  * (`overflow`) down to MIN_WINDOW_MS, one request at a time and at least `spacingMs` apart (the feed's 1 request/s per
  * host). Rows are kept from windows that did not overflow (and from saturated smallest windows), deduplicated by id,
- * and only those with an origin on the day. Any failed window fails the day: nothing half-kept.
+ * and only those with an origin on the day. Any failed window fails the day: nothing half-kept. So does a request that
+ * would start at or after `deadlineMs` (a time of `now`), or past `maxRequests` (MAX_DAY_REQUESTS).
  */
 export async function fetchDayInWindows(
   day: string,
   fetchWindow: WindowFetcher,
-  opts: { spacingMs: number; sleep?: (ms: number) => Promise<void>; now?: () => number; firstWindowMs?: number; minWindowMs?: number },
+  opts: { spacingMs: number; sleep?: (ms: number) => Promise<void>; now?: () => number; firstWindowMs?: number; minWindowMs?: number; deadlineMs?: number; maxRequests?: number },
 ): Promise<DayFetch> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
   const first = opts.firstWindowMs ?? FIRST_WINDOW_MS;
   const min = opts.minWindowMs ?? MIN_WINDOW_MS;
+  const maxRequests = opts.maxRequests ?? MAX_DAY_REQUESTS;
   const dayStart = Date.parse(`${day}T00:00:00Z`);
   const todo: [number, number][] = [];
   for (let s = dayStart; s < dayStart + DAY_MS; s += first) todo.push([s, Math.min(s + first, dayStart + DAY_MS)]);
@@ -157,6 +161,8 @@ export async function fetchDayInWindows(
     const [s, e] = todo.shift()!;
     const wait = lastAt + opts.spacingMs - now();
     if (wait > 0) await sleep(wait);
+    const limit = requests >= maxRequests ? `request limit of ${maxRequests} reached` : opts.deadlineMs != null && now() >= opts.deadlineMs ? 'time limit reached' : null;
+    if (limit) return { ok: false, rows: [], windows, requests, partial, error: `${new Date(s).toISOString()}..${new Date(e).toISOString()}: ${limit}` };
     const res = await fetchWindow(s, e);
     lastAt = now();
     requests++;
@@ -537,11 +543,19 @@ export interface RefillEntry {
   reason: RemediationReason;
   queued_at: string;
 }
+/** A day of the queue (or a saturated day) whose last run failed: the failed runs in a row, and when the last one was. */
+export interface DayAttempt {
+  failures: number;
+  last: string;
+}
+
 export interface RemediationIndex {
   version: 1;
   raw: RawRef[];
   editions: EditionRef[];
   refill_queue?: RefillEntry[];
+  /** By day; absent when no day's last run failed. */
+  attempts?: Record<string, DayAttempt>;
 }
 export const emptyRemediationIndex = (): RemediationIndex => ({ version: 1, raw: [], editions: [], refill_queue: [] });
 /** The current edition of a day: the highest one not withdrawn (scripts/remerge-rollback.ts). */
@@ -550,7 +564,26 @@ export const currentEdition = (idx: RemediationIndex, day: string): EditionRef |
 export function indexText(idx: RemediationIndex): string {
   const raw = [...idx.raw].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.provider < b.provider ? -1 : 1));
   const editions = [...idx.editions].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.edition - b.edition));
-  return JSON.stringify({ version: 1, raw, editions, refill_queue: idx.refill_queue ?? [] }, null, 2) + '\n';
+  const attempts = Object.entries(idx.attempts ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
+  return JSON.stringify({ version: 1, raw, editions, refill_queue: idx.refill_queue ?? [], ...(attempts.length ? { attempts: Object.fromEntries(attempts) } : {}) }, null, 2) + '\n';
+}
+
+/** The days in the order a run takes them: first those whose last run did not fail, by day; then the failed ones, the one
+ *  that failed longest ago first. */
+export function dayOrder(days: readonly string[], attempts: Readonly<Record<string, DayAttempt>> = {}): string[] {
+  const sort = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const failed = (d: string): number => ((attempts[d]?.failures ?? 0) > 0 ? 1 : 0);
+  return [...days].sort((a, b) => failed(a) - failed(b) || sort(attempts[a]?.last ?? '', attempts[b]?.last ?? '') || sort(a, b));
+}
+
+/** After a day of the queue ran: a failed one is counted (dayOrder puts it behind), any other has no entry. */
+export function recordAttempt(idx: RemediationIndex, day: string, failed: boolean, nowIso: string): void {
+  if (failed) {
+    (idx.attempts ??= {})[day] = { failures: (idx.attempts[day]?.failures ?? 0) + 1, last: nowIso };
+    return;
+  }
+  delete idx.attempts?.[day];
+  if (idx.attempts && !Object.keys(idx.attempts).length) delete idx.attempts;
 }
 
 /**

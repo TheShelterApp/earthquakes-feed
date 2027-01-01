@@ -8,7 +8,7 @@ import { dataPaths } from '../src/config.js';
 import { loadEventMap, nodeToFeature, saveEventMap } from '../src/bitemporal.js';
 import { emptyGeneration, liveFloor, writeGeneration } from '../src/event-map-store.js';
 import { Resolver } from '../src/dedup.js';
-import { onboardStep } from '../src/onboard.js';
+import { ONBOARD_WARN_FAILURES, onboardStep } from '../src/onboard.js';
 import type { EventNode, ProviderConfig, RawObs } from '../src/types.js';
 import type { WindowOutcome } from '../src/providers.js';
 
@@ -222,6 +222,81 @@ test('onboard: a chunk with a bad update stamp leaves a map that derive can publ
     assert.ok(nodes.some((n) => n.aliases.includes('emsc:em-stamp')));
     for (const n of nodes) nodeToFeature(n);
     assert.deepEqual([res.rows_rejected, res.fields_dropped], [1, 2], 'the drops are counted in the result aggregate prints');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const cursorOf = (root: string): { onboarded: string[]; pending: Record<string, { recentBackTo: string; failures?: number; lastTriedMs?: number }> } =>
+  JSON.parse(readFileSync(dataPaths(root).onboardCursor, 'utf8'));
+const empty = (provider: string): WindowOutcome => ({ provider, status: { ok: true, events_returned: 0 }, overflow: false, obs: [] });
+
+test('onboard: the source asked longest ago goes next, so one whose fetch keeps failing does not hold back the others', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-onb-'));
+  try {
+    seedEventMap(root);
+    // emsc sorts first by id and always fails; usgs answers.
+    writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: [], pending: {} }) + '\n');
+    const asked: string[] = [];
+    const fetch = async (p: ProviderConfig): Promise<WindowOutcome> => {
+      asked.push(p.id);
+      return p.id === 'emsc' ? { ...empty(p.id), status: { ok: false, error: 'HTTP 503' } } : empty(p.id);
+    };
+    const liveDay = liveFloor(root, NOW);
+    for (let i = 0; i < 6; i++) await onboardStep(root, ALL, ALL, liveDay, NOW + i * 300_000, '2026-07-05T12:00:00Z', fetch);
+    assert.deepEqual(cursorOf(root).onboarded, ['usgs'], asked.join(' '));
+    assert.deepEqual(asked.slice(0, 2), ['emsc', 'usgs']);
+    const emsc = cursorOf(root).pending['emsc']!;
+    assert.equal(emsc.failures, asked.filter((id) => id === 'emsc').length);
+    assert.equal(emsc.lastTriedMs, NOW + 5 * 300_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onboard: a fetch that throws is a counted failure with the cursor saved; a chunk that is merged clears the count', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-onb-'));
+  try {
+    seedEventMap(root);
+    writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: ['usgs'], pending: {} }) + '\n');
+    const liveDay = liveFloor(root, NOW);
+    const res = await onboardStep(root, ALL, ALL, liveDay, NOW, '2026-07-05T12:00:00Z', async () => {
+      throw new Error('socket hang up\nat once');
+    });
+    assert.deepEqual(res, { provider: 'emsc', note: 'fetch failed: socket hang up at once' });
+    assert.deepEqual([cursorOf(root).pending['emsc']!.failures, cursorOf(root).pending['emsc']!.lastTriedMs], [1, NOW]);
+    await onboardStep(root, ALL, ALL, liveDay, NOW + 300_000, '2026-07-05T12:05:00Z', async () => empty('emsc'));
+    assert.equal(cursorOf(root).pending['emsc']!.failures, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onboard: a step that fails after the fetch still leaves the source behind the others', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-onb-'));
+  try {
+    seedEventMap(root);
+    writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: ['usgs'], pending: {} }) + '\n');
+    const liveDay = liveFloor(root, NOW);
+    rmSync(dataPaths(root).head);
+    await assert.rejects(onboardStep(root, ALL, ALL, liveDay, NOW, '2026-07-05T12:00:00Z', async () => empty('emsc')), /ENOENT/);
+    assert.equal(cursorOf(root).pending['emsc']!.lastTriedMs, NOW);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onboard: a source that has failed a day of runs in a row is warned about', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'efd-onb-'));
+  try {
+    seedEventMap(root);
+    const pending = { recentBackTo: '2026-07-03', windowDays: 1, failures: ONBOARD_WARN_FAILURES - 2 };
+    writeFileSync(dataPaths(root).onboardCursor, JSON.stringify({ onboarded: ['usgs'], pending: { emsc: pending } }) + '\n');
+    const down = async (): Promise<WindowOutcome> => ({ ...empty('emsc'), status: { ok: false, error: 'HTTP 503' } });
+    const step = (): ReturnType<typeof onboardStep> => onboardStep(root, ALL, ALL, liveFloor(root, NOW), NOW, '2026-07-05T12:00:00Z', down);
+    assert.equal((await step()).warning, undefined);
+    assert.equal(ONBOARD_WARN_FAILURES, 288);
+    assert.equal((await step()).warning, 'emsc has failed 288 tries in a row (last error: HTTP 503); its recent window is not filled');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

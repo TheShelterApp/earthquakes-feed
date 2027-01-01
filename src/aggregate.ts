@@ -485,6 +485,7 @@ async function main(): Promise<void> {
   try {
     const ob = await onboardStep(DATA_DIR, all, active, liveFloor(DATA_DIR, nowMs), nowMs, ingestTime);
     if (ob.provider) logLine(`onboard: ${JSON.stringify(ob)}`);
+    if (ob.warning) console.warn(annotate('warning', `onboard: ${ob.warning}`));
     if (ob.screened?.bad_coords) console.warn(annotate('warning', `onboard: dropped ${ob.screened.bad_coords} obs with out-of-range coordinates from ${ob.provider}`));
   } catch (err) {
     console.error(`onboard: step failed (non-fatal): ${errorLine(err)}`);

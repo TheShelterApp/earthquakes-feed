@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { RUN_LIMIT_MS } from '../src/remediate.js';
 
 // FEED-OPS-5: every workflow uses the same version of each action. Until 2026-10-04 history.yml ran upload-artifact@v4
 // and download-artifact@v4 (Node 20) beside first-solutions.yml's @v6 / @v7 (Node 24).
@@ -170,4 +171,14 @@ test('CODEOWNERS: every path exists and names the two owner accounts', () => {
   }
   const paths = rules.map((r) => r[0]);
   for (const p of ['/.github/', '/state/', '/heartbeat/', '/src/dedup.ts', '/schema/', '/providers/registry.json']) assert.ok(paths.includes(p), p);
+});
+
+test('remediate.yml: the Remediate step is stopped before its job is, and after the run\'s own limit; the index upload still runs then', () => {
+  const yml = readFileSync(join(dir, 'workflows', 'remediate.yml'), 'utf8');
+  const collect = yml.slice(yml.indexOf('\n  collect:'), yml.indexOf('\n  commit:'));
+  const job = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(collect)?.[1]);
+  const step = Number(/- name: Remediate\n(?: {8}.*\n)*? {8}timeout-minutes: (\d+)\n/.exec(collect)?.[1]);
+  assert.ok(step < job, `step ${step}, job ${job}`);
+  assert.ok(step * 60_000 > RUN_LIMIT_MS, `step ${step}`);
+  assert.match(collect, /- if: \$\{\{ !cancelled\(\) && steps\.run\.outputs\.changed == 'true'/);
 });

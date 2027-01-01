@@ -12,11 +12,14 @@ import { BOOTSTRAP_2026_07_05, type DayRunDeps, MAX_CONSECUTIVE_DAY_ERRORS, type
 import type { WindowOutcome } from '../src/providers.js';
 import { Resolver } from '../src/dedup.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
+import { remediationText } from '../scripts/remerge-commit.mjs';
 import {
+  MAX_DAY_REQUESTS,
   MAX_REFILL_DAYS,
   MIN_WINDOW_MS,
   RAW_REMEDIATION_KIND,
   buildDayEdition,
+  dayOrder,
   editionProblems,
   editionAssetName,
   EDITION_FORMAT,
@@ -34,6 +37,7 @@ import {
   parseRawText,
   rawAssetName,
   rawText,
+  recordAttempt,
   remediationTag,
   remediationTasks,
   saturatedPlan,
@@ -165,6 +169,40 @@ function archivedDay(raws: RawObs[]): Map<string, EventNode[]> {
   }
   return byDay;
 }
+
+test('windows: a day ends at its request limit, and at its time limit, with nothing kept', async () => {
+  // Full down to one minute: far more windows than the limit.
+  const full: WindowFetcher = async () => ({ obs: [], status: { ok: true }, overflow: true });
+  const many = await fetchDayInWindows(DAY, full, { spacingMs: 0, minWindowMs: 60_000 });
+  assert.equal(MAX_DAY_REQUESTS, 600);
+  assert.deepEqual([many.ok, many.requests, many.rows.length], [false, 600, 0]);
+  assert.match(many.error!, /request limit of 600 reached/);
+  // Each request takes a minute: none starts at or after the deadline.
+  let clock = 1_000_000;
+  const slow: WindowFetcher = async () => {
+    clock += 60_000;
+    return { obs: [kagsr('a', D0 + 1_000)], status: { ok: true }, overflow: false };
+  };
+  const late = await fetchDayInWindows(DAY, slow, { spacingMs: 0, now: () => clock, deadlineMs: clock + 120_000 });
+  assert.deepEqual([late.ok, late.requests, late.rows.length], [false, 2, 0]);
+  assert.match(late.error!, /time limit reached/);
+});
+
+test('attempts: days that did not fail first, then the one that failed longest ago; written only while a day has one, by every writer of the index', () => {
+  const idx = emptyRemediationIndex();
+  assert.ok(!indexText(idx).includes('attempts'));
+  recordAttempt(idx, '2025-06-02', true, '2026-11-02T00:00:00.000Z');
+  recordAttempt(idx, '2025-06-01', true, '2026-11-03T00:00:00.000Z');
+  recordAttempt(idx, '2025-06-01', true, '2026-11-04T00:00:00.000Z');
+  assert.deepEqual(idx.attempts!['2025-06-01'], { failures: 2, last: '2026-11-04T00:00:00.000Z' });
+  assert.deepEqual(dayOrder(['2025-06-01', '2025-06-02', '2025-06-04', '2025-06-03'], idx.attempts), ['2025-06-03', '2025-06-04', '2025-06-02', '2025-06-01']);
+  const text = indexText(idx);
+  assert.deepEqual(Object.keys((JSON.parse(text) as RemediationIndex).attempts!), ['2025-06-01', '2025-06-02']);
+  assert.equal(remediationText(JSON.parse(text)), text, 'the re-merge commit keeps them');
+  recordAttempt(idx, '2025-06-01', false, 'x');
+  recordAttempt(idx, '2025-06-02', false, 'x');
+  assert.equal(idx.attempts, undefined);
+});
 
 test('edition: missing rows become events, known rows join or stay unchanged, the day is serialized like a partition', () => {
   const kept = kagsr('k1', D0 + HOUR);

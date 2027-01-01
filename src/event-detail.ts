@@ -1,10 +1,12 @@
 import { join } from 'node:path';
 import { SCHEMA_VERSION } from './config.js';
-import { nodeToFeature, writeIfChanged } from './bitemporal.js';
+import { eachObservation, nodeToFeature, writeIfChanged } from './bitemporal.js';
+import { numberOf } from './canonical.js';
+import { ROW_REVISED_REASON } from './oplog.js';
 import { FUTURE_LEEWAY_MS, NOTICE } from './summaries.js';
-import type { EventNode } from './types.js';
+import type { EventNode, Observation } from './types.js';
 import { feedIdTimeMs } from './ulid.js';
-import { isoFromMs } from './util.js';
+import { isoFromMs, round6 } from './util.js';
 
 /**
  * Per-hour detail files (EVT-5): `v1/detail/<YYYY-MM-DDTHH>.geojson`, one FeatureCollection per UTC hour of the days
@@ -13,6 +15,9 @@ import { isoFromMs } from './util.js';
  * 2.3 MB, 270 KB brotli) and, near midnight or when the day did not name the event, a neighbouring day as well; the
  * event's own hour is about 1/24 of that, and the agencies' sibling solutions of a large quake (within 60 s) sit in the
  * same hour or, within 60 s of the hour, in the next or previous one.
+ *
+ * Two members are on these files alone (SHLTR-189): `feed.history[]`, what each revision of the event reported, from
+ * the observation log, and the errors of the published solution where its source gives them.
  *
  * Every hour from the first published day's 00 h to the hour of now + the 10-minute future leeway has a file, empty or
  * not, so a missing file never means "no event". The bytes hold no run clock (`metadata.generated` is the newest ingest
@@ -47,6 +52,99 @@ export interface EventDetailPointer {
 }
 
 export const hourKey = (ms: number): string => isoFromMs(ms).slice(0, 13);
+
+/** The most versions one event's `feed.history` lists, the latest ones: the hour files stay small in a long swarm of
+ *  revisions. */
+export const HISTORY_MAX_ENTRIES = 50;
+
+/** One version of an event (APIs.md, Event detail: `feed.history`): what one network reported at one revision. A value
+ *  the report did not carry is absent. */
+export interface HistoryEntry {
+  revision: number;
+  observedAt: string;
+  originTime: string;
+  latitude: number;
+  longitude: number;
+  depthKm?: number;
+  magnitude?: number;
+  magnitudeType?: string;
+  status?: string;
+  network: string;
+}
+
+const historyEntry = (o: Observation): HistoryEntry => ({
+  revision: o.revision,
+  observedAt: o.ingest_time,
+  originTime: o.event_time,
+  latitude: round6(o.lat),
+  longitude: round6(o.lon),
+  ...(o.depth != null ? { depthKm: o.depth } : {}),
+  ...(o.mag != null ? { magnitude: o.mag } : {}),
+  ...(o.magType != null ? { magnitudeType: o.magType } : {}),
+  ...(o.status != null ? { status: o.status } : {}),
+  network: o.provider,
+});
+
+/** Lines that store a row at the event's unchanged revision (oplog.ts recordRow): they are no version of the event. */
+const isRowOnly = (o: Observation): boolean => o.reason === ROW_REVISED_REASON || (o.reason?.startsWith('correction epoch 3:') ?? false);
+
+/**
+ * The history of each event of `ids` from its observation-log lines, oldest first. A revision is the line that made it:
+ * the first of its number. A withdrawal or a fold reports no solution, so a revision made by one has no entry. A version
+ * that repeats the one before it in everything but its number and time is left out.
+ */
+export function historyOf(lines: Iterable<Observation>, ids: ReadonlySet<string>): Map<string, HistoryEntry[]> {
+  const byId = new Map<string, Map<number, { seq: number; entry: HistoryEntry | null }>>();
+  for (const o of lines) {
+    if (!ids.has(o.feed_id) || isRowOnly(o)) continue;
+    const revisions = byId.get(o.feed_id) ?? byId.set(o.feed_id, new Map()).get(o.feed_id)!;
+    const held = revisions.get(o.revision);
+    if (held && held.seq <= o.seq) continue;
+    revisions.set(o.revision, { seq: o.seq, entry: o.op === 'observe' || o.op === 'correction' ? historyEntry(o) : null });
+  }
+  const out = new Map<string, HistoryEntry[]>();
+  for (const [id, revisions] of byId) {
+    const entries: HistoryEntry[] = [];
+    let last = '';
+    for (const { entry } of [...revisions.values()].sort((a, b) => a.seq - b.seq)) {
+      if (!entry) continue;
+      const { revision: _revision, observedAt: _observedAt, ...solution } = entry;
+      const key = JSON.stringify(solution);
+      if (key !== last) entries.push(entry);
+      last = key;
+    }
+    if (entries.length) out.set(id, entries.slice(-HISTORY_MAX_ENTRIES));
+  }
+  return out;
+}
+
+/** The published error members and the row field each is read from, under ComCat's names. */
+const SOLUTION_ERRORS = [
+  { key: 'horizontalErrorKm', field: 'horizontalError', max: 20_040 },
+  { key: 'depthErrorKm', field: 'depthError', max: 1_000 },
+  { key: 'magnitudeError', field: 'magError', max: 10 },
+] as const;
+
+/**
+ * The errors of the event's solution, from its chosen row alone: another network's error says nothing about this
+ * solution. A value the source does not give is absent, and so is a 0, which would claim an exact solution.
+ */
+export function solutionErrors(node: EventNode): Partial<Record<(typeof SOLUTION_ERRORS)[number]['key'], number>> {
+  const fields = node.provenance.find((r) => r.chosen)?.fields ?? {};
+  const out: ReturnType<typeof solutionErrors> = {};
+  for (const e of SOLUTION_ERRORS) {
+    const v = numberOf(fields[e.field], { is: 'number', min: 0, max: e.max });
+    if (v != null && v > 0) out[e.key] = v;
+  }
+  return out;
+}
+
+function detailFeature(node: EventNode, history: HistoryEntry[] | undefined): unknown {
+  const feature = nodeToFeature(node, { reviewStatus: true }) as { properties: Record<string, unknown> & { feed: Record<string, unknown> } };
+  Object.assign(feature.properties, solutionErrors(node));
+  if (history) feature.properties.feed['history'] = history;
+  return feature;
+}
 
 /** Where a moved or retired id is now (APIs.md, Event detail: `moved`). */
 export interface MovedEntry {
@@ -116,7 +214,12 @@ export function movedByHour(nodes: Iterable<EventNode>, window: { startMs: numbe
   return out;
 }
 
-export function detailHourJson(hour: string, nodes: EventNode[], moved?: ReadonlyMap<string, MovedEntry>): string {
+export function detailHourJson(
+  hour: string,
+  nodes: EventNode[],
+  moved?: ReadonlyMap<string, MovedEntry>,
+  history?: ReadonlyMap<string, HistoryEntry[]>,
+): string {
   const sorted = [...nodes].sort((a, b) => a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0));
   const generated = sorted.reduce((m, n) => {
     const t = Date.parse(n.lastIngestTime);
@@ -134,7 +237,7 @@ export function detailHourJson(hour: string, nodes: EventNode[], moved?: Readonl
       schema_version: SCHEMA_VERSION,
       attribution: NOTICE,
     },
-    features: sorted.map((n) => nodeToFeature(n, { reviewStatus: true })),
+    features: sorted.map((n) => detailFeature(n, history?.get(n.feedId))),
     // Present only when the hour has an entry; keys in feed-id order, so the bytes follow the events alone.
     ...(moved && moved.size
       ? { moved: Object.fromEntries([...moved].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, e]) => [id, { to: e.to, hour: e.hour }])) }
@@ -144,22 +247,34 @@ export function detailHourJson(hour: string, nodes: EventNode[], moved?: Readonl
 
 /**
  * Writes the hour files for `days` (the run's Pages day files) and returns the manifest pointer, or null without days.
+ * `dataDir` is the data checkout whose observation log gives `feed.history`; without it the files carry none.
  */
 export function writeDetailHours(
   nodes: Iterable<EventNode>,
   days: Iterable<string>,
-  opts: { publicV1: string; nowMs: number },
+  opts: { publicV1: string; nowMs: number; dataDir?: string },
 ): { pointer: EventDetailPointer; files: number; bytes: number; maxBytes: number; moved: number } | null {
   const window = detailWindow(days, opts.nowMs);
   if (!window) return null;
   const { startMs, endMs } = window;
   const all = [...nodes];
   const byHour = new Map<string, EventNode[]>();
+  const ids = new Set<string>();
   for (const n of all) {
     if (!inDetailWindow(n, window)) continue;
     const k = hourKey(n.eventTimeMs);
     (byHour.get(k) ?? byHour.set(k, []).get(k)!).push(n);
+    ids.add(n.feedId);
   }
+  const lines: Observation[] = [];
+  // From the day before: a source's clock can run ahead, so a report can be ingested before its origin time's day.
+  if (opts.dataDir) {
+    eachObservation(opts.dataDir, isoFromMs(startMs - 24 * HOUR_MS).slice(0, 10), (o) => {
+      // Without the source's field vocabulary, most of a line's bytes.
+      if (ids.has(o.feed_id)) lines.push({ ...o, fields: {} });
+    });
+  }
+  const history = historyOf(lines, ids);
   const moved = movedByHour(all, window);
   let files = 0;
   let bytes = 0;
@@ -170,7 +285,7 @@ export function writeDetailHours(
     const hour = hourKey(t);
     const hourMoved = moved.get(hour);
     movedCount += hourMoved?.size ?? 0;
-    const body = detailHourJson(hour, byHour.get(hour) ?? [], hourMoved);
+    const body = detailHourJson(hour, byHour.get(hour) ?? [], hourMoved, history);
     writeIfChanged(join(opts.publicV1, DETAIL_DIR, `${hour}.geojson`), body);
     const b = Buffer.byteLength(body);
     files++;

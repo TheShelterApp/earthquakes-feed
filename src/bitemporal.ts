@@ -230,11 +230,11 @@ export function appendObservations(root: string, obs: Observation[]): void {
   }
 }
 
-/** The observation-log lines of the ingest days from `fromDay` (YYYY-MM-DD) on that the data branch holds (older ingest
- *  months move to the `archive-YYYY-MM` Releases), in seq order. */
-export function readObservations(root: string, fromDay: string): Observation[] {
+/** Gives `visit` each observation-log line of the ingest days from `fromDay` (YYYY-MM-DD) on that the data branch holds
+ *  (older ingest months move to the `archive-YYYY-MM` Releases), in file order: a reader that keeps only a few members
+ *  of a line need not hold the whole log. */
+export function eachObservation(root: string, fromDay: string, visit: (line: Observation) => void): void {
   const dir = dataPaths(root).observationsDir;
-  const out: Observation[] = [];
   const list = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort() : []);
   for (const y of list(dir)) {
     if (!y.startsWith('ingest=')) continue;
@@ -244,11 +244,17 @@ export function readObservations(root: string, fromDay: string): Observation[] {
         if (`${yyyy}-${mm}-${dd}` < fromDay) continue;
         for (const f of list(join(dir, y, mm, dd))) {
           if (!f.endsWith('.ndjson')) continue;
-          for (const line of readFileSync(join(dir, y, mm, dd, f), 'utf8').split('\n')) if (line.trim()) out.push(JSON.parse(line) as Observation);
+          for (const line of readFileSync(join(dir, y, mm, dd, f), 'utf8').split('\n')) if (line.trim()) visit(JSON.parse(line) as Observation);
         }
       }
     }
   }
+}
+
+/** The lines eachObservation gives, in seq order. */
+export function readObservations(root: string, fromDay: string): Observation[] {
+  const out: Observation[] = [];
+  eachObservation(root, fromDay, (o) => out.push(o));
   return out.sort((a, b) => a.seq - b.seq);
 }
 

@@ -72,6 +72,7 @@ forward with the same names, plus:
 | `tiles` | the offline region bundle `{version, url, sizeBytes, sha256}` (from `region-tiles/regions-db.json`), or `null` |
 | `changes` | the day's change log `{path, sha256, size, firstSeq, lastSeq, urls[]}`, or `null` when the day has none yet; `truncated: true` when the published copy ends before the log does (see *Run logs*) |
 | `stats` | the statistics index `{path, url, bytes, sha256, format}`, or `null` when the run published none (see *Statistics*); the index lists every statistics file's `sha256`, so this one signature covers all of them |
+| `providers` | `{count}`: the networks the feed reads, the active entries of [`providers/registry.json`](providers/registry.json), so a client can say how many sources were checked without a constant of its own. Absent from manifests signed before schema 1.1: then name no number |
 
 Signing keys (raw Ed25519 public key, base64). Trust the signer and the standby; a retired key must not be trusted:
 
@@ -242,6 +243,38 @@ quake lie within 60 s of each other: within 60 s of the hour's edge, the neighbo
 events are not in these files (the day files keep their 48-hour markers). The bytes hold no run clock
 (`metadata.generated` is the newest `ingest_time` among the features, or the hour's start), so an hour's file changes
 only when its events do and a deploy uploads only the hours that changed.
+
+**What only these files carry** (schema 1.1). Two additions that the day files and the summaries do not have.
+
+`feed.history[]` is what each revision of the event reported, oldest first, from the observation log:
+
+```json
+{"revision": 5, "observedAt": "2026-12-18T13:07:29.786Z", "originTime": "2026-12-18T12:54:45.000Z",
+ "latitude": 43.8, "longitude": 147.7, "depthKm": 65, "magnitude": 7.2, "magnitudeType": "mwp",
+ "status": "automatic", "network": "usgs"}
+```
+
+- An entry is **one network's report** as it stood at that revision (`network` is its provider id), not the event's
+  top-level solution then: two neighbouring entries of different networks differ because the networks do, not because
+  either moved the quake. `feed.chosen_provider` names the network of the solution shown now.
+- `observedAt` is when the feed learned it (the line's `ingest_time`), `originTime` the origin that report gave.
+  `depthKm`, `magnitude`, `magnitudeType` and `status` are absent when the report had none.
+- An entry whose time, place, depth, magnitude, magnitude type, status and network all equal the entry before it is
+  left out, so revision numbers can skip. So can a revision a withdrawal or a fold made, which reports no solution, and
+  one the log did not take (*What a source may answer*).
+- At most the latest 50. Only lines under the event's own feed id: what was logged under an id before it folded into
+  this one is not listed. `feed.revision` is unchanged and can be larger than the number of entries. Absent when the log
+  has no line for the event.
+
+`properties.horizontalErrorKm`, `properties.depthErrorKm` and `properties.magnitudeError` are the errors of the
+published solution, from the chosen network's row alone (its `horizontalError`, `depthError` and `magError`, ComCat's
+names). Each is absent when that row does not give it, and never 0. There is no error of the origin time. **No source
+gives them in what the feed reads today** (ComCat's GeoJSON answer, which the feed asks for, has none of the three), so
+a client must treat their absence as the normal case.
+
+Measured on the frozen days 2026-11-16 … 12-21 of `data` (39,746 events, 864 hour files): the history is 80,318
+entries, one event reaching the cap, and grows the hour files by 19 % (89.7 → 107.1 MB, the largest 331 → 399 KB);
+building it reads the window's log lines in about 0.7 s of derive.
 
 **`moved`** (share links, 2026-11): a foreign member of the FeatureCollection, present only when the hour has an
 entry: `"moved": {"<feed id>": {"to": "<live feed id>", "hour": "YYYY-MM-DDTHH"}}`, keys in feed-id order. A feed id's

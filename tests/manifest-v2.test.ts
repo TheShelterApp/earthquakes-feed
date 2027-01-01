@@ -20,6 +20,7 @@ import {
   verifyManifestV2,
   type ManifestV1,
 } from '../src/manifest-v2.js';
+import { activeProviders, loadRegistry } from '../src/providers.js';
 
 const COMMIT = '9c1e0d3b5e5f4b0c8f6d1c1d0a2b3c4d5e6f7a8b';
 const v1 = (): ManifestV1 => ({
@@ -231,6 +232,10 @@ test('sign-manifest: a key that is not the published key of its kid writes no v2
   assert.equal(u.output, '');
   assert.match(u.log, /::warning::kid=feed-test has no published public key/);
   assert.match(u.log, /sign-manifest: v2\/manifest\.json kid=feed-test key=unknown-kid /);
+  // The number of sources a client may name is the registry's, signed with the rest (SHLTR-189).
+  const signed = JSON.parse(readFileSync(join(pub, 'v2', 'manifest.json'), 'utf8')) as { payload: string };
+  const payload = JSON.parse(Buffer.from(signed.payload, 'base64').toString('utf8')) as { providers?: { count: number } };
+  assert.deepEqual(payload.providers, { count: activeProviders(loadRegistry()).length });
 
   // The day's change-log on the data checkout is longer than the published copy: the manifest says so.
   const day = new Date(m.generated).toISOString().slice(0, 10);
@@ -316,4 +321,17 @@ test('the pin step pins the published v1 manifest: data_commit, and a frozen day
   } finally {
     rmSync(pub, { recursive: true, force: true });
   }
+});
+
+test('providers.count is carried and validates; without a count the manifest has no providers member', () => {
+  const m = build({ providerCount: 42 });
+  assert.deepEqual(m.providers, { count: 42 });
+  assert.ok(!('providers' in build()));
+  const ajv = new Ajv2020({ allErrors: true, strict: false });
+  addFormats(ajv);
+  const validate = ajv.compile(JSON.parse(readFileSync('schema/manifest-v2.schema.json', 'utf8')) as object);
+  assert.equal(validate(m), true, ajv.errorsText(validate.errors));
+  assert.equal(validate(build()), true, 'a manifest signed before the member stays valid');
+  assert.equal(validate({ ...m, providers: { count: 0 } }), false);
+  assert.equal(validate({ ...m, providers: {} }), false);
 });

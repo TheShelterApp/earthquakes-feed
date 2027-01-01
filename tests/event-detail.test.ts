@@ -4,10 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import Ajv2020 from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
+import { appendObservations } from '../src/bitemporal.js';
 import { Resolver } from '../src/dedup.js';
-import { detailHourJson, hourKey, liveSurvivor, movedByHour, writeDetailHours } from '../src/event-detail.js';
+import { HISTORY_MAX_ENTRIES, detailHourJson, historyOf, hourKey, liveSurvivor, movedByHour, solutionErrors, writeDetailHours, type HistoryEntry } from '../src/event-detail.js';
+import { LogBuffer } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import type { EventNode, RawObs } from '../src/types.js';
+import type { EventNode, Observation, RawObs } from '../src/types.js';
 import { deterministicFeedId, feedIdTimeMs } from '../src/ulid.js';
 
 // EVT-5: one full-fat file per UTC hour of the published days, so the event page reads its event's hour, not the day.
@@ -178,4 +182,144 @@ test('liveSurvivor: the end of a superseded chain when live; null for a tombston
   assert.equal(liveSurvivor(loop1, byId), null);
   assert.equal(liveSurvivor(tomb, byId), null);
   assert.equal(liveSurvivor(bare('efd_01M6Z5Z7N0YS0YZKJ7H5HDQMV5', t, { state: 'superseded' }), byId), null);
+});
+
+// SHLTR-189: what each revision reported (`feed.history`, from the observation log) and the solution's errors.
+
+type DetailFc = { features: { id: string; properties: Record<string, unknown> & { feed: { revision: number; history?: HistoryEntry[] } } }[] };
+
+const featureValidator = (): ((features: unknown[]) => void) => {
+  const ajv = new Ajv2020({ allErrors: true, strict: false });
+  addFormats(ajv);
+  const validate = ajv.compile(JSON.parse(readFileSync(here('../schema/feature.schema.json'), 'utf8')) as object);
+  return (features) => {
+    for (const f of features) assert.equal(validate(f), true, ajv.errorsText(validate.errors));
+  };
+};
+
+/** One event reported and revised by `steps`, with the observation log a run would have written under `root`. */
+function reported(root: string, steps: Partial<RawObs>[]): { node: EventNode; read: () => DetailFc['features'][number] } {
+  const map = new Map<string, EventNode>();
+  const r = new Resolver(map, priorityMap(registry), configMap(registry), NOW);
+  const t = Date.parse('2026-10-05T09:00:00Z');
+  let seq = 0;
+  let node: EventNode | undefined;
+  steps.forEach((over, i) => {
+    const raw = obs('usgs', 'u1', t, { lat: 38, lon: 22, ...over });
+    const ingest = iso(t + (i + 1) * 60_000);
+    const result = r.ingest(raw, ingest);
+    const log = new LogBuffer(seq, ingest);
+    log.recordIngest(raw, result);
+    appendObservations(root, log.lines);
+    seq = log.seq;
+    node = result.node;
+  });
+  const out = mkdtempSync(join(root, 'public-'));
+  return {
+    node: node!,
+    read: () => {
+      writeDetailHours(map.values(), ['2026-10-05'], { publicV1: out, nowMs: NOW, dataDir: root });
+      return (JSON.parse(readFileSync(join(out, 'detail', '2026-10-05T09.geojson'), 'utf8')) as DetailFc).features[0]!;
+    },
+  };
+}
+
+test('feed.history lists each revision oldest first; a revision that repeats the solution before it is left out', () => {
+  const root = mkdtempSync(join(tmpdir(), 'detail-history-'));
+  try {
+    const { read } = reported(root, [
+      { mag: 5.0, status: 'automatic' },
+      { mag: 5.3, status: 'automatic' },
+      // Only the place name changes: a new revision, no new version to show.
+      { mag: 5.3, status: 'automatic', place: 'renamed' },
+      { mag: 5.3, status: 'reviewed', depth: null, magType: null, lat: 38.05, place: 'renamed' },
+    ]);
+    const feature = read();
+    assert.equal(feature.properties.feed.revision, 4, 'feed.revision stays the event\'s own count');
+    assert.deepEqual(feature.properties.feed.history, [
+      { revision: 1, observedAt: '2026-10-05T09:01:00.000Z', originTime: '2026-10-05T09:00:00.000Z', latitude: 38, longitude: 22, depthKm: 10, magnitude: 5, magnitudeType: 'mb', status: 'automatic', network: 'usgs' },
+      { revision: 2, observedAt: '2026-10-05T09:02:00.000Z', originTime: '2026-10-05T09:00:00.000Z', latitude: 38, longitude: 22, depthKm: 10, magnitude: 5.3, magnitudeType: 'mb', status: 'automatic', network: 'usgs' },
+      // A value the report did not carry is absent, not 0 or null.
+      { revision: 4, observedAt: '2026-10-05T09:04:00.000Z', originTime: '2026-10-05T09:00:00.000Z', latitude: 38.05, longitude: 22, magnitude: 5.3, status: 'reviewed', network: 'usgs' },
+    ]);
+    featureValidator()([feature]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('feed.history keeps the latest 50 versions; without an observation log, or a data directory, there is none', () => {
+  const root = mkdtempSync(join(tmpdir(), 'detail-history-cap-'));
+  try {
+    const steps = Array.from({ length: HISTORY_MAX_ENTRIES + 5 }, (_, i) => ({ depth: 10 + i }));
+    const { node, read } = reported(root, steps);
+    const feature = read();
+    const history = feature.properties.feed.history!;
+    assert.equal(history.length, HISTORY_MAX_ENTRIES);
+    assert.deepEqual([history[0]!.revision, history.at(-1)!.revision], [6, 55]);
+    featureValidator()([feature]);
+
+    assert.ok(!detailHourJson('2026-10-05T09', [node]).includes('"history"'));
+    const empty = mkdtempSync(join(root, 'no-log-'));
+    writeDetailHours([node], ['2026-10-05'], { publicV1: empty, nowMs: NOW, dataDir: join(root, 'absent') });
+    assert.ok(!readFileSync(join(empty, 'detail', '2026-10-05T09.geojson'), 'utf8').includes('"history"'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('historyOf: a revision is the line that made it; a withdrawal, a fold and a stored row are no versions', () => {
+  const id = 'efd_01M6Z5Z7N0YS0YZKJ7H5HDQMV0';
+  const line = (seq: number, revision: number, over: Partial<Observation> = {}): Observation => ({
+    seq, op: 'observe', feed_id: id, revision, ingest_time: iso(NOW + seq * 1000), event_time: iso(NOW - H), provider: 'usgs',
+    provider_event_id: 'u1', provider_updated: null, status: null, lat: 1.23456789, lon: 2, depth: null, mag: 4 + revision / 10,
+    magType: null, place: null, fields: {}, ...over,
+  });
+  const lines = [
+    line(3, 2, { provider: 'emsc' }),
+    line(1, 1),
+    // A row that represents nothing in the event, stored at its unchanged revision (oplog.ts recordRow).
+    line(4, 2, { provider: 'geofon', mag: 9, reason: 'correction epoch 3: this row as stored' }),
+    line(5, 3, { op: 'tombstone', reason: 'retracted' }),
+    // The first line of revision 3 is the withdrawal, so this later one is not that revision's solution.
+    line(6, 3, { provider: 'geofon', mag: 9 }),
+    line(7, 4, { op: 'correction', mag: 4.2, provider: 'emsc' }),
+    line(8, 5, { provider: 'emsc', mag: 4.2, status: 'reviewed' }),
+    line(9, 6, { op: 'merge' }),
+    line(2, 1, { feed_id: 'efd_01M6Z5Z7N0YS0YZKJ7H5HDQMV1' }),
+  ];
+  const out = historyOf(lines, new Set([id]));
+  assert.deepEqual([...out.keys()], [id]);
+  // Revision 4 corrects back to what revision 2 showed, which nothing listed since: one entry for both.
+  assert.deepEqual(out.get(id)!.map((e) => [e.revision, e.network, e.magnitude, e.status]), [
+    [1, 'usgs', 4.1, undefined],
+    [2, 'emsc', 4.2, undefined],
+    [5, 'emsc', 4.2, 'reviewed'],
+  ]);
+  assert.equal(out.get(id)![0]!.latitude, 1.234568);
+});
+
+test('solution errors come from the chosen row, and only what its source gives: never 0, never another row\'s', () => {
+  const t = Date.parse('2026-10-05T09:00:00Z');
+  const comcat = { horizontalError: 7.2, depthError: '1.8', magError: 0.05 };
+  const node = (chosen: EventNode['provenance'][number]['fields'], other: EventNode['provenance'][number]['fields'] = {}): EventNode => {
+    const n = bare(deterministicFeedId(t, 10, 120), t);
+    const row = n.provenance[0]!;
+    n.provenance = [{ ...row, fields: chosen }, { ...row, provider: 'emsc', chosen: false, fields: other }];
+    return n;
+  };
+  assert.deepEqual(solutionErrors(node(comcat)), { horizontalErrorKm: 7.2, depthErrorKm: 1.8, magnitudeError: 0.05 });
+  assert.deepEqual(solutionErrors(node({}, comcat)), {});
+  assert.deepEqual(solutionErrors(node({ horizontalError: 0, depthError: '', magError: 'n/a' })), {});
+  assert.deepEqual(solutionErrors(node({ horizontalError: -1, depthError: null, magError: 0.1 })), { magnitudeError: 0.1 });
+
+  const fc = (n: EventNode): DetailFc => JSON.parse(detailHourJson('2026-10-05T09', [n])) as DetailFc;
+  const withErrors = fc(node(comcat)).features[0]!;
+  assert.deepEqual(
+    [withErrors.properties['horizontalErrorKm'], withErrors.properties['depthErrorKm'], withErrors.properties['magnitudeError']],
+    [7.2, 1.8, 0.05],
+  );
+  const without = fc(node({})).features[0]!;
+  for (const key of ['horizontalErrorKm', 'depthErrorKm', 'magnitudeError']) assert.ok(!(key in without.properties), key);
+  featureValidator()([withErrors, without]);
 });

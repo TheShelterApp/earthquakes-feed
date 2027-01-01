@@ -111,6 +111,8 @@ export interface ManifestV2 {
   archives: unknown[];
   /** The statistics index, or null when this run published none (derive_publish off or shadow, or dropped). */
   stats: StatsRef | null;
+  /** The networks the feed reads (SHLTR-189), so a client can say how many sources were checked without a constant. */
+  providers?: { count: number };
 }
 
 /** Bytes of one artifact, keyed by the manifest `path` it is listed under. Missing → throw. */
@@ -121,6 +123,8 @@ export interface BuildInput {
   dataCommit: string;
   read: ArtifactReader;
   tiles?: TilesPointer | null;
+  /** The number of active entries in providers/registry.json; absent gives a manifest without `providers`. */
+  providerCount?: number;
   /** The R2 custom-domain base (e.g. https://data-staging.theshelter.app/) — the preferred origin. */
   r2PublicBase?: string;
   /** The current day's change-log bytes + its key (v1/changes/<day>.ndjson), when one exists. */
@@ -259,6 +263,7 @@ export function buildManifestV2(input: BuildInput): ManifestV2 {
     tiles: input.tiles ?? null,
     archives: v1.archives,
     stats,
+    ...(input.providerCount != null ? { providers: { count: input.providerCount } } : {}),
   };
 }
 

@@ -6,6 +6,7 @@ import { Ed25519Signer, decodePkcs8 } from '@theshelter/signing';
 import { annotate } from './actions-log.js';
 import { DATA_DIR, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
 import { DEFAULT_KID, buildManifestV2, envelopeKeyCheck, manifestV2Bytes, sha256Hex, signManifestV2, type ManifestV1, type TilesPointer } from './manifest-v2.js';
+import { activeProviders, loadRegistry } from './providers.js';
 
 /**
  * Post-commit step of derive.yml: the v2 manifest pins every immutable URL to the data commit,
@@ -51,6 +52,7 @@ const manifest = buildManifestV2({
   v1,
   dataCommit,
   tiles,
+  providerCount: activeProviders(loadRegistry()).length,
   ...(changes ? { changes } : {}),
   // When R2 is the data origin (SD-E2) the manifest advertises it first; absent → Pages/mirrors only.
   ...(process.env.R2_PUBLIC_BASE ? { r2PublicBase: process.env.R2_PUBLIC_BASE } : {}),

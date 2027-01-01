@@ -274,6 +274,21 @@
           ],
           "description": "The representative solution's review status where its source says it (APIs.md, Review status); absent otherwise. On the rolling summaries, the live index and the detail hours (2026-10), not on the day files and partitions."
         },
+        "horizontalErrorKm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Error of the epicentre, km, as the chosen network gives it; absent when it does not. On the detail hours only, as are depthErrorKm, magnitudeError and feed.history."
+        },
+        "depthErrorKm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Error of the depth, km; absent when the chosen network does not give it."
+        },
+        "magnitudeError": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Error of the magnitude; absent when the chosen network does not give it."
+        },
         "feed": {
           "type": "object",
           "required": [
@@ -327,6 +342,62 @@
             },
             "chosen_provider": {
               "type": "string"
+            },
+            "history": {
+              "type": "array",
+              "maxItems": 50,
+              "description": "The event's versions, oldest first, from the observation log: what one network reported at one revision (APIs.md, Event detail). On the detail hours only.",
+              "items": {
+                "type": "object",
+                "required": [
+                  "revision",
+                  "observedAt",
+                  "originTime",
+                  "latitude",
+                  "longitude",
+                  "network"
+                ],
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "observedAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "originTime": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "latitude": {
+                    "type": "number",
+                    "minimum": -90,
+                    "maximum": 90
+                  },
+                  "longitude": {
+                    "type": "number",
+                    "minimum": -180,
+                    "maximum": 180
+                  },
+                  "depthKm": {
+                    "type": "number"
+                  },
+                  "magnitude": {
+                    "type": "number"
+                  },
+                  "magnitudeType": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "network": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
             },
             "aliases": {
               "type": "array",

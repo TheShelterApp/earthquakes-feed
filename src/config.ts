@@ -515,10 +515,15 @@ export interface IdentityRules {
   authorityWindow: boolean;
   densityAsOfPair: boolean;
   largeQuakesInSwarms: boolean;
+  /** A CLEARTEXT_PROVIDERS row only adds to an event another source reports: it never represents one that holds a row of
+   *  an https source, and an event left with such rows alone leaves the live set (Resolver.retractCleartextOnly). Only
+   *  aggregate's Resolver has it (LIVE_RESOLVER_OPTIONS); no epoch does yet, so the offline builders write the same
+   *  bytes as before. */
+  cleartextAddsOnly: boolean;
 }
 export function identityRules(epoch: number): IdentityRules {
   const on = epoch >= 2;
-  return { iscCopies: on, authorityWindow: on, densityAsOfPair: on, largeQuakesInSwarms: on };
+  return { iscCopies: on, authorityWindow: on, densityAsOfPair: on, largeQuakesInSwarms: on, cleartextAddsOnly: false };
 }
 /**
  * The time cap of `densityAsOfPair` (epoch 2, the offline re-merge only; Resolver.densityCapBlocks). A pair whose two
@@ -539,7 +544,8 @@ export const DENSITY_AS_OF_PAIR_MAX_DT_MS = 15_000;
 export function liveIdentityRules(epoch: number): IdentityRules {
   return { ...identityRules(epoch), densityAsOfPair: false };
 }
-/** The rules the live Resolver runs: the current epoch's, the offline-only density rule left out. */
+/** The rules a live Resolver runs unless it is given others: the current epoch's, the offline-only density rule left out.
+ *  aggregate's adds `cleartextAddsOnly` (LIVE_RESOLVER_OPTIONS). */
 export const LIVE_IDENTITY_RULES: IdentityRules = liveIdentityRules(REMERGE_EPOCH);
 /**
  * ISC's copies of other agencies' origins (epoch 2, `iscCopies`; APIs.md, *ISC*), by the ISC `Author` code: the
@@ -606,7 +612,11 @@ export const MAX_PAIR_DT_MS = 60_000;
 export const MAX_PROVIDER_ROWS_PER_EVENT = 16;
 /** What aggregate builds its Resolver with. Live only: backfill, onboarding, the history build and the re-merge share the
  *  identity rules but not the row limit, so what they publish does not depend on it. */
-export const LIVE_RESOLVER_OPTIONS = { pairPrefilterMs: MAX_PAIR_DT_MS, maxProviderRows: MAX_PROVIDER_ROWS_PER_EVENT } as const;
+export const LIVE_RESOLVER_OPTIONS = {
+  pairPrefilterMs: MAX_PAIR_DT_MS,
+  maxProviderRows: MAX_PROVIDER_ROWS_PER_EVENT,
+  rules: { ...LIVE_IDENTITY_RULES, cleartextAddsOnly: true } as IdentityRules,
+} as const;
 /** The regular heal (FEED-6): every aggregate run that is not an epoch heal runs the same op:merge pass over every live
  *  event of the hot window (Resolver.heal, heal.ts runFeedSideSteps), so a rule change, or a pair a report's merge pass
  *  did not reach (a mint folds nothing; a moderate-event join waits for mutual best), folds on the next run instead of on
@@ -929,8 +939,9 @@ export const ABSENCE_WATCH_DAYS = 10;
 export const FETCH_LIMIT = envNumber('FETCH_LIMIT', 5000);
 
 // --- what one source may add (src/budget.ts) ---
-/** The sources asked over plain http (their `base` in providers/registry.json; no https host serves the same data):
- *  they have the smaller day budget. */
+/** The sources asked over plain http (their `base` in providers/registry.json; no https host serves the same data), the
+ *  only ones loadRegistry accepts such a base for. Nothing vouches for what arrives from them, so on the live path they
+ *  only add rows to events an https source reports (src/cleartext.ts); they also have the smaller day budget. */
 export const CLEARTEXT_PROVIDERS: ReadonlySet<string> = new Set(['koeri', 'mexico']);
 /** The most bytes the events and rows of one source take up in one UTC event day of the event map (the day of the event
  *  that holds a row, not of the row), for a source on https and for a CLEARTEXT_PROVIDERS one. On 2026-12-20, the largest day so far, the largest share is about

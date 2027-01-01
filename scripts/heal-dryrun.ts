@@ -17,8 +17,8 @@
  *
  * The report lists every group the heal folds (each member's providers, solution, distance and
  * Δt to the survivor, the op:merge reason) with sanity flags for a false merge, the held solutions the run withdraws
- * (round 26, Resolver.retractHeld), the coordinate-
- * less retraction, the lines it would append (validated against observation.schema.json), and
+ * (round 26, Resolver.retractHeld), the events only plain http sources report (Resolver.retractCleartextOnly), the
+ * coordinate-less retraction, the lines it would append (validated against observation.schema.json), and
  * every live M ≥ 5.5 pair within 50 km / 60 s that stays split, with the gate that keeps it so.
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,8 +27,8 @@ import { join, resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { loadState } from '../src/bitemporal.js';
-import { EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HOT_WINDOW_DAYS, LIVE_IDENTITY_RULES, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, liveIdentityRules } from '../src/config.js';
-import { HELD_REASON, REHOMED_REASON_PREFIX, Resolver } from '../src/dedup.js';
+import { EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, liveIdentityRules } from '../src/config.js';
+import { CLEARTEXT_ONLY_REASON, HELD_REASON, REHOMED_REASON_PREFIX, Resolver } from '../src/dedup.js';
 import { REDERIVED_REASON, runFeedSideSteps } from '../src/heal.js';
 import { haversineKm } from '../src/geo.js';
 import { LogBuffer } from '../src/oplog.js';
@@ -66,7 +66,7 @@ if (epochArg != null && !/^(0|[1-9][0-9]*)$/.test(epochArg)) {
   console.error(`heal-dryrun: --epoch must be an integer of 0 or more, not ${JSON.stringify(epochArg)}`);
   process.exit(2);
 }
-const rules = epochArg != null ? liveIdentityRules(Number(epochArg)) : LIVE_IDENTITY_RULES;
+const rules = epochArg != null ? { ...liveIdentityRules(Number(epochArg)), cleartextAddsOnly: LIVE_RESOLVER_OPTIONS.rules.cleartextAddsOnly } : LIVE_RESOLVER_OPTIONS.rules;
 const resolver = new Resolver(state.eventMap, priorityMap(registry), configMap(registry), nowMs, { ...LIVE_RESOLVER_OPTIONS, rules });
 const log = new LogBuffer(head.seq, ingestTime);
 const scratch = mkdtempSync(join(tmpdir(), 'heal-dryrun-'));
@@ -79,9 +79,13 @@ const isRehome = (l: Observation): boolean => l.op === 'tombstone' && (l.reason 
 const isHeld = (l: Observation): boolean => l.op === 'tombstone' && l.reason === HELD_REASON;
 const rehomes = log.lines.filter(isRehome);
 const heldLines = log.lines.filter(isHeld);
-const afterRetraction = log.lines.filter((l) => l.op === 'tombstone' && !isRehome(l) && !isHeld(l)).length;
+// An event only plain http sources report (Resolver.retractCleartextOnly).
+const isCleartextOnly = (l: Observation): boolean => l.op === 'tombstone' && l.reason === CLEARTEXT_ONLY_REASON;
+const cleartextLines = log.lines.filter(isCleartextOnly);
+const isRetraction = (l: Observation): boolean => l.op === 'tombstone' && !isRehome(l) && !isHeld(l) && !isCleartextOnly(l);
+const afterRetraction = log.lines.filter(isRetraction).length;
 const retractions = log.lines
-  .filter((l) => l.op === 'tombstone' && !isRehome(l) && !isHeld(l))
+  .filter(isRetraction)
   .map((l) => ({ raw: { provider: l.provider, eventTimeMs: Date.parse(l.event_time), mag: l.mag, depth: l.depth }, result: { node: state.eventMap.get(l.feed_id)! } }));
 const merges = log.lines
   .filter((l) => l.op === 'merge')
@@ -93,6 +97,7 @@ if (
   side.retracted !== retractions.length ||
   side.rehomed + side.stranded !== rehomes.length ||
   side.held !== heldLines.length ||
+  side.cleartextRetracted !== cleartextLines.length ||
   side.rederived !== rederivedLines.length
 ) {
   throw new Error('dry run: the logged lines disagree with the step result');
@@ -115,9 +120,9 @@ if (epochArg != null) md.push('', `Identity rules of re-merge epoch ${epochArg} 
 md.push('');
 md.push(`Data: head seq ${head.seq} @ ${head.ingest_time}; simulated run at ${ingestTime}; event_map days loaded: ${loadDays} (${before.size} nodes, ${liveBefore.length} live); hot window from ${isoFromMs(hotFloor)} (${liveBefore.filter((n) => n.eventTimeMs >= hotFloor).length} live nodes).`);
 md.push('');
-md.push(`| lines | op:tombstone (retraction) | op:tombstone (held) | op:merge | op:correction | schema-invalid | seq contiguous from ${head.seq + 1} |`);
-md.push('|---|---|---|---|---|---|---|');
-md.push(`| ${log.lines.length} | ${afterRetraction} | ${heldLines.length} | ${log.lines.filter((l) => l.op === 'merge').length} | ${log.lines.filter((l) => l.op === 'correction').length} | ${invalid.length} | ${seqOk ? 'yes' : 'NO'} |`);
+md.push(`| lines | op:tombstone (retraction) | op:tombstone (held) | op:tombstone (plain http only) | op:merge | op:correction | schema-invalid | seq contiguous from ${head.seq + 1} |`);
+md.push('|---|---|---|---|---|---|---|---|');
+md.push(`| ${log.lines.length} | ${afterRetraction} | ${heldLines.length} | ${cleartextLines.length} | ${log.lines.filter((l) => l.op === 'merge').length} | ${log.lines.filter((l) => l.op === 'correction').length} | ${invalid.length} | ${seqOk ? 'yes' : 'NO'} |`);
 md.push('');
 
 // --- retraction ---
@@ -154,6 +159,13 @@ md.push('A regional agency\'s solution outside its own region that no event take
 md.push('');
 for (const l of heldLines) md.push(`- ${l.provider}:${l.provider_event_id} ${l.event_time} M${l.mag ?? '?'} ${l.status ?? ''} ${fmt(l.lat, 2)}, ${fmt(l.lon, 2)} ${l.place ?? ''} (${l.feed_id}${state.eventMap.get(l.feed_id)?.state === 'tombstoned' ? ', tombstoned' : ''})`);
 if (!heldLines.length) md.push('None.');
+md.push('');
+
+// --- events only plain http sources report ---
+md.push(`## Events only plain http sources report (${cleartextLines.length} rows withdrawn)`);
+md.push('');
+for (const l of cleartextLines) md.push(`- ${l.provider}:${l.provider_event_id} ${l.event_time} M${l.mag ?? '?'} ${fmt(l.lat, 2)}, ${fmt(l.lon, 2)} ${l.place ?? ''} (${l.feed_id})`);
+if (!cleartextLines.length) md.push('None.');
 md.push('');
 
 // --- re-derived representatives (round 27) ---

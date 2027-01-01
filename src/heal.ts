@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { annotate } from './actions-log.js';
 import { HEAL_EPOCH, HEAL_MAX_FOLDS_PER_RUN, HEAL_TIME_LIMIT_MS, dataPaths } from './config.js';
-import { type FoldResult, HELD_REASON, type HealLimit, type HealPosition, type IngestResult, type Resolver } from './dedup.js';
+import { CLEARTEXT_ONLY_REASON, type FoldResult, HELD_REASON, type HealLimit, type HealPosition, type IngestResult, type Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
 import { byIngestOrder } from './quality.js';
 import type { EventNode, RawObs } from './types.js';
@@ -116,6 +116,9 @@ export interface FeedSideResult {
   /** Events whose representative was re-derived (Resolver.rederiveOutranked, round 27; one op:correction line each). */
   rederived: number;
   heldByProvider: Record<string, number>;
+  /** Rows withdrawn because only plain http sources report their event (Resolver.retractCleartextOnly; one op:tombstone
+   *  line each). */
+  cleartextRetracted: number;
 }
 
 /** What feedSideSteps did, in order, before anything is logged. */
@@ -128,6 +131,8 @@ export interface FeedSideSteps {
   heal: FoldResult;
   /** The held solutions' withdrawal (empty when `withdrawals` is off). */
   held: { raw: RawObs; result: IngestResult }[];
+  /** The withdrawal of events only plain http sources report (empty when `withdrawals` is off). */
+  cleartextOnly: { raw: RawObs; result: IngestResult }[];
 }
 
 /** Called after each step, before the next one runs (aggregate logs there: a log line reads the event as the step left
@@ -139,15 +144,16 @@ export interface FeedSideSink {
   rederived?(x: FeedSideSteps['rederived']): void;
   heal?(x: FeedSideSteps['heal']): void;
   held?(x: FeedSideSteps['held']): void;
+  cleartextOnly?(x: FeedSideSteps['cleartextOnly']): void;
 }
 
 /** The feed-side identity steps, in the one order every caller runs them (the rule lives here once): the coordinate-less
  *  retraction, the copy re-home pass (FEED-2), the re-point guard's pass (round 14), the representative re-derivation
  *  (round 27), the heal (Resolver.heal: every fold when `healDue`, else at most `maxFolds` within `limit`), then the
- *  held solutions' withdrawal (round 26). It changes the Resolver's event map and returns what it did; it logs nothing
- *  itself (`sink` sees each step's result as soon as it is made). `withdrawals: false` (the offline re-merge, src/remerge.ts) skips the
- *  two steps that withdraw rows, so an offline layer never splices a row out of an immutable asset. aggregate's
- *  runFeedSideSteps passes `withdrawals: true`. */
+ *  held solutions' withdrawal (round 26) and that of the events only plain http sources report. It changes the
+ *  Resolver's event map and returns what it did; it logs nothing itself (`sink` sees each step's result as soon as it is
+ *  made). `withdrawals: false` (the offline re-merge, src/remerge.ts) skips the three steps that withdraw rows, so an
+ *  offline layer never splices a row out of an immutable asset. aggregate's runFeedSideSteps passes `withdrawals: true`. */
 export function feedSideSteps(
   r: Resolver,
   ingestTime: string,
@@ -166,13 +172,16 @@ export function feedSideSteps(
   sink.heal?.(heal);
   const held = o.withdrawals ? r.retractHeld(ingestTime) : [];
   sink.held?.(held);
-  return { retractions, rehomed, stranded, rederived, heal, held };
+  const cleartextOnly = o.withdrawals ? r.retractCleartextOnly(ingestTime) : [];
+  sink.cleartextOnly?.(cleartextOnly);
+  return { retractions, rehomed, stranded, rederived, heal, held, cleartextOnly };
 }
 
 /** aggregate's feed-side steps, after the provider paths of the run (feedSideSteps, withdrawals on): the coordinate-less
  *  retraction (every run; a no-op once nothing is left), the copy re-home pass (every run, FEED-2) and, when
  *  `healDue`, the one-time heal (Resolver.heal) and its marker, else the regular heal (FEED-6), then the held
- *  solutions' withdrawal (Resolver.retractHeld, round 26). Before the heal, the events whose stored representative
+ *  solutions' withdrawal (Resolver.retractHeld, round 26) and that of the events only plain http sources report
+ *  (Resolver.retractCleartextOnly). Before the heal, the events whose stored representative
  *  the current rules outrank are re-derived (Resolver.rederiveOutranked, round 27). Every change is logged through
  *  `log` like the normal path: op:tombstone per withdrawn row (with a reason), op:merge per fold, op:correction per heal
  *  survivor and per re-derived event. The regular heal has HEAL_TIME_LIMIT_MS by `now` (the wall clock; tests pass their
@@ -249,6 +258,11 @@ export function runFeedSideSteps(
         heldByProvider[raw.provider] = (heldByProvider[raw.provider] ?? 0) + 1;
       }
     },
+    // Events whose rows are all of plain http sources (src/cleartext.ts): the same lines with CLEARTEXT_ONLY_REASON. A
+    // no-op once none is left.
+    cleartextOnly(rows) {
+      for (const { raw, result } of rows) log.record(raw, result, 'tombstone', CLEARTEXT_ONLY_REASON);
+    },
   });
   return {
     retracted: steps.retractions.length,
@@ -259,6 +273,7 @@ export function runFeedSideSteps(
     regularHeal,
     held: steps.held.length,
     heldByProvider,
+    cleartextRetracted: steps.cleartextOnly.length,
     rederived: steps.rederived.length,
   };
 }

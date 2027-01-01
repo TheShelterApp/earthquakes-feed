@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { errorLine } from './actions-log.js';
 import { admissionFields, admitRows } from './admit.js';
-import { BACKFILL_FETCH_TIMEOUT_MS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
+import { BACKFILL_FETCH_TIMEOUT_MS, CLEARTEXT_PROVIDERS, FETCH_LIMIT, FETCH_TIMEOUT_MS, HOT_WINDOW_DAYS, QUERY_LOOKBACK_MS, REGISTRY_PATH } from './config.js';
 import { CUSTOM_ADAPTERS, timeReading } from './custom.js';
 import { type ParseStats, isNoData, parseFdsnText, parseGeoJSON } from './fdsn.js';
 import { AnswerTooLargeError } from './fetch-body.js';
@@ -11,8 +11,19 @@ import { type FetchResult, fetchText, isoFromMs } from './util.js';
 /** The GET every FDSN query goes through (util.ts fetchText); tests pass their own. */
 export type Fetcher = (url: string, timeoutMs: number) => Promise<FetchResult>;
 
+/** The registry. A base (or fallback base) that is not https is refused, for an inactive source too, unless it is the plain
+ *  http base of a CLEARTEXT_PROVIDERS source: such a source gets the narrower role of src/cleartext.ts, so it is named in
+ *  config.ts first. */
 export function loadRegistry(path = REGISTRY_PATH): ProviderConfig[] {
   const raw = JSON.parse(readFileSync(path, 'utf8')) as { providers: ProviderConfig[] };
+  for (const p of raw.providers) {
+    for (const url of [p.base, p.fallbackBase]) {
+      if (url == null) continue;
+      const scheme = URL.canParse(url) ? new URL(url).protocol : '';
+      if (scheme === 'https:' || (scheme === 'http:' && CLEARTEXT_PROVIDERS.has(p.id))) continue;
+      throw new Error(`providers registry: ${p.id} has a base that is not an https URL (${url}); a source with no https service is listed in CLEARTEXT_PROVIDERS (src/config.ts) first`);
+    }
+  }
   return raw.providers;
 }
 

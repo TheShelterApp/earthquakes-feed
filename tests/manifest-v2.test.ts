@@ -141,6 +141,8 @@ test('carries the SD-E3 changes ref when provided; null otherwise', () => {
   assert.equal(m.changes?.lastSeq, 8812345);
   assert.equal(m.changes?.size, bytes.byteLength);
   assert.match(m.changes!.sha256, /^[0-9a-f]{64}$/);
+  assert.ok(!('truncated' in m.changes!), 'a whole change-log says nothing');
+  assert.equal(build({ changes: { path: 'v1/changes/2026-09-05.ndjson', bytes, truncated: true } }).changes?.truncated, true);
   assert.equal(build().changes, null, 'no changes input → changes: null');
 });
 
@@ -150,6 +152,8 @@ test('the payload validates against schema/manifest-v2.schema.json; a bad data_c
   const validate = ajv.compile(JSON.parse(readFileSync('schema/manifest-v2.schema.json', 'utf8')) as object);
   assert.equal(validate(build()), true, ajv.errorsText(validate.errors));
   assert.equal(validate(build({ tiles: { version: '1.0.0', url: 'https://x/y.gz', sizeBytes: 1, sha256: 'a'.repeat(64) } })), true, ajv.errorsText(validate.errors));
+  const changes = { path: 'v1/changes/2026-09-05.ndjson', bytes: new TextEncoder().encode('{"seq":1}\n'), truncated: true };
+  assert.equal(validate(build({ changes })), true, ajv.errorsText(validate.errors));
   assert.equal(validate({ ...build(), data_commit: 'short' }), false);
   assert.throws(() => build({ dataCommit: 'HEAD' }), /full git sha/);
 });
@@ -227,6 +231,22 @@ test('sign-manifest: a key that is not the published key of its kid writes no v2
   assert.equal(u.output, '');
   assert.match(u.log, /::warning::kid=feed-test has no published public key/);
   assert.match(u.log, /sign-manifest: v2\/manifest\.json kid=feed-test key=unknown-kid /);
+
+  // The day's change-log on the data checkout is longer than the published copy: the manifest says so.
+  const day = new Date(m.generated).toISOString().slice(0, 10);
+  const signedChanges = (): { lastSeq: number; truncated?: boolean } => {
+    const r = run('feed-test');
+    assert.equal(r.status, 0, r.log);
+    const env = JSON.parse(readFileSync(join(pub, 'v2', 'manifest.json'), 'utf8')) as { payload: string };
+    return (JSON.parse(Buffer.from(env.payload, 'base64').toString('utf8')) as { changes: { lastSeq: number; truncated?: boolean } }).changes;
+  };
+  mkdirSync(join(pub, 'v1', 'changes'));
+  mkdirSync(join(data, 'changes'));
+  writeFileSync(join(pub, 'v1', 'changes', `${day}.ndjson`), '{"seq":1}\n');
+  writeFileSync(join(data, 'changes', `${day}.ndjson`), '{"seq":1}\n{"seq":2}\n');
+  assert.deepEqual([signedChanges().lastSeq, signedChanges().truncated], [1, true]);
+  writeFileSync(join(data, 'changes', `${day}.ndjson`), '{"seq":1}\n');
+  assert.equal(signedChanges().truncated, undefined);
 });
 
 test('stats: the index pointer is carried with its bytes and sha256 and signed; absent in v1 gives null', async () => {

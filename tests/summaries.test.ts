@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { RETIRED_VISIBLE_MS } from '../src/config.js';
+import { PUBLISHED_BYTES_TARGET, RETIRED_VISIBLE_MS } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
 import { summaries, summaryFeats } from '../src/summaries.js';
@@ -118,6 +118,33 @@ test('summaries: files carry the retired markers, metadata.count and summaries[]
     const hour = JSON.parse(readFileSync(join(root, 'all_hour.geojson'), 'utf8')) as { metadata: { count: number }; features: unknown[] };
     assert.equal(hour.features.length, 0, 'three hours ago is outside the hour window');
     assert.equal(out['all_hour']!.count, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('summaries: a file over its size leaves out a feature far over the usual size, not the events older than it', () => {
+  const at = Date.parse('2026-12-20T12:00:00Z');
+  const root = mkdtempSync(join(tmpdir(), 'efd-summ-size-'));
+  const feat = (id: string, ageMs: number, pad = 0): Parameters<typeof summaries>[0][number] => {
+    const properties = { mag: 7, time: at - ageMs, sig: 700, note: 'n'.repeat(pad), feed: { state: 'live' } };
+    return { feature: { type: 'Feature', id, geometry: null, properties }, timeMs: at - ageMs, mag: 7, sig: 700, live: true, seq: 1, ingestMs: at };
+  };
+  const read = (name: string): { ids: string[]; truncated: boolean | undefined; count: number; minMag: unknown } => {
+    const fc = JSON.parse(readFileSync(join(root, `${name}.geojson`), 'utf8')) as { metadata: { truncated?: boolean; count: number; min_mag?: number }; features: { id: string }[] };
+    return { ids: fc.features.map((f) => f.id), truncated: fc.metadata.truncated, count: fc.metadata.count, minMag: fc.metadata.min_mag };
+  };
+  try {
+    const usual = [1, 2, 3].map((n) => feat(`old${n}`, n * 7_200_000));
+    summaries([feat('huge', 60_000, PUBLISHED_BYTES_TARGET), ...usual], at, root, iso(at));
+    for (const name of ['all_day', '4.5_week', 'significant_week', 'all_month']) {
+      const f = read(name);
+      assert.deepEqual([f.ids, f.truncated, f.count], [['old1', 'old2', 'old3'], true, 3], name);
+    }
+    assert.equal(read('all_day').minMag, undefined, 'and no higher floor');
+    // Within the size nothing is left out, however large one feature is.
+    summaries([feat('large', 60_000, 1_000_000), ...usual], at, root, iso(at));
+    assert.deepEqual([read('all_day').ids.length, read('all_day').truncated], [4, undefined]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

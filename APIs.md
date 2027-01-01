@@ -70,6 +70,7 @@ forward with the same names, plus:
 | `summaries` | v1 entries plus `bytes` and `sha256` of the file |
 | `partitions[]` | v1 entries plus `sha256`; `frozen: true` means the bytes never change again (a day is frozen once it is older than the 10 days the 5-minute run can still revise, delete or add to — see *Late publications*) |
 | `tiles` | the offline region bundle `{version, url, sizeBytes, sha256}` (from `region-tiles/regions-db.json`), or `null` |
+| `changes` | the day's change log `{path, sha256, size, firstSeq, lastSeq, urls[]}`, or `null` when the day has none yet; `truncated: true` when the published copy ends before the log does (see *Run logs*) |
 | `stats` | the statistics index `{path, url, bytes, sha256, format}`, or `null` when the run published none (see *Statistics*); the index lists every statistics file's `sha256`, so this one signature covers all of them |
 
 Signing keys (raw Ed25519 public key, base64). Trust the signer and the standby; a retired key must not be trusted:
@@ -101,7 +102,8 @@ published with a higher floor when it would otherwise exceed the size budget —
 files start at M≥2.5, and a dense week or day escalates one magnitude rung at a time (up
 to M≥5.0). **`metadata.min_mag` is the effective floor — read it, don't infer it from the
 name.** If a file still doesn't fit, its **oldest** features are dropped and
-`metadata.truncated: true` is set: the file covers a shorter span than its window name.
+`metadata.truncated: true` is set: the file covers a shorter span than its window name. Before any of that, a file over
+the budget loses the features over 256 KiB (a usual one is under 2 KB), also with `metadata.truncated: true`.
 `significant` is `sig≥600 || mag≥6` — a predicate, not a floor, so it carries no
 `min_mag` (it can still be truncated). Summary Features are **compact**: full top-level
 properties + `feed` core (`feed_id`, clocks, `state`, `aliases`, `chosen_provider`) but no
@@ -138,7 +140,9 @@ because `metadata.generated` does. The index lists:
 - `deltas[]`: `{name, window_seconds, path, url, from_seq, head_seq, count, bytes, sha256}` for `15m`, `1h`, `6h` and
   `24h`. `/v1/live/delta-<name>.geojson` holds the same compact features of **every** window event whose
   `feed.ingest_seq` is above `from_seq`: everything that changed — a new event, a revision, a fold, a withdrawal —
-  since about `window_seconds` ago. `count` counts every feature, retired markers included.
+  since about `window_seconds` ago. `count` counts every feature, retired markers included. A delta over the size budget
+  of a summary is left out of the list for that run (`live_deltas_omitted` in `status.json`), so do not expect all four:
+  a cursor no listed delta covers goes to step 3.
 - `head_seq`: the knowledge clock all of them reflect (the same in every delta).
 - `features_format`: the serialization of the compact features (1 since 2026-10; 2 with `review_status`, see *Review
   status*). It changes when the feed changes what
@@ -174,7 +178,8 @@ an event for a day in `knowledge/index/live_silent.json` with the previous run's
 map it read, or, for a day a failed run changed, the previous run's Pages copy, each only when its sha256 is the one
 that run recorded (*Repository size*, phase 2). A day without either (a failed derive whose Pages deploy also failed;
 the run logs a warning) has no comparison for that run: its silent changes reach the day files (step 3) but not that
-run's deltas. Events that leave the window and retired markers that stop being
+run's deltas. An event left out of a full day (*Size of a day*) is not a change either: no delta removes it, and it is
+gone from the day file; when the day has room for it again, every delta that covers the run before carries it. Events that leave the window and retired markers that stop being
 published after 48 h are not changes: the first is your time filter, the second repeats a removal you already applied.
 Replayed over the 566 real derive commits of 2026-10-04 03:04 → 10-06 02:57 UTC (246 such changes detected), a client
 polling every 15 minutes, every hour or every 8 hours held exactly the day files of each run it polled, moving after its
@@ -622,6 +627,12 @@ warning), `coordinateless_dropped`
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
 `rederived` when a run re-derived an event's representative (since round 27, same section);
+`budget_dropped` (rows left out over their source's budget for an event day, or over its limit for the day's log),
+`budget_trimmed` (new rows stored without their `fields`, their source being near its budget for an event day),
+`revisions_held` (revisions left out over their source's limit) and `log_lines_shortened` (log lines written without
+their text, their source being over its limit for the day), all four 0 on a usual day (see *What a source may answer*);
+`budget_dropped` and `revisions_held` are also on the source's `providers.<id>` entry when not zero, and then the source
+is in `degraded[]` with `ok: true`;
 the heal run also carries `heal`, and the one-time correction run `correction` (see *Turkey (AFAD)*,
 *California (NCEDC, SCEDC)* and *Canada (NRCan)*). `sweeps.updated` / `sweeps.deleted` hold the outcome (`ok`,
 `http_status`, `latency_ms`, `events_returned`, `error`) of each source's `updatedafter` revision
@@ -723,8 +734,9 @@ absent) when none fits. A value out of range is never moved to the limit. Intege
 `sig` 0 to 10,000, `tsunami` 0 or 1. Numbers: `cdi` and `mmi` 0 to 12, `gap` 0 to 360, `dmin` 0 to 40,000, `rms` 0 to
 1,000, `tz` -1,440 to 1,440. A numeric string counts. Text is at most 512 characters (`ids`, `sources` and `types`
 2,048), a number under a text key is written out, and `url` and `detail` are `https:` links only. The row's own value
-stays in `provenance[].fields` as the source sent it (within *Row admission*'s limits). **`review_status`**
-(`"automatic"` | `"reviewed"`, absent when the source does not say) tells whether the event's solution is its source's
+stays in `provenance[].fields` as the source sent it (within the limits of *Row admission* and *What a source may
+answer*).
+**`review_status`** (`"automatic"` | `"reviewed"`, absent when the source does not say) tells whether the event's solution is its source's
 automatic one or one a seismologist reviewed — the same on each `provenance[]` row for that row (see *Review status*:
 on the rolling summaries, the live and month indexes and the detail hours since 2026-10, on the Pages day files
 `/v1/events/<day>.geojson` of every day since 2026-11-08, and on the NDJSON day partitions of the event days from
@@ -741,7 +753,7 @@ every day). Feed data is under `properties.feed`:
 | `superseded_by` | on a `superseded` feature: the feed id it folded into (`op:merge`); the survivor carries this feature's `aliases[]` |
 | `chosen_provider` | which provenance row won the top-level fields |
 | `aliases[]` | every `provider:native_id` for this event (for realtime dedup) |
-| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (no allowlist; only *Row admission*'s size limits remove a member). Present in day files + partitions; omitted from the compact rolling summaries |
+| `provenance[]` | every reporting provider with its solution + `license`/`attribution`/`doi`, and `fields` = that provider's **complete original vocabulary** (no allowlist; *Row admission*'s size limits remove single members, and a new row stored while its source is over its budget for an event day keeps only `ids`, `auth`, `Author`, `unid` and `source_id`, see *What a source may answer*). Present in day files + partitions; omitted from the compact rolling summaries |
 
 **Row admission.** Every report passes one check ([`src/admit.ts`](src/admit.ts)) between the parsers and identity
 resolution, on the live path, the sweeps, backfill, onboarding, deep history and recovered reports alike. A report
@@ -759,7 +771,9 @@ other value over its limit is removed or cut, and the report is kept:
 
 A member of `fields` whose name or string is over its limit is removed. While the map still has too many members or
 bytes, its largest member goes (ties by name), and `ids`, `auth`, `Author`, `unid` and `source_id` go last. Every
-removal counts in `fields_dropped`. The same report is admitted to the same bytes every run.
+removal counts in `fields_dropped`. The same report is admitted to the same bytes every run. On the live path and in the
+sweeps a second rule can apply after this check: a new row of a source over its budget for an event day is stored with
+those five members only (`budget_trimmed`, *What a source may answer*).
 
 A source record is bounded while it is flattened into `fields` (`flattenScalars`, [`src/util.ts`](src/util.ts)): a
 dotted name of at most 96 characters (checked before the name is built), nesting to a depth of 8, at most 512 members
@@ -1117,7 +1131,8 @@ held solution (`state: "tombstoned"`, an `op:tombstone` line with `reason` "held
 their own region*). Either way the event stays published in the rolling summaries and the Pages day file
 for **48 h after it retired** (the fold or the delete) — **compact and non-live** — so a
 poller that treats absence as "still there" sees the removal once; after that it lives only
-in the day partitions (full-fat, every state). Tombstoned events joined that 48 h
+in the day partitions (full-fat, every state). A day over its size limit leaves its retired events out of all of them
+first (*Size of a day*). Tombstoned events joined that 48 h
 republication on 2026-09-28 (until then they left those files at once). Consumers must drop
 every feature whose `feed.state !== "live"` (or whose `tombstone` is true) — never plot one:
 a tombstoned marker keeps its last solution, which for a retracted placeholder is 0, 0;
@@ -1439,6 +1454,34 @@ request like any other error; the other sources go on.
   and mints no event (`rows_held`; it is looked at again when the source lists it again), a row already stored is revised
   as usual, and two events whose rows together would pass the limit do not fold. The largest count in the published days
   of 2026-08-01 to 12-10 is 4. Backfill, onboarding, deep history and the re-merge have no such limit.
+- **Bytes of one source in one UTC event day** ([`src/budget.ts`](src/budget.ts)): 3 MiB on the live path and in the
+  sweeps, 1 MiB for a plain http source. Counted are the source's rows and 1,200 bytes for each event it represents,
+  retired ones too. A row counts on the day of the event that holds it, not on the day of its own origin time: a new row
+  on the day of the event its ids lead to, a revision on the day of the event it is stored in. A live event with rows
+  from more than one day counts on each of them, since it moves when another row comes to represent it. A row equal to
+  the stored one costs nothing. Over the budget, new rows lose their `fields` first (but not the members the identity
+  rules read: `ids`, `auth`, `Author`, `unid` and `source_id`) and are then left out, the smallest magnitudes before the
+  larger ones; new rows from M3 on of an https source, and revisions of stored rows, may use half as much again. A
+  revision past that leaves the stored row as it is. A row left out withdraws nothing and does not move the source's watermark, and is
+  judged again when the source lists it again (`budget_dropped`). A row stored without its other `fields`
+  (`budget_trimmed`) is so in the event map, the partitions, the day files and its log line, until its source revises
+  the solution and the day has room; the same solution reported again does not bring them back. Two events do not fold
+  while the fold, which leaves a copy of the retired event's rows on its day, would take a source over one and a half
+  times its budget. The largest share of a source in a day of 2026-12-20 was about 0.7 MB.
+- **Observation-log lines of one source** (same file; the bytes are counted per UTC day in
+  `knowledge/index/log_counts.json`): 20 MiB since 00:00 UTC. Every line counts when it is written, whatever its `op` and
+  whichever step it comes from, for the source it names. Past the limit the source's reports wait for the next day (a new
+  id counts in `budget_dropped`, a revision in `revisions_held`). Its withdrawals never wait: they, and the folds and
+  corrections of its events, are applied and logged as usual, but such a line has empty `fields`, no `place`, `status` or
+  `magType`, and at most 256 characters of `reason` (`log_lines_shortened`). It still names the event, the source's id
+  and the solution, so a replay withdraws the same row. Such a line usually has 350 to 480 bytes. The day budgets leave a
+  source at most about 13,400 rows in an event day (the smallest rows, in events another source represents; about 11,000
+  in events of its own), so one that filled every day a run loads and withdrew all of it within an hour would bring the
+  hour's file to at most about 88 MiB; GitHub takes at most 100 MiB. On 2026-12-29 no source wrote more than 652 lines or 0.5 MB, and at most 16 KB in a run.
+- **Revisions of one source** (same file and counts): once the revisions of its known reports have brought 2,000 log
+  lines in a run or 20,000 since 00:00 UTC, or all its lines of the day come to three quarters of the 20 MiB, its further
+  revisions wait (`revisions_held`) for the next run or day; reports under new ids are ingested as usual. A sweep with
+  revisions held keeps its cursor and asks for the same window again.
 - **QuakeML** (earliest solutions, [`src/xml.ts`](src/xml.ts)): a tag holds at most 65,536 characters and 256
   attributes, elements nest at most 64 deep, and a document holds at most 500,000 of them.
 - **Redirects** are followed by hand, at most 5. A request on https never leaves it (one that started over http may move
@@ -1476,7 +1519,8 @@ of 2026-09-29 is M5.3 in the event, M5.71 in its last line). A one-time correcti
 epoch 3) logged each live row of the 10 days not yet frozen whose stored version its newest line did not carry: one
 `op:observe` line each with a `reason` starting "correction epoch 3:", the event unchanged. Older days keep the gap. The
 log replays to the stored rows since then; it never did, and still does not, for rows that backfill or a new source's
-onboarding wrote (they have no line).
+onboarding wrote (they have no line). A line written while its source is over its limit for the day's log has no text
+(*What a source may answer*); the event map has the row in full.
 
 **Filled by backfill.** History before that, and the history of a source added later, comes from `backfill`: one
 window per source and run (hourly), walking each source that has a time-range query backwards into the day
@@ -1553,13 +1597,33 @@ those 26 monthly archives back (2023-07…2025-08, about 760 days), adding about
 2025-07-29…08-02 added 1,695 events to its 8,869 and an ISC row to 1,249 others) and re-rolling every archive. That is
 a deliberate one-off, like a heal, not an automatic step.
 
+## Size of a day
+
+The published events of one UTC day take up at most 7 MiB as partition lines ([`src/fit-days.ts`](src/fit-days.ts); the
+largest day so far is 3.2 MB, 2026-12-20). A day over that is published without some of its events, in its partition, day
+file, detail hours, summaries and indexes alike, until the rest fits. In this order:
+
+1. retired events, the oldest retirement first;
+2. live events only one source lists, below M4.5 or of a plain http source;
+3. the other live events only one source lists;
+4. live events two or more sources list.
+
+In 2 and 3 the source whose events of that step take up the most bytes gives way first, by its smallest magnitude; 4 goes
+by magnitude. The choice depends only on the day's events, so a day keeps its bytes from run to run. An event left out
+stays in the event map, the observation log and the change log, and is published again as soon as the day has room; one
+left out when its day freezes stays in the observation log only. `status.json` counts them: `shed` in all (0 on a usual day),
+`shed_days` by day. `src/validate.ts` warns about a day over 6 MiB. Backfill and the monthly archives do not
+apply this limit.
+
 ## Run logs
 
 Two logs record the runs themselves, beside the observation log: the status history (every aggregate run's
 `status.json`, one line per run) and `changes/YYYY-MM-DD.ndjson` (derive's change log of each day; the current day's
 file is also served as `/v1/changes/<day>.ndjson` from its first line on, by every deploy whether or not that run
 appended to it (before 2026-11-16 only by a run that did), compressed like the day partitions on Pages, always whole: a
-Range request gets the full body). The status history is written to `status/history/YYYY-MM-DD.ndjson`,
+Range request gets the full body). The served copy holds at most 20 MiB: past that it ends at its last whole line within
+them for the rest of the day, `changes_truncated` in `status.json` is true and the signed v2 manifest has
+`changes.truncated: true`; the file on the `data` branch has every line. The status history is written to `status/history/YYYY-MM-DD.ndjson`,
 one file per UTC day of the run's ingest time, since round 17 (2026-10-06); until then it was one file per month,
 `status/history/YYYY-MM.ndjson`, and `status/history/2026-10.ndjson` keeps October's lines from before the switch. Read
 a month's lines in write order: the month file first (where there is one), then the day files by date

@@ -23,7 +23,7 @@
     "magType": { "type": ["string", "null"] },
     "place": { "type": ["string", "null"] },
     "backfilled": { "type": "boolean" },
-    "fields": { "type": "object", "description": "The reporting provider's complete original field vocabulary, within the size limits (APIs.md, Row admission)." },
+    "fields": { "type": "object", "description": "The reporting provider's complete original field vocabulary, within the size limits (APIs.md, Row admission); only ids, auth, Author, unid and source_id on the line of a new row stored while its source is over its budget for the event day, and empty on a line written while its source is over its limit for the day's log (APIs.md, What a source may answer)." },
     "reason": { "type": "string" },
     "superseded_by": { "type": "string" }
   },

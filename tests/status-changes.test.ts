@@ -83,15 +83,37 @@ test('the change-log mirror is written on a run that appended nothing too (every
   const file = join(dir, 'data', '2026-09-05.ndjson');
   const publicV1 = join(dir, 'public', 'v1');
   try {
-    assert.equal(mirrorChangeLog(file, publicV1, '2026-09-05'), false, 'no change-log of the day yet: no copy');
+    assert.equal(mirrorChangeLog(file, publicV1, '2026-09-05'), 'none', 'no change-log of the day yet: no copy');
     assert.equal(existsSync(join(publicV1, 'changes', '2026-09-05.ndjson')), false);
     const nodes = [node({ feedId: 'a', lastSeq: 101 })];
     assert.equal(appendChanges(file, nodes, 100).appended, 1);
     // A later quiet run: nothing appended, a fresh public/ — the copy is still there, where sign-manifest looks for it
     // (v1/changes/<day>.ndjson under PUBLIC_DIR), so the v2 manifest's `changes` is not null.
     assert.equal(appendChanges(file, nodes, 101).appended, 0);
-    assert.equal(mirrorChangeLog(file, publicV1, '2026-09-05'), true);
+    assert.equal(mirrorChangeLog(file, publicV1, '2026-09-05'), 'whole');
     assert.equal(readFileSync(join(dir, 'public', 'v1/changes/2026-09-05.ndjson'), 'utf8'), readFileSync(file, 'utf8'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a change-log over its published size is mirrored up to its last whole line within it, the same lines as it grows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ch-mirror-size-'));
+  const file = join(dir, 'log.ndjson');
+  const copy = join(dir, 'v1', 'changes', '2026-09-05.ndjson');
+  try {
+    const line = (n: number): string => `{"seq":${n},"place":"İzmir"}\n`;
+    const size = Buffer.byteLength(line(1));
+    writeFileSync(file, line(1) + line(2) + line(3));
+    assert.equal(mirrorChangeLog(file, join(dir, 'v1'), '2026-09-05', 3 * size), 'whole');
+    assert.equal(readFileSync(copy, 'utf8'), line(1) + line(2) + line(3));
+    for (const max of [3 * size - 1, 2 * size + 1, 2 * size]) {
+      assert.equal(mirrorChangeLog(file, join(dir, 'v1'), '2026-09-05', max), 'truncated');
+      assert.equal(readFileSync(copy, 'utf8'), line(1) + line(2), `${max} bytes`);
+    }
+    writeFileSync(file, line(1) + line(2) + line(3) + line(4));
+    mirrorChangeLog(file, join(dir, 'v1'), '2026-09-05', 2 * size + 1);
+    assert.equal(readFileSync(copy, 'utf8'), line(1) + line(2));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

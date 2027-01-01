@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -260,6 +260,37 @@ test('a revision of a row that represents nothing changes the feature without a 
     rmSync(client.dir, { recursive: true, force: true });
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a delta over its size is not published; the silent log still reaches back to the bound it would have had', () => {
+  const s = world();
+  run(s, T0 - 12 * H, [obs('usgs', 'us12h', T0 - 13 * H)]);
+  const whole = publish(s, T0);
+  const dir = mkdtempSync(join(tmpdir(), 'live-size-'));
+  try {
+    const nodes = [...s.map.values()];
+    const write = (maxDeltaBytes?: number) => writeLiveIndex(summaryFeats(nodes, T0), nodes, { publicV1: join(dir, 'v1'), nowMs: T0, headSeq: s.seq, ...(maxDeltaBytes ? { maxDeltaBytes } : {}) });
+    assert.deepEqual(write().omitted, []);
+    const largest = whole.index.deltas.at(-1)!;
+    assert.ok(whole.index.deltas.slice(0, -1).every((d) => d.bytes < largest.bytes), 'setup: the 24 h delta is the largest');
+    assert.deepEqual(write(largest.bytes).omitted, [], 'at the limit');
+
+    const out = write(largest.bytes - 1);
+    assert.deepEqual(out.omitted, ['24h']);
+    assert.deepEqual(out.index.deltas, whole.index.deltas.slice(0, -1), 'the others as before');
+    assert.deepEqual(out.index.days, whole.index.days);
+    assert.ok(!(largest.path in out.files) && !existsSync(join(dir, largest.path)), 'no copy of an earlier run is left');
+    // A client whose cursor only the 24 h delta covers finds none and reads the day files.
+    assert.equal(out.index.deltas.find((d) => d.from_seq <= largest.from_seq), undefined);
+    assert.equal(out.oldestFromSeq, largest.from_seq);
+    // A silent change only that delta can carry stays in the log for the run that publishes it again.
+    const entry = { id: 'efd_silent', head_before: largest.from_seq, at: T0 };
+    assert.deepEqual(nextSilentLog([entry], [], s.seq, T0, out.oldestFromSeq), [entry]);
+    assert.deepEqual(nextSilentLog([entry], [], s.seq, T0, Math.min(...out.index.deltas.map((d) => d.from_seq))), [], 'the published deltas alone would drop it');
+  } finally {
+    rmSync(whole.dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

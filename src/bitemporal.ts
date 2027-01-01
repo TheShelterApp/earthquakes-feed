@@ -416,7 +416,8 @@ export function nodeToFeature(node: EventNode, opts?: { compact?: boolean; revie
     chosen_provider: node.chosenProvider,
     aliases: node.aliases,
     // Every provider's original field vocabulary is retained here under `fields`, even fields not surfaced at top
-    // level: no allowlist, only admission's size limits remove a member (admit.ts).
+    // level: no allowlist, only admission's size limits remove a member (admit.ts), and a row stored over its source's
+    // day budget has only the members the identity rules read (budget.ts).
     // (Omitted in compact summary features — full detail lives in the day files/partitions.)
     ...(opts?.compact ? {} : { provenance: node.provenance.map((r) => ({
       provider: r.provider,

@@ -83,6 +83,9 @@ export interface ChangesRef {
   firstSeq: number;
   lastSeq: number;
   urls: string[];
+  /** Present when the day's change-log is over its published size (changes.ts mirrorChangeLog): the file ends at
+   *  `lastSeq` and gains no line for the rest of the day. */
+  truncated?: true;
 }
 
 export interface ManifestV2 {
@@ -121,7 +124,7 @@ export interface BuildInput {
   /** The R2 custom-domain base (e.g. https://data-staging.theshelter.app/) — the preferred origin. */
   r2PublicBase?: string;
   /** The current day's change-log bytes + its key (v1/changes/<day>.ndjson), when one exists. */
-  changes?: { path: string; bytes: Uint8Array };
+  changes?: { path: string; bytes: Uint8Array; truncated?: boolean };
   /**
    * The iOS DataFreshness offline threshold (STOP-4: thresholds live only here). Twice the
    * stale window unless overridden — `stale_after` says "delayed", this says "offline".
@@ -167,7 +170,7 @@ export const PAGES_BASE = `https://${DOMAIN}/`;
 
 export const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 
-function changesRef(c: { path: string; bytes: Uint8Array }): ChangesRef {
+function changesRef(c: NonNullable<BuildInput['changes']>): ChangesRef {
   const lines = new TextDecoder().decode(c.bytes).trimEnd().split('\n').filter(Boolean);
   const seqOf = (line: string): number => (JSON.parse(line) as { seq: number }).seq;
   return {
@@ -177,6 +180,7 @@ function changesRef(c: { path: string; bytes: Uint8Array }): ChangesRef {
     firstSeq: lines.length ? seqOf(lines[0]!) : 0,
     lastSeq: lines.length ? seqOf(lines[lines.length - 1]!) : 0,
     urls: [`${PAGES_BASE}${c.path}`],
+    ...(c.truncated ? { truncated: true as const } : {}),
   };
 }
 

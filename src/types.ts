@@ -18,7 +18,8 @@ export interface RawObs {
   magType: string | null;
   place: string | null;
   knownAliasIds: string[];
-  /** The provider's COMPLETE original field vocabulary: no allowlist, only the size limits of admit.ts. */
+  /** The provider's COMPLETE original field vocabulary: no allowlist, only the size limits of admit.ts; a new report over
+   *  its source's day budget keeps only the members the identity rules read (budget.ts). */
   fields: Extra;
 }
 
@@ -39,7 +40,7 @@ export interface ProvenanceRow {
   license: string;
   attribution: string;
   doi: string | null;
-  /** This provider's COMPLETE original field vocabulary for this report. */
+  /** This provider's original field vocabulary for this report, as RawObs `fields`. */
   fields: Extra;
 }
 
@@ -86,7 +87,8 @@ export interface Observation {
   magType: string | null;
   place: string | null;
   backfilled?: boolean;
-  /** The reporting provider's COMPLETE original field vocabulary. */
+  /** The reporting provider's original field vocabulary, as RawObs `fields`; empty on a line without its text (budget.ts
+   *  LogLimit). */
   fields: Extra;
   /** op:merge only — why the loser (this line's feed_id) folded, and the survivor it folded into. */
   reason?: string;
@@ -191,6 +193,11 @@ export interface ProviderStatus {
   /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
+  /** Rows left out because the source is over its budget for an event day (budget.ts DayBudget) or for the day's log
+   *  lines, and revisions left out over its limits on log lines (LogLimit); absent when none was. Either puts the
+   *  source in `degraded`. */
+  budget_dropped?: number;
+  revisions_held?: number;
   /** The host that answered, when it was the source's `fallbackBase` and not its `base`. */
   via?: string;
   /** ISO time of the newest origin the answer listed (aggregate, FEED-3 frozen check); absent with no rows. */

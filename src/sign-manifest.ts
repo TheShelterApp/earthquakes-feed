@@ -1,10 +1,10 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { Ed25519Signer, decodePkcs8 } from '@theshelter/signing';
 import { annotate } from './actions-log.js';
-import { DATA_DIR, PUBLIC_DIR, SCHEMA_DIR } from './config.js';
+import { DATA_DIR, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
 import { DEFAULT_KID, buildManifestV2, envelopeKeyCheck, manifestV2Bytes, sha256Hex, signManifestV2, type ManifestV1, type TilesPointer } from './manifest-v2.js';
 
 /**
@@ -37,7 +37,15 @@ if (tilesFile && !tiles) console.warn(annotate('warning', `TILES_POINTER ${tiles
 const changesDay = new Date(v1.generated).toISOString().slice(0, 10);
 const changesPath = `v1/changes/${changesDay}.ndjson`;
 const changesLocal = join(PUBLIC_DIR, changesPath);
-const changes = existsSync(changesLocal) ? { path: changesPath, bytes: new Uint8Array(readFileSync(changesLocal)) } : undefined;
+// The published copy is shorter than the data checkout's file once that is over its size limit (changes.ts mirrorChangeLog).
+const changesWhole = join(dataPaths(DATA_DIR).changesDir, `${changesDay}.ndjson`);
+const changes = existsSync(changesLocal)
+  ? {
+      path: changesPath,
+      bytes: new Uint8Array(readFileSync(changesLocal)),
+      truncated: existsSync(changesWhole) && statSync(changesWhole).size > statSync(changesLocal).size,
+    }
+  : undefined;
 
 const manifest = buildManifestV2({
   v1,

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { CHANGE_LOG_PUBLISHED_BYTES } from './config.js';
 import type { EventNode } from './types.js';
 import { geohashEncode } from './geohash.js';
 import { round6 } from './util.js';
@@ -98,11 +99,17 @@ export function appendChanges(file: string, nodes: EventNode[], sinceCursor: num
  * Copy the day's change-log `file` to `<publicV1>/changes/<day>.ndjson` (Pages/R2, hot tailing by Range from the last
  * byte) whenever it exists, not only on a run that appended to it: every deploy starts from an empty public/, so a quiet
  * run would otherwise deploy without it and the signed v2 manifest would say `changes: null` (2026-11-15 audit, derive
- * L1). Returns whether a copy was written.
+ * L1).
+ *
+ * A file over `maxBytes` is copied up to its last whole line within them (`truncated`; the signed v2 manifest then says
+ * `changes.truncated`). The file only grows at its end, so later runs of the day publish the same first lines. `none`:
+ * there is no change-log of the day yet.
  */
-export function mirrorChangeLog(file: string, publicV1: string, day: string): boolean {
-  if (!existsSync(file)) return false;
+export function mirrorChangeLog(file: string, publicV1: string, day: string, maxBytes: number = CHANGE_LOG_PUBLISHED_BYTES): 'none' | 'whole' | 'truncated' {
+  if (!existsSync(file)) return 'none';
+  const bytes = readFileSync(file);
+  const truncated = bytes.length > maxBytes;
   mkdirSync(join(publicV1, 'changes'), { recursive: true });
-  writeFileSync(join(publicV1, 'changes', `${day}.ndjson`), readFileSync(file));
-  return true;
+  writeFileSync(join(publicV1, 'changes', `${day}.ndjson`), truncated ? bytes.subarray(0, bytes.lastIndexOf(0x0a, maxBytes - 1) + 1) : bytes);
+  return truncated ? 'truncated' : 'whole';
 }

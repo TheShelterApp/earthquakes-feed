@@ -276,6 +276,14 @@ export async function fetchRunInputs(
   return { live: l, sweeps: s };
 }
 
+/** A sweep whose rows were not all applied (the run's limit on log lines, budget.ts): its cursor stays where the run
+ *  started, so the next run asks for the same window again, as after an unfinished one. */
+export function keepCursor(run: SweepRun, prev: SweepCursor | undefined): void {
+  run.cursor = prev;
+  run.status.through = prev?.through ?? null;
+  run.status.epoch = prev?.epoch ?? null;
+}
+
 /** The cursors to persist after a run: each sweep's own (unchanged unless it completed). */
 export function nextCursors(prev: SweepCursors, runs: readonly SweepRun[]): SweepCursors {
   const out: SweepCursors = { ...prev };

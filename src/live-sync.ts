@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { SCHEMA_VERSION } from './config.js';
+import { PUBLISHED_BYTES_TARGET, SCHEMA_VERSION } from './config.js';
 import { eventDayKey, nodeToFeature, writeIfChanged } from './bitemporal.js';
 import { dayPartitionFile } from './partitions.js';
 import { FUTURE_LEEWAY_MS, NOTICE, type Feat } from './summaries.js';
@@ -317,13 +317,16 @@ export function liveDeltaJson(name: string, windowSeconds: number, fromSeq: numb
 
 /**
  * Builds the live index from the run's summary candidates (`summaryFeats` over every loaded node) and writes it under
- * `publicV1/live/`. Pure apart from the writes: the same nodes, head and clock give the same bytes.
+ * `publicV1/live/`. Pure apart from the writes: the same nodes, head and clock give the same bytes. `nodes` is every
+ * loaded node, published or not: the deltas' bounds follow the whole log. A delta over `maxDeltaBytes` (it can span the
+ * window's eight days) is not published and not in the index (`omitted`); a client that needed it reads the day files.
+ * `oldestFromSeq` is the lowest `from_seq` of all the deltas, those left out included.
  */
 export function writeLiveIndex(
   feats: Feat[],
   nodes: Iterable<EventNode>,
-  opts: { publicV1: string; nowMs: number; headSeq: number; silent?: ReadonlyArray<SilentChange> },
-): { index: LiveIndex; pointer: LivePointer; files: Record<string, string> } {
+  opts: { publicV1: string; nowMs: number; headSeq: number; silent?: ReadonlyArray<SilentChange>; maxDeltaBytes?: number },
+): { index: LiveIndex; pointer: LivePointer; files: Record<string, string>; omitted: string[]; oldestFromSeq: number } {
   const { publicV1, nowMs, headSeq } = opts;
   const silent = opts.silent ?? [];
   const days = liveWindowDays(nowMs);
@@ -351,14 +354,24 @@ export function writeLiveIndex(
 
   const windowFeats = [...byDay.values()].flat();
   const nodeList = [...nodes];
-  const deltaEntries: LiveDeltaEntry[] = LIVE_DELTAS.map(({ name, seconds }) => {
+  const maxDeltaBytes = opts.maxDeltaBytes ?? PUBLISHED_BYTES_TARGET;
+  const omitted: string[] = [];
+  let oldestFromSeq = headSeq;
+  const deltaEntries: LiveDeltaEntry[] = LIVE_DELTAS.flatMap(({ name, seconds }) => {
     const fromSeq = Math.min(deltaFromSeq(nodeList, nowMs, seconds * 1000), headSeq);
+    oldestFromSeq = Math.min(oldestFromSeq, fromSeq);
     const silentIds = new Set(silent.filter((e) => e.head_before >= fromSeq).map((e) => e.id));
     const picked = windowFeats.filter((f) => f.seq > fromSeq || silentIds.has(idOf(f)));
     const body = liveDeltaJson(name, seconds, fromSeq, headSeq, picked, nowMs);
     const path = `v1/${LIVE_DIR}/delta-${name}.geojson`;
+    if (Buffer.byteLength(body) > maxDeltaBytes) {
+      omitted.push(name);
+      // A copy of an earlier local run (CI starts from an empty public/).
+      rmSync(join(publicV1, path.slice('v1/'.length)), { force: true });
+      return [];
+    }
     files[path] = body;
-    return {
+    return [{
       name,
       window_seconds: seconds,
       path,
@@ -368,7 +381,7 @@ export function writeLiveIndex(
       count: picked.length,
       bytes: Buffer.byteLength(body),
       sha256: sha256Hex(body),
-    };
+    }];
   });
 
   const index: LiveIndex = {
@@ -391,5 +404,7 @@ export function writeLiveIndex(
     index,
     pointer: { path: LIVE_INDEX_PATH, url: `${DOMAIN}/${LIVE_INDEX_PATH}`, head_seq: headSeq, window_days: LIVE_WINDOW_DAYS },
     files,
+    omitted,
+    oldestFromSeq,
   };
 }

@@ -1,5 +1,5 @@
 import { EVENT_MAP_HORIZON_DAYS, LATE_MINT_PROVIDERS } from './config.js';
-import type { Resolver } from './dedup.js';
+import type { IngestResult, Resolver } from './dedup.js';
 import type { LogBuffer } from './oplog.js';
 import { byIngestOrder } from './quality.js';
 import type { RawObs, Watermarks } from './types.js';
@@ -123,7 +123,15 @@ export function revisionSweep(
   const lateMinted: LateMint[] = [];
   const lateWithheld: LateWithheld[] = [];
   let stale = 0;
-  for (const raw of updates) {
+  const apply = (raw: RawObs): void => {
+    const mark = watermarks[raw.provider];
+    // A row over its source's budget for an event day (IngestResult.overBudget) is not applied, so it advances nothing.
+    const refused = (r: IngestResult | null): boolean => {
+      if (!r?.overBudget) return false;
+      if (mark === undefined) delete watermarks[raw.provider];
+      else watermarks[raw.provider] = mark;
+      return true;
+    };
     if (raw.providerUpdatedMs != null) {
       // Clamped like the live path (2026-11-15 audit): a future update stamp from a sweep row must not pin the very
       // watermark the next sweep asks `updatedafter` from.
@@ -131,15 +139,16 @@ export function revisionSweep(
     }
     if (resolver.isOlderThanStored(raw)) {
       stale++;
-      continue;
+      return;
     }
     if (!lateMintProviders.has(raw.provider)) {
       const r = resolver.reviseExisting(raw, ingestTime);
+      if (refused(r)) return;
       if (r && log.recordIngest(raw, r) && r.changed) revisions++;
-      continue;
+      return;
     }
     const out = resolver.reviseOrMintInHotWindow(raw, ingestTime);
-    if (out.kind === 'skipped') continue;
+    if (out.kind === 'skipped') return;
     if (out.kind === 'withheld') {
       lateWithheld.push({
         provider: raw.provider,
@@ -151,14 +160,15 @@ export function revisionSweep(
         km: out.km,
         dtS: out.dtMs / 1000,
       });
-      continue;
+      return;
     }
     const r = out.result;
+    if (refused(r)) return;
     if (out.kind === 'revised') {
       if (log.recordIngest(raw, r) && r.changed) revisions++;
-      continue;
+      return;
     }
-    if (!r.changed) continue;
+    if (!r.changed) return;
     const lagDays = lagDaysOf(raw, ingestTime);
     log.record(raw, r, 'observe', lateMintReason(lagDays));
     lateMinted.push({
@@ -170,6 +180,15 @@ export function revisionSweep(
       eventTime: new Date(raw.eventTimeMs).toISOString(),
       lagDays,
     });
+  };
+  for (const raw of updates) {
+    // A row its source's limit on log lines holds (budget.ts LogLimit) is not applied and does not advance the watermark.
+    // A row older than the stored copy is no revision (skipped as stale), whatever the limit says.
+    const kind = resolver.isOlderThanStored(raw) ? 'same' : resolver.reportKind(raw);
+    if (log.limit?.holds(raw, kind)) continue;
+    const before = log.lines.length;
+    apply(raw);
+    log.limit?.countRevision(raw, kind, log.lines.length - before);
   }
   return { revisions, lateMinted, lateWithheld, stale };
 }

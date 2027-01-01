@@ -1,3 +1,4 @@
+import type { LogLimit } from './budget.js';
 import type { IngestResult, MergeRecord } from './dedup.js';
 import type { EventNode, Observation, Op, RawObs } from './types.js';
 import { isoFromMs, isoOrNull, knownAliasIdsOf } from './util.js';
@@ -92,7 +93,9 @@ export const ROW_REVISED_REASON =
 
 /** The lines one aggregate run appends, with the seq clock they advance. Every change gets its
  *  own seq and the node it changed records it (`lastSeq`, and `firstSeenSeq` on a mint). A row line (recordRow) gets a
- *  seq but changes no node. */
+ *  seq but changes no node.
+ *  Every line goes through `write`, which gives it to `limit` (budget.ts LogLimit, aggregate's): the one place that
+ *  bounds what a source adds to the log, whichever step the line comes from. */
 export class LogBuffer {
   readonly lines: Observation[] = [];
   /** op:merge lines written (normal folds, re-points and the heal). */
@@ -103,12 +106,17 @@ export class LogBuffer {
   constructor(
     public seq: number,
     private readonly ingestTime: string,
+    readonly limit?: LogLimit,
   ) {}
+
+  private write(line: Observation): void {
+    this.lines.push(this.limit?.fit(line) ?? line);
+  }
 
   private merge(m: MergeRecord): void {
     this.seq += 1;
     m.loser.lastSeq = this.seq;
-    this.lines.push(mergeLine(m, this.seq, this.ingestTime));
+    this.write(mergeLine(m, this.seq, this.ingestTime));
     this.merged++;
   }
 
@@ -125,7 +133,7 @@ export class LogBuffer {
     if (r.node.firstSeenSeq < 0) r.node.firstSeenSeq = this.seq;
     const line = observeLine(raw, r, this.seq, this.ingestTime, op);
     if (reason) line.reason = reason;
-    this.lines.push(line);
+    this.write(line);
   }
 
   /** A revision of a row that represents nothing in its event (IngestResult.rowOnly), or a stored row the log did not
@@ -136,7 +144,7 @@ export class LogBuffer {
     this.seq += 1;
     const line = observeLine(raw, r, this.seq, this.ingestTime);
     line.reason = reason;
-    this.lines.push(line);
+    this.write(line);
   }
 
   /** One ingest's line(s): the change (record), a row-only revision (recordRow), or nothing. True when it wrote. */
@@ -159,7 +167,7 @@ export class LogBuffer {
     for (const node of nodes) {
       this.seq += 1;
       node.lastSeq = this.seq;
-      this.lines.push(correctionLine(node, this.seq, this.ingestTime, reason));
+      this.write(correctionLine(node, this.seq, this.ingestTime, reason));
     }
   }
 
@@ -177,7 +185,7 @@ export class LogBuffer {
       const absorbed = merges.filter((m) => m.survivor === node).map((m) => m.loser.feedId);
       this.seq += 1;
       node.lastSeq = this.seq;
-      this.lines.push(correctionLine(node, this.seq, this.ingestTime, `${label}: absorbed ${absorbed.join(', ')}`));
+      this.write(correctionLine(node, this.seq, this.ingestTime, `${label}: absorbed ${absorbed.join(', ')}`));
     }
   }
 }

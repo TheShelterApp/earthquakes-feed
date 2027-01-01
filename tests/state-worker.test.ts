@@ -1424,7 +1424,9 @@ test('state auth: work that settles after its limit leaves the newer work in pla
   await new Promise((resolve) => setImmediate(resolve));
   const c = status(cold.key());
   await until(() => cold.limits.length === 3);
-  assert.equal(reads.length, 2, 'the third request waits for the running read');
+  assert.equal(reads.length, 2, 'no further read is started');
+  assert.equal(cold.limits[2]!.ms, BUCKET_READ_LIMIT_MS, 'the third request waits for the running read');
+  assert.equal(cold.fetches, 0, 'and does not go on to GitHub while it runs');
   reads[1]!(null);
   assert.deepEqual([await b, await c], ['ok', 'ok']);
 });

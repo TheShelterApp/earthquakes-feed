@@ -8,7 +8,6 @@ export const STATUS_URL: string;
 export const GRAPHQL_URL: string;
 /** The canary's source: RULES['alerts:canary'].limits.url (USGS's 4.5_hour summary). */
 export const CANARY_URL: string;
-export const USAGE_QUERY: string;
 
 /** What the evaluator judged: findings, key patterns it could not judge this run, log notes and a one-line summary. */
 export interface Verdict {

@@ -51,6 +51,7 @@ export type RuleId =
   | 'feed:state-backup'
   | 'feed:state-budget'
   | 'feed:state-quota'
+  | 'feed:state-edge-block'
   | 'feed:repo-growth'
   | 'walks'
   | 'platform:api'

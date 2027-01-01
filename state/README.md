@@ -476,9 +476,11 @@ own runs are then the proof.
 **A job meets a block page.** The client fails with kind `edge-block` and does not retry; health raises
 `feed:state-edge-block` (P1) from its own budget read or a job's state step. While it lasts the event map is not read or
 written. **To switch the caller rule off:** Security → WAF → Custom rules → `feed-state-callers` → disable. It takes
-effect within a minute and the next run recovers by itself. If the block stays, it is the allowlist (rule 1: compare its
-list with `routeOf`) or the quota breaker (it never closes these hosts: check its expression,
-platform/docs/runbooks/resource-budget.md section 6).
+effect within a minute and the next run recovers by itself. If the block stays, look at the allowlist (rule 1: compare
+its list with `routeOf`), then at the quota breaker's expression (platform/docs/runbooks/resource-budget.md section 6).
+The breaker never closes the production host. Its stage 1 does close the staging host, until 00:00 UTC:
+`platform:cf-usage` then shows the breaker's stage, and the rehearsal is run again the next day, or once the breaker has
+been opened by hand (same section).
 
 ## A usage line at P1
 

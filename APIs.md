@@ -658,8 +658,11 @@ source's `providers.<id>.parse_ms`
 warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
-`held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
-`rederived` when a run re-derived an event's representative (since round 27, same section);
+`held_retracted` when a run withdrew held solutions, counted in rows (since round 26, see *Regional agencies outside their
+own region*), `rederived` when a run re-derived an event's representative (since round 27, same section);
+`cleartext_held` (reports of a plain http source that no event of an https source takes; also on the source's
+`providers.<id>` entry when it is not zero; usually not 0, and no fault of the source) and, when a run withdrew any,
+`cleartext_retracted` (rows of events only such sources report), see *Sources asked over plain http*;
 `budget_dropped` (rows left out over their source's budget for an event day, or over its limit for the day's log),
 `budget_trimmed` (new rows stored without their `fields`, their source being near its budget for an event day),
 `revisions_held` (revisions left out over their source's limit) and `log_lines_shortened` (log lines written without
@@ -1028,6 +1031,43 @@ one today (the Kumamoto M6.8 of 2026-07-28 and PTWC's `pt26209004`, 44.5 s later
 15.6 and 79.3 km between AEC's and NEIC's solutions; the Nevada one). Older days keep both events: drop a live
 `usgs`-only feature whose id another live feature's `usgs` row lists in `fields.ids`.
 
+## Sources asked over plain http
+
+SSN (`mexico`) and KOERI (`koeri`) have no https service, so nothing vouches for what arrives from them. Since 2027-01
+their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in [`src/config.ts`](src/config.ts),
+[`src/cleartext.ts`](src/cleartext.ts)):
+
+- **They mint no event.** A run applies their reports last, after the other sources' reports, the sweeps and the
+  withdrawals (SSN's superseded preliminary rows among them, *Mexico (SSN)*). One that an event of an https source
+  takes, by the same identity rules as any report, joins it. EMSC's own copy of an SSN or KOERI solution arrives over
+  https and counts. Any other is held: nothing is stored or logged, and it is looked at again when the source lists it
+  again (KOERI lists its last 500 events, four to five days; SSN 15, about half a day). So no event exists, no cell
+  counts as a swarm and no other source's report is withheld because of them.
+- **They represent no event** that holds an https source's row, whatever status they give: the event's time, place and
+  magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
+  fill from them when no other row has one.
+- **They keep no event alive.** When the last https row of an event is withdrawn, the rows of these sources leave with it
+  (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`). Beside a held
+  solution of a regional agency (*Regional agencies outside their own region*) their row does not count either: the event
+  is withdrawn as if it were not there, and the row leaves with it.
+- They fill no history: onboarding and backfill skip them.
+
+The first run with the rule withdraws the events of the hot window that only they report and re-derives the
+representative of the events they represented (`rederived`). Older days, the archives and the history stay as published:
+offline rebuilds keep the former order (`IdentityRules.cleartextAddsOnly` is aggregate's alone).
+
+Measured by replaying the observation log of 2026-12-04 to 2027-01-01 in half-hour steps with and without the rule, over
+the events of 2026-12-13 to 12-28 (16 days, 17,978 live events without it): 953 events only SSN or KOERI report are no
+longer live (about 60 a day; of those whose report joins no other event 646 are below M2, 228 M2 to 3, 43 M3 to 4, 11 M4 to
+5 and 3 larger), and 1,030 events they represented have another agency's solution, in the median 3.5 km and 0.1 magnitude
+from theirs (nine in ten within 7.6 km and 0.3). All three events of M5 and more have another agency's event of M5.0 to
+5.3 within 113 km and 14 s. Of the 25 of M3.5 and more, 21 have another agency's event within 60 s and 200 km, and four
+(M3.5 to M4.5, all SSN's) have none. An event's place decides which grid cell it counts in, so near the swarm limit of 50
+events a cell some groups changed: 30 events came apart (one M5 near Crete on 12-28 into four) and 35 were joined.
+
+The registry loader refuses a `base` or `fallbackBase` that is not https for every other source, so a new plain http
+source is added to `CLEARTEXT_PROVIDERS` first.
+
 ## Regional agencies outside their own region
 
 Since round 26 (2026-10-14) the feed treats some solutions of a regional agency outside its own region (the box the
@@ -1054,9 +1094,10 @@ within 90 s and 400 km). Each stood as an event of its own: OVSICORI-led events 
   magnitude outside Greece (NOA's automatic teleseismic locations) are kept out of the live set unless an event takes
   them: such an event is withdrawn at the end of the run that made it (`state: "tombstoned"`, an `op:tombstone` line
   with `reason` "held: …", status `held_retracted`), so no derive publishes it live, and a report of it changes nothing
-  while it is still held. A held solution that a window joins to another agency's event joins it; one that OVSICORI
-  reviews later, or NOA gives a magnitude, comes back as its own event (same feed id). OVSICORI's reviewed solutions and
-  its solutions inside its region are never held.
+  while it is still held. A row of a source asked over plain http (*Sources asked over plain http*) is no such event: it
+  does not lift the hold, and it is withdrawn with the held solution, under the same `reason`. A held solution that a
+  window joins to another agency's event joins it; one that OVSICORI reviews later, or NOA gives a magnitude, comes back
+  as its own event (same feed id). OVSICORI's reviewed solutions and its solutions inside its region are never held.
 - **OVSICORI's review under a new id** (round 27). OVSICORI's automatic solution (`status` "automatic", `Autor`
   "olDbg…") and its analyst's review (`status` "reviewed", "UNA:…"), published hours later under a higher id while
   the automatic one stays listed, are one quake when the two are each other's best such pair among the live rows and
@@ -1160,9 +1201,9 @@ An event can leave the live set in two ways: an upstream delete (`state: "tombst
 `tombstone: true`) or a fold into another event once revised solutions converge
 (`state: "superseded"`, `superseded_by: <feed_id>`, an `op:merge` line in the observation
 log). The feed's own withdrawals take the delete's path: the coordinate-less retraction below, and since round 26 a
-held solution (`state: "tombstoned"`, an `op:tombstone` line with `reason` "held: …", see *Regional agencies outside
-their own region*). Either way the event stays published in the rolling summaries and the Pages day file
-for **48 h after it retired** (the fold or the delete) — **compact and non-live** — so a
+held solution (`state: "tombstoned"`, an `op:tombstone` line with `reason` "held: …", see *Sources asked over plain http*
+and *Regional agencies outside their own region*). Either way the event stays published in the rolling summaries and the
+Pages day file for **48 h after it retired** (the fold or the delete) — **compact and non-live** — so a
 poller that treats absence as "still there" sees the removal once; after that it lives only
 in the day partitions (full-fat, every state). A day over its size limit leaves its retired events out of all of them
 first (*Size of a day*). Tombstoned events joined that 48 h
@@ -1477,12 +1518,12 @@ request like any other error; the other sources go on.
 - **SSN and KOERI**, the plain http sources, have their own limits. One SSN answer holds at most 1,000 items; an item
   over 16,384 characters is left out and a title is read up to 512. KOERI's list is the page's first `<pre>`: a page
   without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
-  data rows fail the request.
+  data rows fail the request. What their rows may do in the feed is narrower too: *Sources asked over plain http*.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
 - **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
   time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
-  has one. The rest count in `row_cap`: they withdraw nothing and do not move the source's watermark. The largest answer
-  between 2026-11-01 and 12-20 had 2,503 rows (AEC).
+  has one (30 for SSN, whose RSS lists its last 15 items). The rest count in `row_cap`: they withdraw nothing and do not
+  move the source's watermark. The largest answer between 2026-11-01 and 12-20 had 2,503 rows (AEC).
 - **Rows of one source in one event:** 16 on the live path. A report under a new id that would be one more is not stored
   and mints no event (`rows_held`; it is looked at again when the source lists it again), a row already stored is revised
   as usual, and two events whose rows together would pass the limit do not fold. The largest count in the published days
@@ -3133,6 +3174,9 @@ provider is `nrcan` has its magnitude in the chosen row's `fields.Magnitude`.
 
 ## Mexico (SSN)
 
+SSN is asked over plain http, so since 2027-01 its rows only add to events an https source reports (*Sources asked over
+plain http*); what follows is about the rows it lists.
+
 SSN's RSS (`http://www.ssn.unam.mx/rss/ultimos-sismos.xml`, its last 15 items, local time UTC−6) first lists a quick
 solution titled `Preliminar: M 4.4, 85 km al SUROESTE de MAPASTEPEC, CHIS` and replaces it 5 to 25 minutes later with
 the reviewed item (`4.4, 188 km al SUROESTE de MAPASTEPEC, CHIS`). The adapter's id is origin time plus position, so
@@ -3142,10 +3186,12 @@ a magnitude (the title was read for a leading number). Since 2026-10-04 (FEED-5)
 
 - a preliminary item keeps its magnitude and place and is published with `status: automatic`; its `fields.title` is
   SSN's title, read up to 512 characters (*What a source may answer*);
-- once a reviewed SSN solution with an origin within 60 s and a position within 150 km is in the feed, the preliminary
-  row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays published,
-  non-live, for 48 h), on days the manifest does not call frozen; a preliminary item that arrives when its reviewed one
-  is already known is not ingested, so the pair never flips back;
+- once SSN lists a reviewed solution with an origin within 60 s and a position within 150 km, or one is in the feed, the
+  preliminary row leaves its event (`op:tombstone` with a reason; an event with no row left is tombstoned and stays
+  published, non-live, for 48 h), on days the manifest does not call frozen. Since 2027-01 this comes before the run
+  joins SSN's reports, so the reviewed solution can take the preliminary one's place in the same run; when no event of
+  an https source takes it, it is held and the preliminary row leaves all the same. A preliminary item that arrives when
+  its reviewed one is already known is not ingested, so the pair never flips back;
 - the first run after the change withdrew the 6 preliminary rows then in the unfrozen days (dry run on a copy of
   origin/data); older ones stay in the frozen days as they were.
 

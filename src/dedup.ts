@@ -1,5 +1,6 @@
 import {
   AUTHORITY_WINDOW,
+  CLEARTEXT_PROVIDERS,
   COMCAT_ID_PREFIX,
   COMCAT_ID_PROVIDERS,
   COMCAT_LIFECYCLE_PROVIDERS,
@@ -111,6 +112,8 @@ const FAR_WINDOW_MAX_KM = Math.max(0, ...FAR_WINDOWS.map((w) => Math.max(w.maxKm
 const FAR_MIN_PARTNER_MAG = Math.min(Infinity, ...FAR_WINDOWS.map(farMinPartnerMag));
 /** The reason of the op:tombstone line that keeps a held solution out of the live set (Resolver.retractHeld). */
 export const HELD_REASON = "held: a regional agency's solution outside its own region that no other agency's event takes (automatic, or without a magnitude)";
+/** The op:tombstone reason of a row withdrawn because its event holds no row of an https source (retractCleartextOnly). */
+export const CLEARTEXT_ONLY_REASON = 'held: only a source asked over plain http reports this event; its row joins again once an https source does';
 const clamp = (n: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, n));
 /** |a − b| > limit for two magnitudes, with REID_MAG_TOLERANCE of floating-point slack: a difference of exactly the
  *  limit in published steps passes whatever its float error (5.4 − 4.6 = 0.8000000000000007, 8.3 − 7.3 =
@@ -1469,7 +1472,13 @@ export class Resolver {
     };
   }
 
-  /** A partner's own solution ahead of an out-of-region row (outrankedRows, round 26 review), then reviewed >
+  /** A row that only adds to an event (config IdentityRules `cleartextAddsOnly`): of a source asked over plain http. */
+  private addsOnly(r: { provider: string }): boolean {
+    return this.rules.cleartextAddsOnly && CLEARTEXT_PROVIDERS.has(r.provider);
+  }
+
+  /** An https source's row ahead of a plain http one's (addsOnly), then a partner's own solution ahead of an
+   *  out-of-region row (outrankedRows, round 26 review), then reviewed >
    *  provisional > automatic, then richer solution, then newer, then priority, then id (total order).
    *  Two rows of a NEW_ID_PER_REVISION_PROVIDERS provider in one event are two versions of its solution, and the
    *  higher id is the newer one (NRCan: 20260720.0647002, Mw' 4.73, revises 20260720.0647001, Mw' 4.84, and only the
@@ -1480,6 +1489,8 @@ export class Resolver {
     const outranked = Resolver.outrankedRows(rows);
     for (const r of this.supersededAutomaticRows(rows)) outranked.add(r);
     return [...rows].sort((a, b) => {
+      const ct = (this.addsOnly(a) ? 1 : 0) - (this.addsOnly(b) ? 1 : 0);
+      if (ct) return ct;
       const ob = (outranked.has(a) ? 1 : 0) - (outranked.has(b) ? 1 : 0);
       if (ob) return ob;
       const sr = statusRank(b.status) - statusRank(a.status);
@@ -1660,6 +1671,36 @@ export class Resolver {
   reviseExisting(raw: RawObs, ingestTime: string): IngestResult | null {
     const fid = this.findExisting(raw);
     return fid ? this.applyIngest(fid, raw, ingestTime) : null;
+  }
+
+  /** The live event a report of a source asked over plain http may add its row to (src/cleartext.ts): the one its ids lead
+   *  to, else the one the space match finds, when it holds a row of an https source. Like findExisting, it registers
+   *  the report's id under what the space match found. */
+  private httpsEventOf(raw: RawObs): EventNode | undefined {
+    const held = (fid: string | null): EventNode | undefined => {
+      const node = fid ? this.resolveLive(fid) : undefined;
+      return node?.state === 'live' ? node : undefined;
+    };
+    const node = held(this.findById(raw)) ?? held(this.findNear(raw));
+    return node?.provenance.some((r) => !CLEARTEXT_PROVIDERS.has(r.provider)) ? node : undefined;
+  }
+
+  /** Whether joinHttpsEvent would find an event for the report as the map is now; changes nothing. */
+  findsHttpsEvent(raw: RawObs): boolean {
+    const key = `${raw.provider}:${raw.providerEventId}`;
+    const before = this.alias.get(key);
+    const found = this.httpsEventOf(raw) !== undefined;
+    if (before === undefined) this.alias.delete(key);
+    else this.alias.set(key, before);
+    return found;
+  }
+
+  /** Ingest a report of a source asked over plain http (src/cleartext.ts): its row joins, or revises its row in, a live
+   *  event that holds a row of an https source. Never mints and never brings a retired event back; null when there is no
+   *  such event, and then nothing changed. */
+  joinHttpsEvent(raw: RawObs, ingestTime: string): IngestResult | null {
+    const node = this.httpsEventOf(raw);
+    return node ? this.applyIngest(node.feedId, raw, ingestTime) : null;
   }
 
   /** One-time correction (src/correction.ts), first step: `corrected` is a report the feed already holds, read again
@@ -2275,15 +2316,17 @@ export class Resolver {
   }
 
   /** FEED-5: withdraw every preliminary row (preliminary.ts `isPreliminary`, Mexico's SSN) whose reviewed solution is
-   *  in the map: a live row of the same provider, another id, origin within 60 s and position within 150 km. Same path
+   *  known: a live row or one of `reports` (the run's answers, not applied yet), of the same provider under another id,
+   *  origin within 60 s and position within 150 km. aggregate calls it before the reports of plain http sources join
+   *  (src/cleartext.ts), since an event that still holds the preliminary row takes no other id of its source. Same path
    *  as an upstream delete (the event is tombstoned when no row is left, else re-derives its solution and runs the merge
    *  pass). Only events at or after `floorMs` (the first day the manifest does not call frozen), so a frozen day never
    *  changes. Idempotent; deterministic order (event time, feed id, then row), so the log lines replay through
    *  tombstoneProvider. Each entry's `raw` is the withdrawn row as a report, `by` the superseding id. */
-  withdrawSupersededPreliminaries(floorMs: number, ingestTime: string): { raw: RawObs; result: IngestResult; by: string }[] {
+  withdrawSupersededPreliminaries(floorMs: number, ingestTime: string, reports: readonly RawObs[] = []): { raw: RawObs; result: IngestResult; by: string }[] {
     const out: { raw: RawObs; result: IngestResult; by: string }[] = [];
     const live = [...this.eventMap.values()].filter((n) => n.state === 'live');
-    const finals = finalsIndex(live.flatMap((n) => n.provenance));
+    const finals = finalsIndex<ProvenanceRow | RawObs>([...live.flatMap((n) => n.provenance), ...reports]);
     if (!finals.length) return out;
     const nodes = live
       .filter((n) => n.eventTimeMs >= floorMs && n.provenance.some(isPreliminary))
@@ -2292,11 +2335,12 @@ export class Resolver {
       const rows = node.provenance.filter(isPreliminary).sort((a, b) => (a.nativeId < b.nativeId ? -1 : a.nativeId > b.nativeId ? 1 : 0));
       for (const row of rows) {
         if (node.state !== 'live') break;
-        const final = supersedingFinal(row, finals);
+        // A reviewed report under the row's own id is a revision of it.
+        const final = supersedingFinal(row, finals.filter((f) => nativeIdOf(f) !== row.nativeId));
         if (!final) continue;
         const idx = node.provenance.indexOf(row);
         if (idx < 0) continue;
-        out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime), by: final.nativeId });
+        out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime), by: nativeIdOf(final) });
       }
     }
     return out;
@@ -2339,30 +2383,53 @@ export class Resolver {
    *  its rows are withdrawn (one op:tombstone line each, HELD_REASON) and it is tombstoned. Such a solution then joins
    *  an event that takes it when it is reported again (findNear), stays out while it is still held, and brings its
    *  event back once it is not (ingest). A new held report is minted by ingest and withdrawn here in the same run, so
-   *  no derive publishes it live. Event-time order, then feed id, then the rows by provider and native id, so the lines
-   *  replay through tombstoneProvider. A no-op when nothing is held, or when merge=false. */
+   *  no derive publishes it live. A row that only adds to its event (addsOnly) does not count: an event is judged by its
+   *  other rows, and such a row leaves with them. Event-time order, then feed id, then the rows by provider and native
+   *  id, so the lines replay through tombstoneProvider. A no-op when nothing is held, or when merge=false. */
   retractHeld(ingestTime: string): { raw: RawObs; result: IngestResult }[] {
     const out: { raw: RawObs; result: IngestResult }[] = [];
     if (!this.mergePass) return out;
-    const held = (n: EventNode): boolean => n.state === 'live' && n.provenance.length > 0 && n.provenance.every((r) => Resolver.heldSolution(r));
+    const held = (n: EventNode): boolean => {
+      const rows = n.provenance.filter((r) => !this.addsOnly(r));
+      return n.state === 'live' && rows.length > 0 && rows.every((r) => Resolver.heldSolution(r));
+    };
     const nodes = [...this.eventMap.values()]
       .filter((n) => n.eventTimeMs >= this.hotFloor && held(n))
       .sort((a, b) => a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0));
-    for (const node of nodes) {
-      if (!held(node) || this.mergeableNeighbours(node).length) continue;
-      const rows = [...node.provenance].sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0) || (a.nativeId < b.nativeId ? -1 : a.nativeId > b.nativeId ? 1 : 0));
-      for (const row of rows) {
-        const idx = node.provenance.indexOf(row);
-        if (idx < 0) continue;
-        out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime, false) });
-      }
+    for (const node of nodes) if (held(node) && !this.mergeableNeighbours(node).length) out.push(...this.withdrawEvent(node, ingestTime));
+    return out;
+  }
+
+  /** Every run, after retractHeld: each live event left with rows of CLEARTEXT_PROVIDERS alone leaves the live set, beside
+   *  a mergeable neighbour too (config IdentityRules `cleartextAddsOnly`; one op:tombstone line per row,
+   *  CLEARTEXT_ONLY_REASON). That is an event whose last https row was withdrawn, and one stored before such sources
+   *  stopped minting events. Over the hot window, and over the older events this run changed. A later report of the
+   *  source joins the event an https source mints. The order is retractHeld's; a no-op once none is left. */
+  retractCleartextOnly(ingestTime: string): { raw: RawObs; result: IngestResult }[] {
+    if (!this.mergePass || !this.rules.cleartextAddsOnly) return [];
+    return [...this.eventMap.values()]
+      .filter((n) => n.state === 'live' && (n.eventTimeMs >= this.hotFloor || n.lastIngestTime === ingestTime))
+      .filter((n) => n.provenance.length > 0 && n.provenance.every((r) => this.addsOnly(r)))
+      .sort((a, b) => a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0))
+      .flatMap((n) => this.withdrawEvent(n, ingestTime));
+  }
+
+  /** Withdraw every row of an event, by provider and native id, with no fold in between: the event is tombstoned. */
+  private withdrawEvent(node: EventNode, ingestTime: string): { raw: RawObs; result: IngestResult }[] {
+    const out: { raw: RawObs; result: IngestResult }[] = [];
+    const rows = [...node.provenance].sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0) || (a.nativeId < b.nativeId ? -1 : a.nativeId > b.nativeId ? 1 : 0));
+    for (const row of rows) {
+      const idx = node.provenance.indexOf(row);
+      if (idx < 0) continue;
+      out.push({ raw: rowAsReport(row), result: this.withdrawRow(node, idx, ingestTime, false) });
     }
     return out;
   }
 
   /** The live events of the hot window whose stored representative is a row the current rules never let represent
    *  them while they hold another (outrankedRows: an out-of-region row of a REGION_RULES provider beside a partner's
-   *  own solution, round 26 review; supersededAutomaticRows: an automatic row beside its reviewed twin, round 27). An
+   *  own solution, round 26 review; supersededAutomaticRows: an automatic row beside its reviewed twin, round 27; a row
+   *  that only adds to its event beside an https source's, addsOnly). An
    *  event keeps its representative until one of its rows changes, so such an event, positioned before the rule, kept
    *  it (efd_01M4W5P9F0ZAGGCN86AH8ZGDTR, 2026-10-14 03:00: OVSICORI's automatic M4.2 174 km from EMSC's own M4.7).
    *  Each is re-derived (preferred) and moves a revision; event-time order, then feed id. Run before the heal (heal.ts
@@ -2378,7 +2445,7 @@ export class Resolver {
     for (const node of nodes) {
       const chosen = node.provenance.find((r) => r.chosen);
       if (!chosen) continue;
-      if (!Resolver.outrankedRows(node.provenance).has(chosen) && !this.supersededAutomaticRows(node.provenance).includes(chosen)) continue;
+      if (!this.addsOnly(chosen) && !Resolver.outrankedRows(node.provenance).has(chosen) && !this.supersededAutomaticRows(node.provenance).includes(chosen)) continue;
       if (this.preferred(node.provenance) === chosen) continue;
       this.reposition(node);
       node.revision += 1;

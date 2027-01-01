@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { rootCertificates } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { CLEARTEXT_PROVIDERS } from '../src/config.js';
 import { CERT_HINT, PIN_HINT, getText, isPinnedCertError, pinnedCa, pinnedLeaf } from '../src/custom.js';
 import { HISTORY_SOURCES } from '../src/first-solutions.js';
 import { loadRegistry } from '../src/providers.js';
@@ -229,6 +230,7 @@ test('cleartext: only SSN (mexico) and KOERI are fetched over http, and their no
   // refuses port 443 and KOERI does not answer on it.
   const cleartext = registry.filter((p) => p.active && new URL(p.base).protocol === 'http:');
   assert.deepEqual(cleartext.map((p) => p.id).sort(), ['koeri', 'mexico']);
+  assert.deepEqual([...CLEARTEXT_PROVIDERS].sort(), ['koeri', 'mexico']);
   for (const p of cleartext) assert.match(p.notes ?? '', /Cleartext HTTP: .*port 443.*FEED-PROV-L4/, p.id);
   for (const p of registry.filter((x) => x.fallbackBase)) assert.equal(new URL(p.fallbackBase!).protocol, 'https:', p.id);
   // The first-solutions history walk reads the same hosts.

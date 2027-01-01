@@ -22,6 +22,7 @@ import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
 import { capRows } from './row-cap.js';
+import { joinCleartextRows, splitCleartext } from './cleartext.js';
 import { DayBudget, LogLimit, loadLogCounts, saveLogCounts } from './budget.js';
 import type { ProviderStatus, RawObs } from './types.js';
 import { isoFromMs } from './util.js';
@@ -172,10 +173,13 @@ async function main(): Promise<void> {
   // FEED-5: a preliminary report (Mexico's SSN) whose reviewed solution is known, in this answer or in the map, is not
   // ingested; one already in the map is withdrawn below (withdrawSupersededPreliminaries).
   const knownFinals = finalsIndex([...screened, ...[...state.eventMap.values()].filter((n) => n.state === 'live').flatMap((n) => n.provenance)]);
-  const preliminarySkipped = screened.filter((r) => isPreliminary(r) && supersedingFinal(r, knownFinals) != null);
+  const preliminarySkipped = new Set(screened.filter((r) => isPreliminary(r) && supersedingFinal(r, knownFinals) != null));
+  // A source asked over plain http only adds rows to events the https sources report: its reports wait until those, the
+  // sweeps and the withdrawals are done (src/cleartext.ts).
+  const { https, cleartext } = splitCleartext(screened.filter((r) => !preliminarySkipped.has(r)));
   // What one source may add to an event day, over the rows the feed already holds (src/budget.ts): status
   // `budget_dropped`, `budget_trimmed`. After the row cap, before the first report is ingested.
-  const inBudget = budget.admit(preliminarySkipped.length ? screened.filter((r) => !preliminarySkipped.includes(r)) : screened, recovered);
+  const inBudget = budget.admit(https, recovered);
   const raws = inBudget.rows;
   // Deterministic ingest order (idempotency, design §8.10).
   raws.sort(byIngestOrder);
@@ -238,12 +242,6 @@ async function main(): Promise<void> {
     const id = r.spec.provider.id;
     if ((heldAll[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
   }
-  const budgetDropped = [sweepInBudget.droppedBy, budget.refused, logLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
-  const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
-  const budgetTrimmed = inBudget.trimmed + sweepInBudget.trimmed;
-  if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day or for the day's log: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
-  if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
-  if (logLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${logLimit.heldTotal} revisions of sources over their limit on revisions: ${JSON.stringify(logLimit.held)}`, 'Revision limit'));
   const revisions = sweep.revisions;
   const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
@@ -280,13 +278,31 @@ async function main(): Promise<void> {
       comcatTwinsWithdrawn++;
     }
   }
-  // FEED-5: preliminary rows whose reviewed solution is now in the map leave their events (op:tombstone with a reason),
-  // on days the manifest does not call frozen.
-  const preliminarySuperseded = resolver.withdrawSupersededPreliminaries(correctionFloor(nowMs).floorMs, ingestTime);
+  // FEED-5: preliminary rows whose reviewed solution is in the map or in this run's answer leave their events
+  // (op:tombstone with a reason), on days the manifest does not call frozen. Before the reports below join: an event that
+  // still holds the preliminary row would not take the reviewed report, another id of the same source.
+  const preliminarySuperseded = resolver.withdrawSupersededPreliminaries(correctionFloor(nowMs).floorMs, ingestTime, cleartext);
   for (const w of preliminarySuperseded) {
     log.record(w.raw, w.result, 'tombstone', PRELIMINARY_SUPERSEDED_REASON);
     logLine(`  preliminary superseded ${w.raw.provider}:${w.raw.providerEventId} by ${w.by} (${w.result.node.state === 'tombstoned' ? 'event tombstoned' : `event ${w.result.node.feedId} keeps ${w.result.node.provenance.length} row(s)`})`);
   }
+  // The plain http sources' reports: each joins an event an https source reports, or is held (status `cleartext_held`).
+  const joined = { droppedBy: {} as Record<string, number>, trimmed: 0 };
+  const joins = joinCleartextRows(resolver, log, cleartext.sort(byIngestOrder), ingestTime, {
+    admit: (rows) => {
+      const a = budget.admit(rows, recovered);
+      Object.assign(joined, { droppedBy: a.droppedBy, trimmed: a.trimmed });
+      return a.rows;
+    },
+    limit: logLimit,
+  });
+  if (joins.heldTotal) logLine(`aggregate: held ${joins.heldTotal} reports of plain http sources, no https source reports their event: ${JSON.stringify(joins.held)}`);
+  const budgetDropped = [sweepInBudget.droppedBy, joined.droppedBy, budget.refused, logLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
+  const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
+  const budgetTrimmed = inBudget.trimmed + sweepInBudget.trimmed + joined.trimmed;
+  if (budgetDroppedTotal) console.warn(annotate('warning', `aggregate: left out ${budgetDroppedTotal} rows of sources over their budget for an event day or for the day's log: ${JSON.stringify(budgetDropped)}`, 'Day budget'));
+  if (budgetTrimmed) console.warn(annotate('warning', `aggregate: stored ${budgetTrimmed} rows without their fields, their source is near its budget for an event day`, 'Day budget'));
+  if (logLimit.heldTotal) console.warn(annotate('warning', `aggregate: left out ${logLimit.heldTotal} revisions of sources over their limit on revisions: ${JSON.stringify(logLimit.held)}`, 'Revision limit'));
   for (const r of preliminarySkipped) logLine(`  preliminary skipped ${r.provider}:${r.providerEventId} (its reviewed solution is known)`);
 
   // Rolling-file ids that vanished (PF-5b, log only; src/absence.ts).
@@ -321,6 +337,8 @@ async function main(): Promise<void> {
   // A regional agency's solutions outside its own region that no event takes (config REGION_RULES, round 26): status
   // `held_retracted`.
   if (feedSide.held) logLine(`aggregate: held ${feedSide.held} solutions outside their agency's region: ${JSON.stringify(feedSide.heldByProvider)}`);
+  // Events only plain http sources report (src/cleartext.ts): status `cleartext_retracted`.
+  if (feedSide.cleartextRetracted) logLine(`aggregate: withdrew ${feedSide.cleartextRetracted} rows of events only plain http sources report`);
   // Events whose stored representative the current rules outrank, re-derived (Resolver.rederiveOutranked, round 27):
   // status `rederived`.
   if (feedSide.rederived) logLine(`aggregate: re-derived the representative of ${feedSide.rederived} events`);
@@ -347,6 +365,7 @@ async function main(): Promise<void> {
     if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
     const left = budgetDropped[o.provider] ?? 0;
     const held = logLimit.held[o.provider] ?? 0;
+    if (joins.held[o.provider]) providers[o.provider] = { ...providers[o.provider]!, cleartext_held: joins.held[o.provider] };
     if (left) providers[o.provider] = { ...providers[o.provider]!, budget_dropped: left };
     if (held) providers[o.provider] = { ...providers[o.provider]!, revisions_held: held };
     if (!o.status.ok || left || held) degraded.push(o.provider);
@@ -432,6 +451,8 @@ async function main(): Promise<void> {
     budget_trimmed: budgetTrimmed,
     revisions_held: logLimit.heldTotal,
     log_lines_shortened: logLimit.shortenedTotal,
+    cleartext_held: joins.heldTotal,
+    ...(feedSide.cleartextRetracted ? { cleartext_retracted: feedSide.cleartextRetracted } : {}),
     coordinateless_withdrawn: zeroedOut.withdrawn,
     coordinateless_retracted: feedSide.retracted,
     ...(feedSide.held ? { held_retracted: feedSide.held } : {}),
@@ -444,7 +465,7 @@ async function main(): Promise<void> {
     comcat_twins_withdrawn: comcatTwinsWithdrawn,
     twin_withheld: twinWithheld.length,
     preliminary_superseded: preliminarySuperseded.length,
-    preliminary_skipped: preliminarySkipped.length,
+    preliminary_skipped: preliminarySkipped.size,
     ...(recovery ? { recovered: recoverStatus(recovery) } : {}),
     absent,
     merged: log.merged,
@@ -510,6 +531,8 @@ async function main(): Promise<void> {
       (budgetTrimmed ? ` budget_trimmed=${budgetTrimmed}` : '') +
       (logLimit.heldTotal ? ` revisions_held=${logLimit.heldTotal}` : '') +
       (logLimit.shortenedTotal ? ` log_lines_shortened=${logLimit.shortenedTotal}` : '') +
+      (joins.heldTotal ? ` cleartext_held=${joins.heldTotal}` : '') +
+      (feedSide.cleartextRetracted ? ` cleartext_retracted=${feedSide.cleartextRetracted}` : '') +
       (zeroedOut.withdrawn ? ` coordinateless_withdrawn=${zeroedOut.withdrawn}` : '') +
       (feedSide.retracted ? ` coordinateless_retracted=${feedSide.retracted}` : '') +
       (feedSide.held ? ` held_retracted=${feedSide.held}` : '') +

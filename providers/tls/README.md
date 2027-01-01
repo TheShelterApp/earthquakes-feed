@@ -64,8 +64,10 @@ openssl verify -no-CAfile -no-CApath -CAfile /tmp/node-roots.pem -untrusted prov
 
 **Cleartext sources (FEED-PROV-L4).** Every active source is fetched over https except two, which have no https
 service: SSN (`mexico`, www.ssn.unam.mx refuses port 443) and KOERI (`koeri`, www.koeri.boun.edu.tr does not answer on
-it), both checked 2026-11-16 and noted in their registry entries. They are public catalogues: a tampered row would stand
-against the other agencies' solutions of the same event in the dedup. IPGP, USP and BGS moved to https that day, each
+it), both checked 2026-11-16 and noted in their registry entries. Their rows only add to events an https source reports:
+they mint no event and represent none that has another source's row (`src/cleartext.ts`; APIs.md, *Sources asked over
+plain http*). `loadRegistry` refuses an http base for any source that `CLEARTEXT_PROVIDERS` (`src/config.ts`) does not
+list. IPGP, USP and BGS moved to https that day, each
 after the https answer matched the http one byte for byte with a chain Node's own root store verifies (no pin needed):
 `node -e 'fetch(url).then(r => console.log(r.status))'` with the Node of `.nvmrc`, not curl, which reads the system's
 roots. `tests/tls-pins.test.ts` keeps the list of cleartext sources to those two.

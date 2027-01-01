@@ -193,6 +193,9 @@ export interface ProviderStatus {
   /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
+  /** Reports of a source asked over plain http that no event of an https source takes (src/cleartext.ts); absent when
+   *  none was held. */
+  cleartext_held?: number;
   /** Rows left out because the source is over its budget for an event day (budget.ts DayBudget) or for the day's log
    *  lines, and revisions left out over its limits on log lines (LogLimit); absent when none was. Either puts the
    *  source in `degraded`. */

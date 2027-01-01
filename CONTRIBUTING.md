@@ -76,6 +76,9 @@ Print and store a source's text (an error, an id, a place) as one bounded line: 
 `markerText` of [`src/actions-log.ts`](src/actions-log.ts), and `markdownText` of
 [`scripts/lib/findings.mjs`](scripts/lib/findings.mjs) for an issue or a job summary. Do not write a `::warning::` line
 by hand; `tests/actions-log.test.ts` refuses it.
+A source's `base` is https: the registry loader refuses another scheme. A source with no https service is listed in
+`CLEARTEXT_PROVIDERS` ([`src/config.ts`](src/config.ts)) first, and its rows then only add to events an https source
+reports (APIs.md, *Sources asked over plain http*).
 TLS verification is never turned off: for a host that serves its leaf certificate without
 the intermediate, pin the intermediate in [`providers/tls/`](providers/tls/README.md), name it in
 the entry's `"tlsIntermediates"` and pass `ca: pinnedCa(cfg)`. **Set `fields: flattenScalars(rawRecord)`** so the

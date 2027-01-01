@@ -109,6 +109,7 @@ export interface FeedInputs {
   stateShadow?: StateShadowRead | null;
   stateGc?: { ok: true; artifact: { id: number; createdAtMs: number; runId: number | null } | null } | { ok: false; message: string } | null;
   stateBackup?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
+  stateVersions?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateBudget?: StateBudgetRead | null;
   /** The store is off (FEED_STATE_BACKEND off): the state inputs are absent and a note says so. */
   stateOff?: boolean;
@@ -143,6 +144,9 @@ export function evaluateCfToken(read: CfTokenRead | undefined, nowMs: number): J
 export function evaluateStateGc(read: FeedInputs['stateGc'], nowMs: number): Judged;
 /** feed:state-backup: the newest daily state over 36 h old (P2) or 7 days (P1); no backup on record: P2. */
 export function evaluateStateBackup(read: FeedInputs['stateBackup'], nowMs: number): Judged;
+/** feed:state-versions: the versions copied through a day over 36 h past (P2) or 7 days (P1), a failed restore check
+ *  (P1), versions missing from the store (P2), no marker (P2). */
+export function evaluateStateVersions(read: FeedInputs['stateVersions'], nowMs: number): Judged;
 /** Each ceiling's used share from GET /v1/budget ({used, stored_bytes, ceilings}, snake_case), the highest first. */
 export function budgetShares(json: unknown): Array<{ key: string; used: number; cap: number; share: number }> | null;
 /** feed:state-budget (P2): a ceiling over 70 % used. */

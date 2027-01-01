@@ -17,6 +17,7 @@ import {
   evaluateStats,
   evaluateRepoGrowth,
   evaluateStateBackup,
+  evaluateStateVersions,
   evaluateStateBudget,
   evaluateStateEdgeBlock,
   evaluateStateQuota,
@@ -911,6 +912,9 @@ const onMain = (id: number) => ({ id, repository_id: REPO_ID, head_repository_id
 /** The route of a run that is a dispatched run of `file` on main. */
 const runRoute = (id: number, file: string): [string, () => Response] => [`${API_REPO}/actions/runs/${id}`, () => json(trustedRunJson(id, file, { event: 'workflow_dispatch' }))];
 
+/** src/state-versions.ts's marker, as health reads it: the day before NOW's is copied. */
+const versionsMarker = (over: Record<string, unknown> = {}) => ({ ok: true, first_day: '2026-10-01', through: '2026-10-21', pending_days: 0, sealed: ['2026-10-21'], missing_blobs: 0, restore_check: { day: '2026-10-21', ok: true }, failed: null, ...over });
+
 /** Healthy state-store markers as GitHub lists and zips them. */
 function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | null; backupNewest?: string | null } = {}): Array<[string | RegExp, (url: string, n: number) => Response]> {
   const art = (id: number, name: string, agoMs: number) => ({ id, name, created_at: ISO(NOW - agoMs), expired: false, workflow_run: { id: id * 10, repository_id: REPO_ID, head_repository_id: REPO_ID, head_branch: 'main' } });
@@ -922,6 +926,8 @@ function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | nu
     [`${API_REPO}/actions/artifacts?name=state-gc&per_page=100&page=1`, () => json({ artifacts: o.gcAgoMs === null ? [] : [art(902, 'state-gc', o.gcAgoMs ?? 20 * HOUR)] })],
     [`${API_REPO}/actions/artifacts?name=state-backup&per_page=100&page=1`, () => json({ artifacts: o.backupNewest === null ? [] : [art(903, 'state-backup', HOUR)] })],
     [`${API_REPO}/actions/artifacts/903/zip`, () => zipJson({ 'state-backup': { ok: true, newest: o.backupNewest ?? '2026-10-22' } })],
+    [`${API_REPO}/actions/artifacts?name=state-versions&per_page=100&page=1`, () => json({ artifacts: [art(906, 'state-versions', HOUR)] })],
+    [`${API_REPO}/actions/artifacts/906/zip`, () => zipJson({ 'state-versions': versionsMarker() })],
     [`${API_REPO}/actions/artifacts?name=repo-size-samples&per_page=100&page=1`, () => json({ artifacts: [art(904, 'repo-size-samples', 2 * HOUR)] })],
     // A week ago the repository was 50 MB smaller: about 7 MB a day, under the 11 MB line.
     [`${API_REPO}/actions/artifacts/904/zip`, () => zipJson({ 'repo-size': { samples: [{ atMs: NOW - 7 * DAY, kb: 6_050_000 }, { atMs: NOW - 2 * HOUR, kb: 6_099_000 }] } })],
@@ -933,6 +939,7 @@ function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | nu
     run(9010, 'aggregate.yml'),
     run(9020, 'state-gc.yml'),
     run(9030, 'state-backup.yml'),
+    run(9060, 'state-backup.yml'),
     run(9040, 'health.yml'),
     [`${OIDC_URL}&audience=earthquakes-feed-state`, () => json({ value: OIDC_TOKEN })],
     ['https://feed-state.theshelter.app/v1/budget', () => json({ day: '2026-10-22', used: { class_a: 120, class_b: 9_000, bytes_written: 4e6, requests: 900, refused: 0 }, stored_bytes: 2e9, stored_seeded_at: null, gc_pass_open: false, ceilings: { class_a: 20_000, class_b: 200_000, bytes_written: 2 ** 30, stored_bytes: 6 * 2 ** 30 } })],
@@ -1251,12 +1258,12 @@ test('main: every network call failing still writes a document: unreachable mani
     ['feed:freshness', 'feed:freshness:unreachable', 'P2', ['v1', 'v2']],
     ['feed:status', 'feed:status', 'P3', null],
     ['watcher:feed-state', 'watcher', 'P3', null],
-    ['watcher:feed-github', 'watcher', 'P3', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples', 'cf-token-expiry']],
+    ['watcher:feed-github', 'watcher', 'P3', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'state-versions', 'repo-size-samples', 'cf-token-expiry']],
   ]);
-  assert.match(doc.findings[3].text, /^feed:repo-size, feed:size, walks:history:\*, walks:first-solutions:\*, walks:backfill:\*, walks:archive:\*, walks:remerge:\*, walks:stats:\*, feed:writer-queue, feed:state-shadow, feed:state-gc, feed:state-backup, feed:repo-growth, platform:cf-token-expiry:api not judged this run: the feed evaluator's GitHub reads failed/);
+  assert.match(doc.findings[3].text, /^feed:repo-size, feed:size, walks:history:\*, walks:first-solutions:\*, walks:backfill:\*, walks:archive:\*, walks:remerge:\*, walks:stats:\*, feed:writer-queue, feed:state-shadow, feed:state-gc, feed:state-backup, feed:state-versions, feed:repo-growth, platform:cf-token-expiry:api not judged this run: the feed evaluator's GitHub reads failed/);
   assert.ok(doc.findings[3].text.length <= 500);
   assert.match(doc.findings[2].text, /^feed:state-budget not judged this run: the state Worker's budget could not be read \(the OIDC token request failed/);
-  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(doc.unjudged, ['feed:source:*', 'feed:breaker:*', 'feed:cert:*', 'feed:systemic', 'feed:repo-size', 'feed:size', 'feed:stats', 'feed:stats-through', 'feed:stats-days', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join('\n'), /queue time unknown \(network error: .*\): counted as 0/);
 });
 
@@ -1271,7 +1278,7 @@ test('main: no GH_TOKEN (a local run): the GitHub parts are unjudged, nothing is
   const doc = JSON.parse(printed);
   assert.ok(parseFindingsDocument(doc).ok);
   assert.deepEqual(doc.findings, []);
-  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(doc.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.match(doc.notes.join(), /GitHub parts not judged: no GH_TOKEN or GITHUB_REPOSITORY \(a local run\)/);
   assert.match(doc.notes.join(), /state budget: no OIDC token \(a local run\)/);
   // A token without the run id: the queue time is 0, with a note.
@@ -1293,10 +1300,10 @@ test('main: in Actions, no GH_TOKEN or a failed created_at read is watcher:feed-
   };
   // GH_TOKEN dropped from the feed job: every GitHub part unjudged, and the watcher names the cause once.
   const noToken = (await findingsOf({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '4242', FEED_STATE_BACKEND: 'worker' })).doc;
-  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
+  assert.deepEqual(noToken.unjudged, ['feed:repo-size', 'feed:size', 'walks:history:*', 'walks:first-solutions:*', 'walks:backfill:*', 'walks:archive:*', 'walks:remerge:*', 'walks:stats:*', 'feed:writer-queue', 'feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth', 'feed:state-quota', 'feed:state-edge-block', 'feed:state-budget', 'platform:cf-token-expiry:api', 'watcher:cf-token-marker']);
   assert.deepEqual(noToken.findings.map((f) => [f.key, f.members]), [
     ['watcher:feed-state', undefined],
-    ['watcher:feed-github', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'repo-size-samples', 'cf-token-expiry']],
+    ['watcher:feed-github', ['run', 'repository', 'data-tree', 'walks:history', 'walks:first-solutions', 'walks:backfill', 'walks:archive', 'walks:remerge', 'walks:stats', 'writer-queue', 'state-shadow', 'state-gc', 'state-backup', 'state-versions', 'repo-size-samples', 'cf-token-expiry']],
   ]);
   assert.match(noToken.findings[0]!.text, /no OIDC token in the job \(permissions: id-token: write\)/);
   // The effect first: the 500-character cut takes the end of the list of reads (and the reason) here.
@@ -1607,7 +1614,7 @@ function stateSearchWorld(gh: FakeGitHub, files: Record<number, Record<string, u
     [/\/actions\/artifacts\/\d\/zip$/, (url) => new Response(zipSync(Object.fromEntries(Object.entries(files[Number(/(\d+)\/zip$/.exec(url)![1])]!).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))))],
   ]);
 }
-const STATE_KEYS = ['feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth'];
+const STATE_KEYS = ['feed:state-shadow', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth'];
 /** One health run on that world: the judgement and the sample series it wrote, if any. */
 async function judgeState(gh: FakeGitHub, files: Record<number, Record<string, unknown>>) {
   const c = clock();
@@ -1617,22 +1624,24 @@ async function judgeState(gh: FakeGitHub, files: Record<number, Record<string, u
   return { r, found: keys(r.findings), unjudged: r.unjudged.filter((k) => STATE_KEYS.includes(k)), samples: r.samples };
 }
 const SERIES = { samples: [{ atMs: NOW - 7 * DAY, kb: 6_050_000 }, { atMs: NOW - 22 * HOUR, kb: 6_092_000 }] };
-/** This repository's own artifacts: a feed run that stopped at the store, a GC of 20 h ago, a backup 9 days behind, and
- *  the samples written 90 health runs ago. */
+/** This repository's own artifacts: a feed run that stopped at the store, a GC of 20 h ago, a backup 9 days behind, the
+ *  samples written 90 health runs ago, and the versions copied through yesterday. */
 function ownState(gh: FakeGitHub): Record<number, Record<string, unknown>> {
   gh.artifact('state-shadow', gh.run(100_001, 'aggregate.yml', NOW - 100 * MIN));
   gh.artifact('state-gc', gh.run(100_002, 'state-gc.yml', NOW - 20 * HOUR, { event: 'schedule' }));
   gh.artifact('state-backup', gh.run(100_003, 'state-backup.yml', NOW - 23 * HOUR));
   gh.artifact('repo-size-samples', gh.run(100_004, 'health.yml', NOW - 22 * HOUR));
+  gh.artifact('state-versions', gh.run(100_005, 'state-backup.yml', NOW - 23 * HOUR));
   for (let i = 0; i < 90; i++) gh.run(110_000 + i, 'health.yml', NOW - i * 14 * MIN);
   return {
     1: { hydrate: { step: 'hydrate', ok: false, summary: 'failed: HTTP 503' } },
     2: {},
     3: { 'state-backup': { ok: true, newest: '2026-10-13' } },
     4: { 'repo-size': SERIES },
+    5: { 'state-versions': versionsMarker() },
   };
 }
-const STATE_FILES = { 'state-shadow': 'aggregate.yml', 'state-gc': 'state-gc.yml', 'state-backup': 'state-backup.yml', 'repo-size-samples': 'health.yml' };
+const STATE_FILES = { 'state-shadow': 'aggregate.yml', 'state-gc': 'state-gc.yml', 'state-backup': 'state-backup.yml', 'state-versions': 'state-backup.yml', 'repo-size-samples': 'health.yml' };
 const crowdState = (gh: FakeGitHub, count: number): void =>
   Object.entries(STATE_FILES).forEach(([name, file], i) => gh.crowd(name, file, count, NOW - 90 * MIN - (count - 90) * MIN, 900_000 + i * 10_000));
 
@@ -1665,7 +1674,7 @@ test('collect: a state marker search that fails or stays unsettled is unjudged, 
   broken.fail = /\/runs\/\d+$/;
   const failed = await judgeState(broken, files);
   assert.deepEqual([failed.found, failed.unjudged.sort(), failed.samples], [['watcher:feed-github'], [...STATE_KEYS].sort(), null]);
-  assert.deepEqual(byKey(failed.r.findings)['watcher:feed-github']!.members, ['state-shadow', 'state-gc', 'state-backup', 'repo-size-samples']);
+  assert.deepEqual(byKey(failed.r.findings)['watcher:feed-github']!.members, ['state-shadow', 'state-gc', 'state-backup', 'state-versions', 'repo-size-samples']);
   // Crowded past every page, and more own runs without an artifact than the search reads.
   const unsettled = new FakeGitHub();
   crowdState(unsettled, 1_001);
@@ -1677,11 +1686,11 @@ test('collect: a state marker search that fails or stays unsettled is unjudged, 
   const none = new FakeGitHub();
   crowdState(none, 300);
   const empty = await judgeState(none, {});
-  assert.deepEqual([empty.found, empty.samples], [['feed:state-backup', 'feed:state-gc'], { samples: [{ atMs: NOW, kb: 6_100_000 }] }]);
+  assert.deepEqual([empty.found, empty.samples], [['feed:state-backup', 'feed:state-gc', 'feed:state-versions'], { samples: [{ atMs: NOW, kb: 6_100_000 }] }]);
 });
 
 test('the state markers\' search looks as far back as their workflows keep them', () => {
-  for (const key of ['feed:state-gc', 'feed:state-backup'] as const) {
+  for (const key of ['feed:state-gc', 'feed:state-backup', 'feed:state-versions'] as const) {
     const { artifact, workflows, retentionMs } = RULES[key].limits as { artifact: string; workflows: string[]; retentionMs: number };
     const yml = readFileSync(new URL(`../.github/workflows/${workflows[0]}`, import.meta.url), 'utf8');
     assert.match(yml, new RegExp(`name: ${artifact}\\n(?: {10}.*\\n)*? {10}retention-days: ${retentionMs / DAY}\\n`), key);
@@ -1708,6 +1717,33 @@ test('feed:state-gc and feed:state-backup: a GC older than 3 days or none is P2;
   assert.match(nullMarker(8 * DAY).findings[0]!.text, /names no backed-up day \(no generation before a midnight yet\) and no run has completed since/);
   assert.match(evaluateStateBackup({ ok: true, marker: null }, NOW).findings[0]!.text, /^no completed state backup on record/);
   assert.deepEqual(evaluateStateBackup({ ok: false, message: 'x' }, NOW).unjudged, ['feed:state-backup']);
+});
+
+test('feed:state-versions: the copied versions over 36 h behind are P2, over 7 days P1, not while a young marker sealed days; a failed restore check is P1, missing versions P2', () => {
+  const judge = (over: Record<string, unknown> = {}, ageMs = HOUR, now = NOW) => evaluateStateVersions({ ok: true, marker: { createdAtMs: now - ageMs, runId: 9, json: versionsMarker(over) } }, now);
+  const rows = (r: ReturnType<typeof judge>) => r.findings.map((f) => [f.key, f.severity, f.members, f.sinceMs]);
+  const end = (day: string): number => Date.parse(`${day}T00:00:00Z`) + DAY;
+  assert.deepEqual([judge().findings, judge().unjudged], [[], []]);
+  assert.match(judge().notes.join(), /copied through 2026-10-21, 0 day\(s\) pending/);
+  // NOW is 2026-10-22T12:17Z: 2026-10-20 ended a little over 36 h ago.
+  const idle = { sealed: [], through: '2026-10-20' };
+  assert.deepEqual(judge(idle, HOUR, NOW - HOUR).findings, []);
+  assert.deepEqual(rows(judge(idle)), [['feed:state-versions', 'P2', ['behind'], end('2026-10-20') + 36 * HOUR]]);
+  assert.deepEqual(rows(judge({ sealed: [], through: '2026-10-13' })), [['feed:state-versions', 'P1', ['behind'], end('2026-10-13') + 36 * HOUR]]);
+  assert.match(judge({ ...idle, failed: '2026-10-21: GraphQL: HTTP 502' }).findings[0]!.text, /the newest run failed: 2026-10-21: GraphQL: HTTP 502/);
+  // A backlog worked through 12 days a run: nothing to report while the runs go on, and the age counts once they stop.
+  const backlog = { sealed: ['2026-10-02', '2026-10-03'], through: '2026-10-03', pending_days: 18 };
+  assert.deepEqual(judge(backlog).findings, []);
+  assert.match(judge(backlog).notes.join(), /catching up \(2 day\(s\) in the newest run\)/);
+  assert.deepEqual(rows(judge(backlog, 25 * HOUR)).map((r) => r[1]), ['P1']);
+  // No day yet: judged from the first one.
+  assert.deepEqual(rows(judge({ through: null, sealed: [], first_day: '2026-10-01' })).map((r) => r[1]), ['P1']);
+  assert.deepEqual(rows(judge({ restore_check: { day: '2026-10-21', ok: false, error: '1 of 46 blob(s) could not be read' } })), [['feed:state-versions', 'P1', ['restore-check'], NOW - HOUR]]);
+  assert.deepEqual(rows(judge({ missing_blobs: 2 })), [['feed:state-versions', 'P2', ['missing'], NOW - HOUR]]);
+  assert.deepEqual(rows(judge({ ...backlog, missing_blobs: 2 })).map((r) => [r[1], r[2]]), [['P2', ['missing']]], 'also while catching up');
+  assert.match(evaluateStateVersions({ ok: true, marker: null }, NOW).findings[0]!.text, /^no versions of the state on record in Releases/);
+  assert.match(judge({ through: 'x' }).findings[0]!.text, /names no day/);
+  assert.deepEqual(evaluateStateVersions({ ok: false, message: 'x' }, NOW).unjudged, ['feed:state-versions']);
 });
 
 test('feed:state-budget: a ceiling over 60 % (the background lane\'s line) is P2 (the Worker\'s snapshot shape); an answer without used counters and ceilings is unjudged', () => {

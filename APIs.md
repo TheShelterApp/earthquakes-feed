@@ -2151,7 +2151,7 @@ production jobs read the store's switch as `${{ vars.FEED_STATE_BACKEND || 'work
 `FEED_STATE_BACKEND=off` is phase 3a's kill switch (no commit needed). Off (as in #155 itself, where the jobs read the
 variable alone), every state step reports `off` and touches nothing,
 GC and the backup complete with an `off` marker, and health judges none of `feed:state-shadow`, `feed:state-gc`,
-`feed:state-backup` and `feed:state-budget` (a note). The Worker deploys only from `main` (`state/deploy.sh`), and
+`feed:state-backup`, `feed:state-versions` and `feed:state-budget` (a note). The Worker deploys only from `main` (`state/deploy.sh`), and
 `state-rehearsal.yml` can be dispatched only once its file is on the default branch, so, in order:
 1. Merge #155 (the store off: the jobs read the unset variable).
 2. The owner setup of state/README.md (bucket, zone rules); deploy staging (`state/deploy.sh --env staging`),
@@ -2219,12 +2219,44 @@ re-track (`--retrack`) (below, *Rehearsed*).
   00:41 cron is the fallback, and a later run of the day finds every day done. 00:31 leaves the 23:55 aggregate run,
   if it queued behind the writer group, time to push midnight's last commit before the day's archive, which is never
   replaced.
+- `state-backup.yml`'s second step (`src/state-versions.ts`) copies every version between the midnights: each blob that
+  a data commit's generation named and no daily backup holds.
+  - *A day's versions* are the blobs its generations newly name, each once, with the commit and the time that named it.
+    The generations come from GitHub's GraphQL history of `knowledge/index/generation.json` (50 commits a page, smaller
+    pages when GitHub does not answer one; each document is checked against its git object id). A day goes from the
+    commit the previous day's manifest ended at to the last commit before the next 00:00 UTC, so a commit pushed late
+    is in the next day and none is in no day. The first day is 2026-11-16, the store's first.
+  - *Where*: the draft Releases `state-versions-YYYY-MM-a`, `-b` and `-c` (days 1–10, 11–20 and the rest), published
+    once the period is over and copied. A day is `versions-D.p1.tar.zst` (more parts past 1 GiB of NDJSON) and, last,
+    `versions-D.manifest.json`, which names every version with its event day, hashes, sizes, commit, time and archive
+    member. Nothing is ever replaced: a repeated upload is `.g2`, and only a manifest that the step's index names counts.
+  - *The archive* holds the days' NDJSON, the versions of one event day next to each other, in one zstd of level 19
+    with a 128 MiB window (`zstd -d` reads it without an option). Each member is checked, from the compressed bytes, to
+    gzip back to its address; a blob that does not is stored as its gzip bytes.
+  - *A run* goes from the oldest day not copied, at most 12 days or 30 minutes, and begins no day once 40 % of one of the
+    store's daily ceilings or 7,000 Worker requests of the day are used. Its marker (artifact `state-versions`, kept 90
+    days, with the index of every manifest) is written after every day, so a run that is cut short loses at most the
+    day it was at. A blob the store no longer has is recorded in the manifest and the day is copied; any other failure
+    stops at that day and the next run begins with it.
+  - *The check*: a run that copied a day then puts the state of one of its minutes together from the Releases alone, and
+    verifies every blob.
+  - *The marker* counts only from a scheduled or dispatched run on `main`, like the backup's. One that cannot be read
+    stops the step before it copies anything (the daily backup is not affected). If GitHub could not be read, the next
+    run goes on; if the newest marker itself is damaged, delete that artifact (`gh api -X DELETE
+    repos/TheShelterApp/earthquakes-feed/actions/artifacts/<id>`) and the one before it counts. With no marker left (the
+    job off for 90 days) the copying starts again at the first day, as `.g2`: what the store no longer has is then
+    recorded as missing there, and stays in the first copies.
+  - `feed:state-versions` is P2 past 36 h and P1 past 7 days, P1 when the check failed.
+  GC does not look at these copies: what it deletes is decided by the rules above alone.
 - `state-rehearsal.yml` (dispatch, any branch, staging only, synthetic data only) runs the client's whole path:
-  persist, a shadow and an authoritative hydrate, a restore from a backup archive, a GC dry run and the budget.
+  persist, a shadow and an authoritative hydrate, a restore from a backup archive and from an archive of versions, a GC
+  dry run and the budget.
 
-**Retention.** Every intra-day version of a day stays restorable for 30 days (GC's minimum age), and one state a day
-for ever (the Releases). Until phase 3, git kept every 5-minute version for ever; the owner's design decision of
-2026-11-16 traded that for the daily copies.
+**Retention.** In the store every version stays for at least 30 days (GC's minimum age; until the scheduled GC
+deletes, for as long as the bucket has room). In Releases every version and one whole state a day stay for ever: a
+version is there from the night after its day on. Until phase 3, git kept every 5-minute version for ever; the owner's
+design decision of 2026-11-16 traded that for the daily copies, and since January 2027 the copies between the midnights
+give it back.
 
 **Cost and budgets (never pay: Workers Free and R2's free tier, enforced in the Worker).**
 - Requests (state/README.md has the breakdown): in phase 3a a run makes about 2.4 Worker requests (one batchGet of
@@ -2234,6 +2266,10 @@ for ever (the Releases). Until phase 3, git kept every 5-minute version for ever
   requests a day, which the platform's API shares.
 - Operations: about 1,200 Class B a day in phase 3a (4 sampled blob reads a run), about 14,400 in phase 3b (46 a run;
   batching does not change it, a blob is one GET), and 400 Class A.
+- The copies between the midnights read each version once: about 550 Class B and 45–60 Worker requests a day, and 6
+  GraphQL calls (1 point each) of the 1,000 points an hour a workflow's token has. Working through the backlog (24,000
+  versions, 4.3 GB, on 2027-01-01) takes about 4 runs of about 6,200 Class B and 450–600 requests. The Releases are
+  free, as is the runner: the repository is public.
 - Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
   platform shares (about 0.4 GB).
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
@@ -2268,6 +2304,14 @@ no day file written by the failed hydrate and the store untouched, and the next 
 4. Bump `SWEEP_EPOCH` on main first: a restored generation is older than the cursors git holds, and the 7-day catch-up
    re-asks the sources for what changed since.
 5. Commit the generation under the writer lock: `--data-dir` writes it into a fresh checkout of `data`.
+
+*A given minute* of a day that is over, in place of steps 1 and 2:
+`npx tsx scripts/state-restore.ts --at 2026-11-20T14:35Z --out restored/` takes the last data commit at or before that
+minute (`--commit <sha>`: that commit), its generation and cursors from git, and each blob from the day's
+`state-D.tar.zst` or from the versions of that day and the 60 before it; the output is the same as an archive's, and
+steps 3–5 follow unchanged. `--blob <sha256>` gives back one version. It needs a token that may read drafts (`gh auth
+token` of someone who may write) while the minute's period is not published yet. If the gzip of the Node in use no longer
+reproduces an address, it names the Node version to use (the manifest's `built.node`).
 
 Exit path: the bucket is plain S3 keys; `rclone` it to any S3 store and add an S3 backend beside `FsBackend`.
 

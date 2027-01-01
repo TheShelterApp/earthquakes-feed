@@ -524,6 +524,17 @@ export const RULES = Object.freeze({
     board: 'feed', class: 'redundancy', severity: 'P2', key: 'feed:state-backup', check: 'gh-redundancy',
     limits: { artifact: 'state-backup', workflows: ['state-backup.yml'], retentionMs: 90 * DAY, p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY },
   }),
+  'feed:state-versions': rule('feed:state-versions', {
+    title: 'state store versions not copied',
+    // The versions of the state between the midnights, which state-backup.yml's second step copies to Releases
+    // (src/state-versions.ts; its marker names `through`, the newest UTC day copied). The end of that day older than
+    // p2AfterMs: P2, than p1AfterMs: P1, unless a marker younger than catchUpMs sealed days in its run (the step works
+    // through a backlog 12 days at a time). P1 when the newest restore check failed: a state could not be put together
+    // from the Releases. P2 for versions the store no longer had when their day was copied. No marker on record: P2.
+    // Only markers of scheduled or dispatched runs of `workflows` on main count.
+    board: 'feed', class: 'redundancy', severity: 'P2', key: 'feed:state-versions', check: 'gh-redundancy',
+    limits: { artifact: 'state-versions', workflows: ['state-backup.yml'], retentionMs: 90 * DAY, p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY, catchUpMs: 24 * HOUR },
+  }),
   'feed:state-budget': rule('feed:state-budget', {
     title: 'state store near a free-tier ceiling',
     // The state Worker's GET /v1/budget (an OIDC token of the health workflow): today's Class A or Class B operations,

@@ -2236,6 +2236,10 @@ for ever (the Releases). Until phase 3, git kept every 5-minute version for ever
   batching does not change it, a blob is one GET), and 400 Class A.
 - Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
   platform shares (about 0.4 GB).
+- **Write pace** (state/README.md): a scheduled aggregate run that starts when the day's bytes written are at or above a
+  line rising from 64 MiB at 00:00 UTC to 256 MiB at 24:00 ingests nothing and leaves the state as it was; the next one
+  compares again. A run dispatched to recover is not held, and a ledger that cannot be read holds none.
+  `feed:state-budget` is P2 over 192 MiB.
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
   6 GiB stored. Since phase 4.0 the ceilings have priority lanes: background work (GC, backup, history,
   first-solutions, stats, health) is refused above 60 % of any of them, the feed (aggregate, derive, the restore)

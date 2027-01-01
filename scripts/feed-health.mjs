@@ -779,10 +779,11 @@ export function budgetShares(json) {
 }
 
 /** feed:state-budget: any ceiling over `share` (0.6, the background lane's line) or this Worker's requests over
- *  requestsPerDay: P2; any refusal on the critical lane today, or any reflog collision (a ref swapped onto a reflog
- *  slot already taken: the client failed that run, kind integrity): P1. Unreadable: unjudged. */
+ *  requestsPerDay, or today's bytes_written over writtenBytes (the feed's write pace): P2; any refusal on the critical
+ *  lane today, or any reflog collision (a ref swapped onto a reflog slot already taken: the client failed that run,
+ *  kind integrity): P1. Unreadable: unjudged. */
 export function evaluateStateBudget(read) {
-  const { share, requestsPerDay } = RULES['feed:state-budget'].limits;
+  const { share, requestsPerDay, writtenBytes, dayBytes } = RULES['feed:state-budget'].limits;
   if (!read || !read.ok) return { findings: [], unjudged: ['feed:state-budget'], notes: [`state budget: ${read ? oneLine(read.message, 200) : 'not read'}`] };
   const shares = budgetShares(read.json);
   if (!shares) return { findings: [], unjudged: ['feed:state-budget'], notes: ['state budget: the answer has no used counters and ceilings'] };
@@ -794,8 +795,11 @@ export function evaluateStateBudget(read) {
   const critical = isNum(used.refused_critical) ? used.refused_critical : 0;
   const collisions = isNum(used.reflog_collisions) ? used.reflog_collisions : 0;
   const busy = requests > requestsPerDay;
-  if (!over.length && !busy && critical === 0 && collisions === 0) return { findings: [], unjudged: [], notes };
+  const paced = isNum(used.bytes_written) && used.bytes_written > writtenBytes;
+  if (!over.length && !busy && !paced && critical === 0 && collisions === 0) return { findings: [], unjudged: [], notes };
   const parts = [];
+  const mib = (n) => `${Math.round(n / 2 ** 20)} MiB`;
+  if (paced) parts.push(`the feed's runs wait, or will soon wait, for the state store's write pace: ${mib(used.bytes_written)} written today (line ${mib(writtenBytes)}; the day's allowance is ${mib(dayBytes)})`);
   if (over.length) parts.push(`the state store is at ${over.map(fmt).join(', ')} of its daily free-tier ceilings (line ${Math.round(share * 100)} %, where background jobs are refused)`);
   if (busy) parts.push(`the state Worker served ${requests} requests today (line ${requestsPerDay}; the account's 100,000 Workers requests a day are shared with the platform)`);
   if (critical > 0) parts.push(`${critical} request(s) of the feed itself (aggregate, derive, restore: the critical lane, refused only above 95 %) were refused today`);
@@ -804,7 +808,7 @@ export function evaluateStateBudget(read) {
   return {
     findings: [makeFinding('feed:state-budget', {
       severity: critical > 0 || collisions > 0 ? 'P1' : 'P2',
-      members: [...over.map((x) => x.key), ...(busy ? ['requests'] : []), ...(critical > 0 ? ['critical'] : []), ...(collisions > 0 ? ['reflog'] : [])],
+      members: [...(paced ? ['pace'] : []), ...over.map((x) => x.key), ...(busy ? ['requests'] : []), ...(critical > 0 ? ['critical'] : []), ...(collisions > 0 ? ['reflog'] : [])],
       text: `${parts.join('; ')}${spend ? ': at a ceiling the store refuses until 00:00 UTC; see what spends them' : ''} (state/README.md)`,
     })],
     unjudged: [],

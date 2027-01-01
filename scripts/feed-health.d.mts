@@ -145,7 +145,7 @@ export function evaluateStateGc(read: FeedInputs['stateGc'], nowMs: number): Jud
 export function evaluateStateBackup(read: FeedInputs['stateBackup'], nowMs: number): Judged;
 /** Each ceiling's used share from GET /v1/budget ({used, stored_bytes, ceilings}, snake_case), the highest first. */
 export function budgetShares(json: unknown): Array<{ key: string; used: number; cap: number; share: number }> | null;
-/** feed:state-budget (P2): a ceiling over 70 % used. */
+/** feed:state-budget (P2): a ceiling over 60 % used, or today's bytes written over the write pace's line. */
 export function evaluateStateBudget(read: StateBudgetRead | undefined): Judged;
 export function quotaOf(read: StateBudgetRead | null | undefined): '1027' | '429' | null;
 export function evaluateStateQuota(inputs: { stateBudget: StateBudgetRead | null; stateShadow: StateShadowRead | null }, nowMs: number): Judged;

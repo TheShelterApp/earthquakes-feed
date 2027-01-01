@@ -71,6 +71,12 @@ function sumCounts(a: Readonly<Record<string, number>>, b: Readonly<Record<strin
 }
 
 async function main(): Promise<void> {
+  // The state store's write pace (src/state-pace.ts): a held run loads, fetches and writes nothing, so every cursor and
+  // watermark stays and persist has nothing to upload. A dispatched recovery is not held.
+  if (process.env.FEED_STATE_HOLD === 'true' && !process.env.FEED_RECOVER?.trim()) {
+    logLine("aggregate: waiting for the state store's write pace: nothing fetched or written this run");
+    return;
+  }
   const nowMs = Date.now();
   const ingestTime = process.env.RUN_INGEST_TIME ?? isoFromMs(nowMs);
   const all = loadRegistry();

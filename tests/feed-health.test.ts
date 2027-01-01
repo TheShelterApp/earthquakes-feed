@@ -1930,3 +1930,22 @@ test('collect: an unreadable marker leaves the token unjudged and is watcher:fee
     assert.deepEqual(byKey(got.r.findings)['watcher:feed-github']!.members, ['cf-token-expiry']);
   }
 });
+
+test('feed:state-budget: more than 192 MiB written today is P2, the feed\'s runs waiting for the write pace', () => {
+  const snap = (bytes_written: number) => ({
+    day: '2027-01-05',
+    used: { class_a: 10, class_b: 10, bytes_written, requests: 400, refused: 0, refused_critical: 0 },
+    stored_bytes: 10,
+    stored_seeded_at: null,
+    gc_pass_open: false,
+    ceilings: { class_a: 20_000, class_b: 200_000, bytes_written: 2 ** 30, stored_bytes: 6 * 2 ** 30 },
+  });
+  assert.deepEqual(evaluateStateBudget({ ok: true, json: snap(192 * 2 ** 20) }).findings, []);
+  const paced = evaluateStateBudget({ ok: true, json: snap(192 * 2 ** 20 + 1) });
+  assert.deepEqual(paced.findings.map((f) => [f.key, f.severity, f.members]), [['feed:state-budget', 'P2', ['pace']]]);
+  assert.match(paced.findings[0]!.text, /^the feed's runs wait, or will soon wait, for the state store's write pace: 192 MiB written today \(line 192 MiB; the day's allowance is 256 MiB\) \(state\/README\.md\)$/);
+  // Past the background lane's line too, both are said.
+  const both = evaluateStateBudget({ ok: true, json: snap(700 * 2 ** 20) });
+  assert.deepEqual(both.findings.map((f) => f.members), [['pace', 'bytes_written']]);
+  assert.match(both.findings[0]!.text, /700 MiB written today.*bytes_written 68 %.*refuses until 00:00 UTC/);
+});

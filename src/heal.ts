@@ -111,7 +111,8 @@ export interface FeedSideResult {
    *  revision moved, whether it stopped at HEAL_MAX_FOLDS_PER_RUN or HEAL_TIME_LIMIT_MS (`capped`), and where the time
    *  limit stopped it. */
   regularHeal: { merged: number; survivors: number; capped: boolean; stoppedAt: HealPosition | null } | null;
-  /** Held solutions withdrawn from the live set (Resolver.retractHeld, round 26; one op:tombstone line each). */
+  /** Held solutions withdrawn from the live set, with the plain http rows beside them (Resolver.retractHeld, round 26;
+   *  one op:tombstone line each). */
   held: number;
   /** Events whose representative was re-derived (Resolver.rederiveOutranked, round 27; one op:correction line each). */
   rederived: number;

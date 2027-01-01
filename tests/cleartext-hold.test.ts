@@ -11,7 +11,7 @@ import { loadEventMap } from '../src/bitemporal.js';
 import { DayBudget } from '../src/budget.js';
 import { joinCleartextRows, splitCleartext } from '../src/cleartext.js';
 import { CLEARTEXT_PROVIDERS, LIVE_RESOLVER_OPTIONS, SWARM_CELL_ABSOLUTE, dataPaths } from '../src/config.js';
-import { CLEARTEXT_ONLY_REASON, Resolver } from '../src/dedup.js';
+import { CLEARTEXT_ONLY_REASON, HELD_REASON, Resolver } from '../src/dedup.js';
 import { emptyGeneration, writeGeneration } from '../src/event-map-store.js';
 import { type FeedSideResult, runFeedSideSteps } from '../src/heal.js';
 import { LogBuffer } from '../src/oplog.js';
@@ -192,8 +192,9 @@ test('an event whose last https row is withdrawn leaves the live set, and its pl
   const feed = new Feed();
   const row = koeri('koeri-1');
   feed.run([obs('usgs', 'us1'), row]);
-  const { lines, side } = feed.run([row], { deletes: [obs('usgs', 'us1')] });
-  assert.equal(side.cleartextRetracted, 1);
+  // The same run's answer revises the row: with no https row left in the event the revision is held, not stored.
+  const { lines, side, held } = feed.run([koeri('koeri-1', { mag: 3.6 })], { deletes: [obs('usgs', 'us1')] });
+  assert.deepEqual([side.cleartextRetracted, held], [1, 1]);
   assert.deepEqual(lines.map((l) => [l.op, l.provider, l.reason]), [['tombstone', 'usgs', undefined], ['tombstone', 'koeri', CLEARTEXT_ONLY_REASON]]);
   assert.equal(live(feed.map).length, 0);
   const again = feed.run([row]);
@@ -202,6 +203,29 @@ test('an event whose last https row is withdrawn leaves the live set, and its pl
   // Another https source reports it: the row joins that event.
   feed.run([row, obs('afad', 'a1')]);
   assert.deepEqual(live(feed.map).map(idsOf), ['afad:a1 koeri:koeri-1']);
+});
+
+test('a plain http row does not lift the hold of a regional agency’s solution outside its region; it joins once that solution is reviewed', () => {
+  // OVSICORI's automatic solution off Oaxaca and NOA's without a magnitude in Türkiye, each with a row of the local source.
+  const ovsicori = obs('ovsicori', 'o1', { status: 'automatic', mag: 5.2, lat: 17, lon: -95 });
+  const noa = obs('noa', 'n1', { mag: null, magType: null, lon: 33 });
+  const pairs: [RawObs, RawObs, RawObs][] = [
+    [ovsicori, obs('mexico', 'ssn-1', { mag: 5.2, lat: 17, lon: -95 }), { ...ovsicori, status: 'reviewed' }],
+    [noa, koeri('koeri-1', { lon: 33 }), { ...noa, mag: 3.1, magType: 'ML' }],
+  ];
+  for (const [solution, row, final] of pairs) {
+    const feed = new Feed();
+    const ids = [solution, row].map((r) => `${r.provider}:${r.providerEventId}`).sort();
+    const first = feed.run([solution, row]);
+    assert.deepEqual([live(feed.map).length, first.side.held, first.side.cleartextRetracted], [0, 2, 0], solution.provider);
+    const withdrawn = first.lines.filter((l) => l.op === 'tombstone');
+    assert.deepEqual(withdrawn.map((l) => [`${l.provider}:${l.provider_event_id}`, l.reason]), ids.map((id) => [id, HELD_REASON]));
+    const again = feed.run([solution, row]);
+    assert.deepEqual([live(feed.map).length, again.lines.length, again.held], [0, 0, 1], solution.provider);
+
+    feed.run([final, row]);
+    assert.deepEqual(live(feed.map).map((n) => [idsOf(n), n.chosenProvider]), [[ids.join(' '), solution.provider]]);
+  }
 });
 
 test('events stored before with plain http rows alone leave the live set, beside another event too; other stored ones get an https row', () => {

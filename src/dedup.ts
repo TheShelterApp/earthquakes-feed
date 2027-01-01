@@ -2380,12 +2380,16 @@ export class Resolver {
    *  its rows are withdrawn (one op:tombstone line each, HELD_REASON) and it is tombstoned. Such a solution then joins
    *  an event that takes it when it is reported again (findNear), stays out while it is still held, and brings its
    *  event back once it is not (ingest). A new held report is minted by ingest and withdrawn here in the same run, so
-   *  no derive publishes it live. Event-time order, then feed id, then the rows by provider and native id, so the lines
-   *  replay through tombstoneProvider. A no-op when nothing is held, or when merge=false. */
+   *  no derive publishes it live. A row that only adds to its event (addsOnly) does not count: an event is judged by its
+   *  other rows, and such a row leaves with them. Event-time order, then feed id, then the rows by provider and native
+   *  id, so the lines replay through tombstoneProvider. A no-op when nothing is held, or when merge=false. */
   retractHeld(ingestTime: string): { raw: RawObs; result: IngestResult }[] {
     const out: { raw: RawObs; result: IngestResult }[] = [];
     if (!this.mergePass) return out;
-    const held = (n: EventNode): boolean => n.state === 'live' && n.provenance.length > 0 && n.provenance.every((r) => Resolver.heldSolution(r));
+    const held = (n: EventNode): boolean => {
+      const rows = n.provenance.filter((r) => !this.addsOnly(r));
+      return n.state === 'live' && rows.length > 0 && rows.every((r) => Resolver.heldSolution(r));
+    };
     const nodes = [...this.eventMap.values()]
       .filter((n) => n.eventTimeMs >= this.hotFloor && held(n))
       .sort((a, b) => a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0));

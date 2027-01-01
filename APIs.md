@@ -625,8 +625,8 @@ source's `providers.<id>.parse_ms`
 warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
 see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
-`held_retracted` when a run withdrew held solutions (since round 26, see *Regional agencies outside their own region*),
-`rederived` when a run re-derived an event's representative (since round 27, same section);
+`held_retracted` when a run withdrew held solutions, counted in rows (since round 26, see *Regional agencies outside their
+own region*), `rederived` when a run re-derived an event's representative (since round 27, same section);
 `cleartext_held` (reports of a plain http source that no event of an https source takes; also on the source's
 `providers.<id>` entry when it is not zero; usually not 0, and no fault of the source) and, when a run withdrew any,
 `cleartext_retracted` (rows of events only such sources report), see *Sources asked over plain http*;
@@ -1013,7 +1013,9 @@ their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in 
   magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
   fill from them when no other row has one.
 - **They keep no event alive.** When the last https row of an event is withdrawn, the rows of these sources leave with it
-  (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`).
+  (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`). Beside a held
+  solution of a regional agency (*Regional agencies outside their own region*) their row does not count either: the event
+  is withdrawn as if it were not there, and the row leaves with it.
 - They fill no history: onboarding and backfill skip them.
 
 The first run with the rule withdraws the events of the hot window that only they report and re-derives the
@@ -1058,9 +1060,10 @@ within 90 s and 400 km). Each stood as an event of its own: OVSICORI-led events 
   magnitude outside Greece (NOA's automatic teleseismic locations) are kept out of the live set unless an event takes
   them: such an event is withdrawn at the end of the run that made it (`state: "tombstoned"`, an `op:tombstone` line
   with `reason` "held: …", status `held_retracted`), so no derive publishes it live, and a report of it changes nothing
-  while it is still held. A held solution that a window joins to another agency's event joins it; one that OVSICORI
-  reviews later, or NOA gives a magnitude, comes back as its own event (same feed id). OVSICORI's reviewed solutions and
-  its solutions inside its region are never held.
+  while it is still held. A row of a source asked over plain http (*Sources asked over plain http*) is no such event: it
+  does not lift the hold, and it is withdrawn with the held solution, under the same `reason`. A held solution that a
+  window joins to another agency's event joins it; one that OVSICORI reviews later, or NOA gives a magnitude, comes back
+  as its own event (same feed id). OVSICORI's reviewed solutions and its solutions inside its region are never held.
 - **OVSICORI's review under a new id** (round 27). OVSICORI's automatic solution (`status` "automatic", `Autor`
   "olDbg…") and its analyst's review (`status` "reviewed", "UNA:…"), published hours later under a higher id while
   the automatic one stays listed, are one quake when the two are each other's best such pair among the live rows and

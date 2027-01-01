@@ -43,10 +43,95 @@
       "d1AnalyticsAdaptiveGroups": [
        {
         "sum": {
-         "rowsWritten": 20000
+         "rowsWritten": 20000,
+         "rowsRead": 200000
         },
         "dimensions": {
          "databaseId": "x"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "doRequests": {
+  "data": {
+   "viewer": {
+    "accounts": [
+     {
+      "durableObjectsInvocationsAdaptiveGroups": [
+       {
+        "sum": {
+         "requests": 4000
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "doRows": {
+  "data": {
+   "viewer": {
+    "accounts": [
+     {
+      "durableObjectsPeriodicGroups": [
+       {
+        "sum": {
+         "rowsWritten": 3000
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "kv": {
+  "data": {
+   "viewer": {
+    "accounts": [
+     {
+      "kvOperationsAdaptiveGroups": [
+       {
+        "sum": {
+         "requests": 6000
+        },
+        "dimensions": {
+         "actionType": "read"
+        }
+       },
+       {
+        "sum": {
+         "requests": 40
+        },
+        "dimensions": {
+         "actionType": "write"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "r2Storage": {
+  "data": {
+   "viewer": {
+    "accounts": [
+     {
+      "r2StorageAdaptiveGroups": [
+       {
+        "max": {
+         "payloadSize": 400000000,
+         "metadataSize": 100000
+        },
+        "dimensions": {
+         "bucketName": "data",
+         "datetime": "2026-11-16T11:00:00Z"
         }
        }
       ]

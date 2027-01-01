@@ -12,6 +12,8 @@ export const JWKS_BUCKET_KEY: string;
 export const BUCKET_READ_MIN_MS: number;
 export const BUCKET_WRITE_MIN_MS: number;
 export const BUCKET_RESTAMP_MS: number;
+export const BUCKET_READ_LIMIT_MS: number;
+export const KEY_FETCH_LIMIT_MS: number;
 /** One (repository_id, workflow) pair: repository HOME is the Worker's REPOSITORY_ID, else a numeric id string. */
 export interface Pair {
   repository: string;
@@ -82,6 +84,7 @@ export function createKeyStore(deps?: {
   cache?: JwksCache | null;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  timer?: (ms: number) => { elapsed: Promise<void>; cancel: () => void };
 }): KeyStore;
 export function bearerToken(request: Request): string;
 export function verifyToken(

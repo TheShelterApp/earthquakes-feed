@@ -144,8 +144,8 @@ jobs:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    # status.json: 3 tries x 15 s + 7 s backoff; the canary one 15 s try; the optional usage query the same as
-    # status.json, and the analytics token's expiry 2 tries x 10 s on each of 2 endpoints. 5 min leaves room for
+    # status.json: 3 tries x 15 s + 7 s backoff; the canary one 15 s try; the optional usage queries (in parallel) 3
+    # tries x 20 s, and the analytics token's expiry 2 tries x 10 s on each of 2 endpoints. 5 min leaves room for
     # checkout + setup-node.
     timeout-minutes: 5
     permissions:

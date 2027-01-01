@@ -481,8 +481,9 @@ minutes (one that was cancelled or skipped does not count). One health run runs 
     it shows no file over the line).
   - `alerts` ([`scripts/alerts-watchdog.mjs`](scripts/alerts-watchdog.mjs)): The Shelter's alert pipeline, from the
     alerts-gateway's public `https://data.theshelter.app/alerts/status.json`, the USGS `4.5_hour` canary and, with the
-    `CF_ANALYTICS_TOKEN` secret, the account's daily usage (only account totals are logged, and an API error is
-    redacted of the token and the account id: the run logs are public) and how long that token itself has left
+    `CF_ANALYTICS_TOKEN` secret, the account's usage of every free limit (with the platform's quota breaker status,
+    `https://data.theshelter.app/status/quota-breaker.json`; only shares of account totals are logged, and an API error
+    is redacted of the token and the account id: the run logs are public) and how long that token itself has left
     (`platform:cf-token-expiry:analytics`). The gateway constants it mirrors (polling,
     backoff, providers, free-tier caps) are checked against `tests/fixtures/platform-constants.json`: when the gateway
     changes one, update the mirror and that snapshot (`tests/platform-constants.test.ts` compares the snapshot with a
@@ -491,11 +492,15 @@ minutes (one that was cancelled or skipped does not count). One health run runs 
     `https://config.theshelter.app/healthz` and the config bundle's age; the staging and dev bundles' expiry, from
     `config-staging.theshelter.app/healthz` and `config-dev.theshelter.app/healthz`.
 - **`usage-alarm.yml`** ([`scripts/usage-alarm.mjs`](scripts/usage-alarm.mjs), guard G11 of the 2026-11-27 server-content
-  plan): outside the findings pipeline, two crons a day (idempotent) and a manual run. It reads the account's R2, Workers
-  and D1 usage from the GraphQL Analytics API (secret `CF_ANALYTICS_TOKEN`, variable `CF_ANALYTICS_ACCOUNT_ID`) and
-  fails the run, which GitHub emails, when R2 Class B passes 60 % of the month (or projects over 80 %), Class A passes
-  60 %, Workers requests yesterday pass 70,000 or D1 rows written yesterday pass 60,000. A dataset the plan cannot
-  read fails by name, never as zero. Public logs: shares in percent only. On a failure the order is: remove `learn`
+  plan): outside the findings pipeline, two crons a day (idempotent) and a manual run. It reads the account's usage of
+  every free limit from the GraphQL Analytics API (secret `CF_ANALYTICS_TOKEN`, variable `CF_ANALYTICS_ACCOUNT_ID`) and
+  the quota breaker's status file, and fails the run, which GitHub emails, when R2 Class B passes 60 % of the month (or
+  projects over 80 %), Class A passes 60 % (or projects to 100 %), Workers requests yesterday pass 70,000, D1 rows
+  written yesterday pass 60,000, anything else (D1 rows read, Durable Object requests and rows written, KV reads and
+  writes, R2 storage) reaches 80 %, the two feed-state Workers alone took 10,000 requests, or the breaker holds hosts.
+  95 % (feed-state: 25,000 requests) is marked P1: [state/README.md](state/README.md#a-usage-line-at-p1). A dataset the
+  plan cannot read fails by name, never as zero (an empty KV answer is zero: the account may not touch KV on a day).
+  Public logs: shares in percent only. On a failure the order is: remove `learn`
   from ios-config, then switch `quiz_compare` off; core is never switched off by it. Offline check:
   `node scripts/usage-alarm.mjs --file tests/fixtures/usage-alarm/healthy.json --now 2026-11-16T12:00:00Z`.
 - **`moderation-alarm.yml`** ([`scripts/moderation-alarm.mjs`](scripts/moderation-alarm.mjs), server move 2, section 2.6):
@@ -607,6 +612,7 @@ hundred, the board is not written at all: exit 3). The label `health:p1` … `he
 | `feed:state-backup` | P2; P1 past 7 days | The newest daily state in a `state-YYYY-MM` Release is over 36 h old (its 00:00 UTC), a newest marker that names no day (no generation yet, or the store off) over 36 h old itself, or no backup on record | `state-backup.yml`'s run; it catches up to the first day it has not copied (at most 120 days), and GC keeps every such day |
 | `feed:state-budget` | P2 / P1 | The state Worker's `GET /v1/budget`: today's Class A or B operations, bytes written or stored bytes over 60 % of its free-tier ceiling (where background work starts being refused), or the Worker over 10,000 requests a day; P1 when a request of the feed itself (aggregate, derive, restore: refused only above 95 %) was refused today, or a ref swap found its reflog slot taken (member `reflog`: an integrity alarm, state/README.md) | What spends them (the Worker's request log); at a ceiling the store refuses until 00:00 UTC |
 | `feed:state-quota` | P1 | Health's own `GET /v1/budget`, or a job's state step in the last 2 h (artifact `state-shadow`, `error_kind` `quota`), met a Cloudflare error 1027 (the account's 100,000 Workers requests a day are used up) or a platform 429 | The account's request use (`platform:cf-usage`); the store answers again at 00:00 UTC (APIs.md outage table) |
+| `feed:state-edge-block` | P1 | Health's own `GET /v1/budget`, or a job's state step in the last 2 h (`error_kind` `edge-block`), got Cloudflare's block page instead of the state Worker's answer: a security rule of the `theshelter.app` zone refused it | The rule named in the zone's security events: `feed-state-callers` (switch it off) or `worker-hosts-allowlist` (a route is missing), [state/README.md](state/README.md#edge-rules) |
 | `feed:repo-growth` | P3 | The repository's `size` grew more than 11 MB a day (the current storage phase's budget: phase 3b grows 8–10.7; it was 16 through phase 2 and phase 3a) since the newest daily sample at least 6 days old (artifact `repo-size-samples`) | What grows ([APIs.md](APIs.md#repository-size)): the data tree notes of `feed:size` |
 | `walks:<workflow>:<source>` | P3 | A line of the newest blocked marker of `history`, `first-solutions`, `backfill`, `archive`, `remerge` or `stats` (a year that failed its ComCat gate or its build, a failed verify, a month that cannot be re-rolled or merged, a source failing for days), if under 26 h old (`run` for a line about the walk itself) | The walk run's warning; the row resolves with the walk's next run that names it no more (each run states every standing block), at the latest 26 h after the last marker |
 | `platform:api` | P2 | `/v1/health` not 200 `ok: true` after 3 tries over 60 s, or `sessionKeySource: "ephemeral"` | The API Worker; an ephemeral key means its session signing secret is missing (random 401s in the app) |
@@ -614,7 +620,7 @@ hundred, the board is not written at all: exit 3). The label `health:p1` … `he
 | `platform:config-worker` | P3 | `/healthz` not 200 `ok: true`; escalates at 6 h | Apps read the data copy first and keep their last good config: the config Worker |
 | `config:bundle` | P3 / P2 / P1 | The older of the config bundle's data copy and the signed policy over 5 / 10 / 25 days (the bundle expires at 30); or the copy's version behind `/healthz` for 24 h (a partial publish) | Rerun the config bundle's refresh, then check the copy reaches the host's version |
 | `config:bundle:staging`, `config:bundle:dev` | P3 | That environment's bundle, by the `expiresAt` its config Worker's `/healthz` serves: under 25 days left (no refresh for over 5 of its 30), or expired; a host without `expiresAt` is not judged | Rerun the config refresh for that environment (the config repo's `publish.yml`, which refreshes every environment twice a week) |
-| `platform:cf-usage` | P2 / P1 | Only with `CF_ANALYTICS_TOKEN`: Workers requests or D1 rows written at 80 % (or a projected 100 %) / 95 % of the free daily caps | What spends them; the caps reset at 00:00 UTC |
+| `platform:cf-usage` | P2 / P1 | Only with `CF_ANALYTICS_TOKEN`: a free limit of the account (Workers requests; D1 rows written and read; Durable Object requests and rows written; KV reads and writes; R2 Class A and B this month and storage) at 80 % (or a projected 100 %) / 95 %; the two feed-state Workers alone at 10,000 / 25,000 requests in a day; the quota breaker at stage 1 or with R2 writes high / at stage 2 or holding R2 reads closed | What spends it; daily limits reset at 00:00 UTC, monthly ones with the month. At P1: [state/README.md](state/README.md#a-usage-line-at-p1) |
 | `platform:cf-token-expiry:<token>` | P4 / P2 / P1 | One of the feed's own Cloudflare tokens (`api`: `CF_API_TOKEN`, from the newest aggregate marker; `analytics`: `CF_ANALYTICS_TOKEN`, asked by the `alerts` job): P2 at 21 days or less, P1 at 7 or less or when Cloudflare reports it as not active; P4 "no expiry set" for a token without a date, listed on the board without a comment | Create a new token (with an expiry), verify it, put it into the repository secret, then delete the old one |
 | `watcher:cf-token-marker` | P3 (2nd run) | No marker of `CF_API_TOKEN` younger than 24 h (with none on record at all, 24 h after the first run that saw that); `platform:cf-token-expiry:api` is not judged meanwhile | The "Check the Pages token's expiry" step of the aggregate runs: it warns when the secret is unset or Cloudflare does not answer |
 | `watcher:<name>` | P3 (2nd run) | The monitoring itself: an evaluator without findings, a refused token, a usage query that failed, the analytics token's expiry not answered (`cf-token-expiry-analytics`), a GitHub read of the feed job (`feed-github`), the state Worker's budget unreadable (`feed-state`), board comments `reconcile` could not post (`reconcile`), no selftest for 35 days (`selftest-overdue`), a `HEALTH_MENTION` that is set but names no user, so no push goes out (`mention`) | The job's log; the frozen rows wait for it; `selftest-overdue`: run the selftest; `mention`: set `HEALTH_MENTION` to the owner's user login |

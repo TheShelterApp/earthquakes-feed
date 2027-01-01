@@ -52,6 +52,10 @@
 // so a slow GitHub no longer holds a request whose key is already known; an unknown kid and a keyless isolate wait.
 // A bucket copy the request adopted goes into the colo cache once, unless the request's own fetch replaced it.
 //
+// No shared work is waited for without a limit: the request that starts a bucket read or a fetch also hands it to
+// `defer` (so it outlives that request's answer), a waiter gives up after BUCKET_READ_LIMIT_MS or KEY_FETCH_LIMIT_MS
+// with the retryable 503, and one that old counts as gone, so the next request starts a new one.
+//
 // Cost: the bucket reads and writes happen before the token is verified (the key is needed to verify it), so they are
 // metered apart from any route's reservation: the caller's `meter` gets the operations once per request (the Worker
 // charges them to the budget ledger's day row, budget.js charge; after a revalidation, from inside its deferred task)
@@ -75,6 +79,10 @@ export const BUCKET_READ_MIN_MS = 10_000;
 export const BUCKET_WRITE_MIN_MS = 3_600_000;
 /** An unchanged bucket copy is rewritten (its fetchedMs renewed) once it is this old. */
 export const BUCKET_RESTAMP_MS = 86_400_000;
+/** The shared bucket read: waited for at most this long, and replaced once it is this old. */
+export const BUCKET_READ_LIMIT_MS = 3_000;
+/** The shared GitHub fetch (a keyless one's two attempts and their pause take about 9 s): the same two limits. */
+export const KEY_FETCH_LIMIT_MS = 12_000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 // The in-request second attempt is shorter, so a keyless request answers within about 9 s (the client's attempt
 // timeout is 15 s in phase 3a, 20 s otherwise).
@@ -265,17 +273,28 @@ async function sha256Hex(text) {
 
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** {elapsed (resolves after ms), cancel()}: the limit of one wait on shared work. */
+function realTimer(ms) {
+  let id;
+  const elapsed = new Promise((resolve) => {
+    id = setTimeout(resolve, ms);
+  });
+  return { elapsed, cancel: () => clearTimeout(id) };
+}
+
 /**
  * The per-isolate key store. deps: fetchJwks(timeoutMs) → the JWKS document (default: GitHub), cache (a Cache API
- * cache, or null), now() → epoch ms, sleep(ms) (the keyless retry's pause; tests advance a fake clock).
+ * cache, or null), now() → epoch ms, sleep(ms) (the keyless retry's pause; tests advance a fake clock), timer(ms) →
+ * {elapsed, cancel()} (the limit of a wait on shared work).
  *
  * keyFor(kid, cacheKey, store): store holds the request's deps, all optional: bucket (the R2 binding holding
  * JWKS_BUCKET_KEY, or null), meter({classA, classB, bytes}) (called at most once per keyFor with the bucket operations
- * it caused), defer(promise) (ctx.waitUntil: the bucket write runs after the answer; without it, it is awaited), events
+ * it caused), defer(promise) (ctx.waitUntil: the bucket write runs after the answer; without it, it is awaited; a
+ * bucket read or fetch this request starts is handed to it too), events
  * (an array the store appends what it did to: cache, bucket, bucket-miss, bucket-failed, github, github-failed,
  * bucket-write, revalidate).
  */
-export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, now = Date.now, sleep = realSleep } = {}) {
+export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, now = Date.now, sleep = realSleep, timer = realTimer } = {}) {
   /** @type {{keys: Map<string, CryptoKey>, fetchedMs: number, text: string} | null} */
   let current = null;
   let lastAttemptMs = -Infinity;
@@ -285,13 +304,13 @@ export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, 
   /** The next instant a bucket read may start (BUCKET_READ_MIN_MS after one that answered, KEYLESS_REFETCH_MS after
    *  one that threw). */
   let bucketNextMs = -Infinity;
-  /** The shared bucket read of concurrent cold requests. */
+  /** The shared bucket read of concurrent cold requests: {promise, startedMs}. */
   let bucketRead = null;
   let bucketWriteMs = -Infinity;
   /** The bucket copy as this isolate last saw it (its read or write, or the colo cache's note): {sha, fetchedMs}, or
    *  {sha: null} when the bucket had none. null: unknown. */
   let stored = null;
-  /** The shared fetch of concurrent requests. */
+  /** The shared fetch of concurrent requests: {promise, startedMs}. */
   let inflight = null;
   /** Bucket operations not yet handed to a meter. */
   let unmetered = { classA: 0, classB: 0, bytes: 0 };
@@ -427,6 +446,53 @@ export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, 
     return { done };
   }
 
+  /** Work that other requests of the isolate may wait for, with the instant it started. The request that starts it
+   *  defers it (ctx.waitUntil), so that answer going out does not drop it under the waiters. release(entry) runs when it
+   *  settles and clears the entry only: one that settles late leaves a newer one in place. */
+  function share(work, store, release) {
+    const entry = { startedMs: now(), promise: null };
+    entry.promise = work.finally(() => release(entry));
+    store.defer?.(entry.promise.catch(() => {}));
+    return entry;
+  }
+
+  const releaseRead = (entry) => {
+    if (bucketRead === entry) bucketRead = null;
+  };
+  const releaseFetch = (entry) => {
+    if (inflight === entry) inflight = null;
+  };
+
+  /** The shared bucket read while it is young enough to wait for. */
+  function liveRead() {
+    if (bucketRead && now() - bucketRead.startedMs >= BUCKET_READ_LIMIT_MS) bucketRead = null;
+    return bucketRead;
+  }
+
+  /** The shared fetch while it is young enough to wait for; one past its limit counts as gone, its attempt as failed. */
+  function liveFetch() {
+    if (inflight && now() - inflight.startedMs >= KEY_FETCH_LIMIT_MS) {
+      inflight = null;
+      lastAttemptOk = false;
+    }
+    return inflight;
+  }
+
+  /** The shared work's result, or a throw after limitMs. */
+  async function within(entry, limitMs) {
+    const limit = timer(limitMs);
+    try {
+      return await Promise.race([
+        entry.promise,
+        limit.elapsed.then(() => {
+          throw new Error(`no answer after ${limitMs} ms`);
+        }),
+      ]);
+    } finally {
+      limit.cancel();
+    }
+  }
+
   /** One GitHub fetch: the copy, or a throw. */
   async function attempt(timeoutMs) {
     lastAttemptMs = now();
@@ -513,15 +579,18 @@ export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, 
       // share one read: a request arriving while it runs waits for it instead of deciding it is keyless and starting a
       // GitHub fetch with its in-request retry (about 9 s with GitHub down) beside a copy that lands in milliseconds.
       if (!usable(current) && store.bucket) {
-        const mine = !bucketRead && now() >= bucketNextMs;
-        if (mine) {
-          bucketRead = readBucket(store.bucket, store).finally(() => {
-            bucketRead = null;
-          });
-        }
-        const read = bucketRead;
+        let read = liveRead();
+        const mine = !read && now() >= bucketNextMs;
+        if (mine) read = bucketRead = share(readBucket(store.bucket, store), store, releaseRead);
         if (read) {
-          const adopted = await read;
+          let adopted;
+          try {
+            adopted = await within(read, BUCKET_READ_LIMIT_MS);
+          } catch (err) {
+            note(store, 'bucket-failed');
+            console.error(JSON.stringify({ t: 'feed-state', event: 'jwks-bucket-read-failed', error: String(err) }));
+            throw new AuthError(503, 'signing keys unavailable');
+          }
           if (mine) colo = adopted;
         }
       }
@@ -538,24 +607,23 @@ export function createKeyStore({ fetchJwks = fetchJwksFromGitHub, cache = null, 
       // copy is restamped about once a day, so a cold isolate that adopts it is usually past the TTL. An unknown kid
       // still waits for GitHub (above all after a rotation).
       if (known && !keyless && store.defer) {
-        if (!inflight && due) {
+        if (!liveFetch() && due) {
           note(store, 'revalidate');
           // The fetch's bucket write is awaited inside the deferred task rather than deferred again.
-          inflight = refresh(cacheKey, { ...store, defer: null }, false).finally(() => {
-            inflight = null;
-          });
+          inflight = share(refresh(cacheKey, { ...store, defer: null }, false), store, releaseFetch);
           meterLater = true;
-          store.defer(revalidate(inflight, cacheKey, colo, store));
+          store.defer(revalidate(inflight.promise, cacheKey, colo, store));
         } else await settleColo(cacheKey, colo);
         return known;
       }
-      if (inflight || due) {
-        inflight ??= refresh(cacheKey, store, keyless).finally(() => {
-          inflight = null;
-        });
+      let fetching = liveFetch();
+      if (fetching || due) {
+        fetching ??= inflight = share(refresh(cacheKey, store, keyless), store, releaseFetch);
         try {
-          await inflight;
+          await within(fetching, KEY_FETCH_LIMIT_MS);
         } catch (err) {
+          // Also when the wait ran out: what the isolate has is then unconfirmed, so an unknown kid is no 401.
+          lastAttemptOk = false;
           note(store, 'github-failed');
           console.error(JSON.stringify({ t: 'feed-state', event: 'jwks-fetch-failed', keyless, error: String(err) }));
         }

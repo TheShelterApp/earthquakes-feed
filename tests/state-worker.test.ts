@@ -8,12 +8,14 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  BUCKET_READ_LIMIT_MS,
   BUCKET_READ_MIN_MS,
   BUCKET_RESTAMP_MS,
   BUCKET_WRITE_MIN_MS,
   JWKS_BUCKET_KEY,
   JWKS_STALE_MS,
   JWKS_TTL_MS,
+  KEY_FETCH_LIMIT_MS,
   KEYLESS_REFETCH_MS,
   KEYLESS_RETRY_DELAY_MS,
   REFETCH_MIN_MS,
@@ -252,7 +254,7 @@ function harness(opts: { staging?: boolean; env?: Partial<Env>; jwks?: () => Pro
   const call = async (
     method: string,
     path: string,
-    { auth, body, headers = {}, protocol = '1' }: { auth?: string | null; body?: Body | object; headers?: Record<string, string>; protocol?: string | null } = {},
+    { auth, body, headers = {}, protocol = '1', cf }: { auth?: string | null; body?: Body | object; headers?: Record<string, string>; protocol?: string | null; cf?: { asn: number } } = {},
   ): Promise<Response> => {
     const h: Record<string, string> = { ...headers };
     if (auth !== null) h.authorization = `Bearer ${auth ?? token(opts.staging ? { aud: env.AUDIENCE } : {})}`;
@@ -266,6 +268,8 @@ function harness(opts: { staging?: boolean; env?: Partial<Env>; jwks?: () => Pro
     }
     const init = { method, headers: h, body: b, ...(streamed ? { duplex: 'half' } : {}) } as RequestInit;
     const req = new Request(`https://feed-state.theshelter.app${path}`, init);
+    // The runtime's request.cf (a plain Request has none).
+    if (cf) Object.defineProperty(req, 'cf', { value: cf });
     return handle(req, env, ctx);
   };
   const settle = async () => {
@@ -550,7 +554,18 @@ function isolate(opts: {
   const sleeps: number[] = [];
   const charges: JwksCost[] = [];
   const deferred: Promise<unknown>[] = [];
+  /** The limits waits on shared work started, fired by the test (never by real time). */
+  const limits: Array<{ ms: number; fire: () => void; cancelled: boolean }> = [];
   const store = createKeyStore({
+    timer: (ms) => {
+      let fire = (): void => {};
+      const elapsed = new Promise<void>((resolve) => {
+        fire = resolve;
+      });
+      const limit = { ms, fire: () => fire(), cancelled: false };
+      limits.push(limit);
+      return { elapsed, cancel: () => void (limit.cancelled = true) };
+    },
     fetchJwks: async () => {
       fetches++;
       // A slow GitHub: the fetch answers when the test opens the gate.
@@ -586,10 +601,28 @@ function isolate(opts: {
     },
     sleeps,
     charges,
+    limits,
     get events() {
       return events;
     },
   };
+}
+
+/** Let the store run until `ready` (its work here is microtasks and WebCrypto). */
+async function until(ready: () => boolean): Promise<void> {
+  for (let i = 0; i < 1000 && !ready(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(ready(), 'not reached');
+}
+
+/** A promise the test settles itself. */
+function gate(): { promise: Promise<void>; open: () => void; fail: () => void } {
+  let open = (): void => {};
+  let fail = (): void => {};
+  const promise = new Promise<void>((resolve, reject) => {
+    open = resolve;
+    fail = () => reject(new Error('fetch failed'));
+  });
+  return { promise, open, fail };
 }
 
 const status = async (p: Promise<unknown>): Promise<number | 'ok'> =>
@@ -1307,6 +1340,132 @@ test('state budget ledger: the pass starts at its first page\'s admission; a ref
   assert.equal(snapshot(sql, { nowMs: T0 + 8000, ceilings }).stored_bytes, 50);
 });
 
+// --- Shared key work that does not settle ----------------------------------------------------------------------------
+
+test('state auth: a GitHub fetch that never settles answers 503 after its limit, and the next request starts a fresh one', async () => {
+  const { bucket } = fakeJwksBucket();
+  const clock = { t: T0 };
+  const github: { up: boolean; gate?: Promise<void> } = { up: true, gate: new Promise<void>(() => {}) };
+  const ks = isolate({ bucket, clock, github });
+  /** The limits of waits on the fetch (the cold request's bucket read has its own). */
+  const waits = () => ks.limits.filter((l) => l.ms === KEY_FETCH_LIMIT_MS);
+  const first = status(ks.key());
+  await until(() => waits().length === 1);
+  const joined = status(ks.key());
+  await until(() => waits().length === 2);
+  assert.equal(ks.fetches, 1, 'one shared fetch');
+  waits().forEach((l) => l.fire());
+  assert.deepEqual([await first, await joined], [503, 503]);
+  clock.t += KEY_FETCH_LIMIT_MS;
+  delete github.gate;
+  assert.equal(await status(ks.key()), 'ok');
+  assert.equal(ks.fetches, 2);
+  assert.ok(ks.limits.at(-1)!.cancelled, 'an answered wait drops its timer');
+});
+
+test('state auth: a bucket read that never settles answers 503 after its limit, and the next request reads again', async () => {
+  const { bucket, ops } = fakeJwksBucket();
+  let hang = true;
+  const clock = { t: T0 };
+  const ks = isolate({ bucket: { get: (k) => (hang ? new Promise<null>(() => {}) : bucket.get(k)), put: bucket.put }, clock, github: { up: true } });
+  const first = status(ks.key());
+  await until(() => ks.limits.length === 1);
+  assert.equal(ks.limits[0]!.ms, BUCKET_READ_LIMIT_MS);
+  ks.limits[0]!.fire();
+  assert.equal(await first, 503);
+  assert.equal(ks.fetches, 0);
+  clock.t += BUCKET_READ_LIMIT_MS;
+  hang = false;
+  assert.equal(await status(ks.key()), 'ok');
+  assert.equal(ops.get, 1, 'a new read, answered');
+});
+
+test('state auth: work that settles after its limit leaves the newer work in place', async () => {
+  // A fetch: warm, then an unknown kid whose fetch outlives its limit, then another; the first one fails late.
+  const { bucket } = fakeJwksBucket();
+  const clock = { t: T0 };
+  const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github: { up: boolean; doc?: unknown; gate?: Promise<void> } = { up: true };
+  const ks = isolate({ bucket, clock, github });
+  assert.equal(await status(ks.key()), 'ok');
+  clock.t += REFETCH_MIN_MS;
+  const slow = gate();
+  github.gate = slow.promise;
+  const waits = () => ks.limits.filter((l) => l.ms === KEY_FETCH_LIMIT_MS);
+  const first = status(ks.key('k2'));
+  await until(() => waits().length === 2);
+  waits()[1]!.fire();
+  assert.equal(await first, 503, 'unconfirmed, not a final 401, although the fetch before it succeeded');
+  clock.t += REFETCH_MIN_MS;
+  const next = gate();
+  github.gate = next.promise;
+  github.doc = { keys: [...JWKS.keys, jwkOf(other.publicKey, 'k2')] };
+  const second = status(ks.key('k2'));
+  await until(() => ks.fetches === 3);
+  slow.fail();
+  await new Promise((resolve) => setImmediate(resolve));
+  const third = status(ks.key('k2'));
+  await until(() => waits().length === 4);
+  assert.equal(ks.fetches, 3, 'the third request waits for the running fetch');
+  next.open();
+  assert.deepEqual([await second, await third], ['ok', 'ok']);
+
+  // A bucket read: the late one does not free the place of the newer one either.
+  const reads: Array<(o: null) => void> = [];
+  const cold = isolate({ bucket: { get: () => new Promise<null>((resolve) => void reads.push(resolve)), put: bucket.put }, clock, github: { up: true } });
+  const a = status(cold.key());
+  await until(() => cold.limits.length === 1);
+  cold.limits[0]!.fire();
+  assert.equal(await a, 503);
+  clock.t += BUCKET_READ_LIMIT_MS;
+  const b = status(cold.key());
+  await until(() => cold.limits.length === 2);
+  reads[0]!(null);
+  await new Promise((resolve) => setImmediate(resolve));
+  const c = status(cold.key());
+  await until(() => cold.limits.length === 3);
+  assert.equal(reads.length, 2, 'no further read is started');
+  assert.equal(cold.limits[2]!.ms, BUCKET_READ_LIMIT_MS, 'the third request waits for the running read');
+  assert.equal(cold.fetches, 0, 'and does not go on to GitHub while it runs');
+  reads[1]!(null);
+  assert.deepEqual([await b, await c], ['ok', 'ok']);
+});
+
+test('state auth: a revalidation that never settles is replaced after its limit', async () => {
+  const { bucket } = fakeJwksBucket();
+  const clock = { t: T0 };
+  const github: { up: boolean; gate?: Promise<void> } = { up: true };
+  const ks = isolate({ bucket, clock, github, defer: true });
+  assert.equal(await status(ks.key()), 'ok');
+  await ks.settle();
+  clock.t += JWKS_TTL_MS;
+  github.gate = new Promise<void>(() => {});
+  assert.equal(await status(ks.key()), 'ok');
+  assert.equal(ks.fetches, 2);
+  clock.t += REFETCH_MIN_MS;
+  assert.equal(await status(ks.key()), 'ok', 'served from the copy');
+  assert.equal(ks.fetches, 3, 'a new revalidation');
+});
+
+test('state auth: the request that starts shared work defers it, so the work outlives that request\'s answer', async () => {
+  const { bucket } = fakeJwksBucket();
+  const clock = { t: T0 };
+  const slow = gate();
+  const ks = isolate({ bucket, clock, github: { up: true, gate: slow.promise }, defer: true });
+  const request = status(ks.key());
+  await until(() => ks.limits.length === 2);
+  ks.limits[1]!.fire();
+  assert.equal(await request, 503);
+  let settled = false;
+  const waited = ks.settle().then(() => void (settled = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, 'the fetch is still among what the request deferred');
+  slow.open();
+  await waited;
+  assert.equal(await status(ks.key()), 'ok');
+  assert.equal(ks.fetches, 1);
+});
+
 // --- Logging, routing, configuration --------------------------------------------------------------------------------
 
 test('state log: one JSON line per request with route, workflow, run, status and ms; never the token', async () => {
@@ -1326,6 +1485,14 @@ test('state log: one JSON line per request with route, workflow, run, status and
   assert.equal(denied.status, 401);
   assert.equal(unknown.status, 404);
   for (const l of h.logs) assert.ok(!l.includes(auth.split('.')[2]!) && !l.includes(auth.split('.')[1]!), 'no token in the log');
+});
+
+test('state log: the caller network number of request.cf, on served and refused requests alike', async () => {
+  const h = harness();
+  await h.call('GET', '/v1/budget', { cf: { asn: 8075 } });
+  await h.call('GET', '/nope', { auth: null, cf: { asn: 64500 } });
+  await h.call('GET', '/v1/budget');
+  assert.deepEqual(h.logs.map((l) => JSON.parse(l).asn), [8075, 64500, undefined]);
 });
 
 test('state config: a missing or malformed var answers 500 for every request', async () => {

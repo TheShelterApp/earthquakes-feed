@@ -244,6 +244,7 @@ the copy and GitHub could not be asked (below); the client retries it after at m
 older Worker's `Retry-After: 30` is treated alike;
 429 `{"error": "budget", "ceiling": "class_a" | "class_b" | "bytes_written" | "stored_bytes"}` above a ceiling (the
 client never retries a budget 429; a zone rate-limit 429 is `text/plain` with `Retry-After` and is retried after it);
+a zone rule's block is a 403 with Cloudflare's HTML page (client kind `edge-block`, never retried; "Edge rules");
 503 `{"error": "budget ledger unavailable"}` (retryable: an unmetered request is never let through); 404 for any other
 path, 405 (with `Allow`) for another method on a known path; 500 `{"error": "misconfigured: …"}` when a var is missing
 or malformed (a deploy error, never retried). Only a PUT's 400 `checksum mismatch` is an integrity failure for the
@@ -287,6 +288,8 @@ and the minute's refetch throttle then answered 503 to every other request of th
 - an unknown `kid` is a 401 only when the isolate's last GitHub fetch succeeded (GitHub itself does not list it). After
   a failed fetch it is a 503 `unavailable` (reason `unknown kid, signing keys unconfirmed`): a copy can predate a key
   rotation (a bucket copy is rewritten at most once an hour per isolate), and the client retries a 503 but never a 401;
+- no request waits on shared work without a limit: 3 s for the bucket read and 12 s for the GitHub fetch, then 503
+  `unavailable`; work older than its limit is no longer joined, so the next request starts it again;
 - stale-while-revalidate: a usable copy past its 1 h that holds the token's `kid` serves the request at once, and the
   isolate asks GitHub after the answer (`ctx.waitUntil`, the same minute's throttle). The bucket copy is restamped about
   once a day, so a cold isolate that adopts it is usually past the hour, and asking first held the request up to 5 s
@@ -406,14 +409,104 @@ budgets most of it. When the account hits the cap, Cloudflare answers Error 1027
 store calls fail, the shadow check reports `feed:state-shadow`, and the feed carries on from git; from phase 3b the feed
 stops until the cap resets (APIs.md "Repository size", outage budget). The client tells it apart (kind `quota`: a 1027
 page is never retried; a platform 429 that outlives the retries is `quota` too), and health raises `feed:state-quota`
-(P1) when its own budget read or a job's state-shadow step met it.
+(P1) when its own budget read or a job's state-shadow step met it. The zone rules in front of
+this Worker are under "Edge rules" below.
+
+## Edge rules
+
+Workers Free allows the whole account 100,000 requests a day, and a request that reaches a Worker counts whatever the
+Worker answers, a 401 included. One that a zone rule blocks does not. So two custom rules of the zone `theshelter.app`
+(dashboard, Security → WAF → Custom rules; Free plan, action **Block**) stand in front of both hosts. They are owner
+steps: nothing in this repository creates them. The zone has 5 custom rules, shared with the platform
+(platform/infra/wrangler/README.md lists them).
+
+**1. `worker-hosts-allowlist`** (the platform's rule, extended; not a new rule). On the two hosts only the routes of
+`routeOf` (`src/worker.js`) pass. Put the present expression in brackets and append:
+
+```
+or (http.host in {"feed-state.theshelter.app" "feed-state-staging.theshelter.app"} and not (
+  (http.request.method eq "PUT" and starts_with(http.request.uri.path, "/v1/cas/sha256/"))
+  or (http.request.method eq "POST" and http.request.uri.path eq "/v1/cas:batchGet")
+  or (http.request.method in {"GET" "PUT"} and starts_with(http.request.uri.path, "/v1/refs/"))
+  or (http.request.method eq "GET" and starts_with(http.request.uri.path, "/v1/gen/"))
+  or (http.request.method eq "POST" and starts_with(http.request.uri.path, "/v1/rehearsal/") and http.host eq "feed-state-staging.theshelter.app")
+  or (http.request.method eq "POST" and http.request.uri.path eq "/v1/gc")
+  or (http.request.method eq "GET" and http.request.uri.path eq "/v1/budget")
+))
+```
+
+A new route of the Worker is added to this expression **before** the deploy that brings it.
+
+**2. `feed-state-callers`** (a rule of its own). The store's callers are this repository's jobs on GitHub-hosted
+runners: each sends a GitHub token (a JWT, so the header starts `Bearer ey`) from GitHub's network (AS8075). First with
+the header clause alone, enabled together with rule 1:
+
+```
+(http.host in {"feed-state.theshelter.app" "feed-state-staging.theshelter.app"}
+  and not any(starts_with(http.request.headers["authorization"][*], "Bearer ey")))
+```
+
+The network clause is added only after 7 days of Workers Logs show every served request with `"asn":8075` (the log
+line's `asn` is the caller's network number):
+
+```
+(http.host in {"feed-state.theshelter.app" "feed-state-staging.theshelter.app"}
+  and (not any(starts_with(http.request.headers["authorization"][*], "Bearer ey")) or ip.src.asnum ne 8075))
+```
+
+If the Free plan does not offer the header field or `starts_with` in a custom rule, drop that clause and keep the
+network clause (after the same 7 days). The rules look at the form of the header only: the token itself is the Worker's
+to verify, and the usage lines below watch what reaches it.
+
+**Probes** (production; run after every change of either rule, then the same on the staging host). "Edge" is
+Cloudflare's block page, "Worker" a JSON body with an `x-request-id`:
+
+| Request | Expect |
+|---|---|
+| `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://feed-state.theshelter.app/v1/cas:batchGet` | `403`, edge |
+| the same with `-H 'Authorization: Bearer ey.x.y'` | `401`, Worker |
+| `curl -sS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer ey.x.y' https://feed-state.theshelter.app/v1/budget` | `401`, Worker (`403` edge once the network clause is on, from outside AS8075) |
+| the same with `-X POST`, or on the path `/` | `403`, edge |
+| `curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Authorization: Bearer ey.x.y' https://feed-state.theshelter.app/v1/rehearsal/rehearsal-probe` | `403`, edge (on the staging host: `401`, Worker) |
+| the next `aggregate.yml` run, `health.yml` run and (staging) `state-rehearsal.yml` | green, no `feed:state-edge-block` |
+
+With the network clause on, the probes above that expect the Worker answer `403` from anywhere but AS8075: the jobs'
+own runs are then the proof.
+
+**A job meets a block page.** The client fails with kind `edge-block` and does not retry; health raises
+`feed:state-edge-block` (P1) from its own budget read or a job's state step. While it lasts the event map is not read or
+written. **To switch the caller rule off:** Security → WAF → Custom rules → `feed-state-callers` → disable. It takes
+effect within a minute and the next run recovers by itself. If the block stays, look at the allowlist (rule 1: compare
+its list with `routeOf`), then at the quota breaker's expression (platform/docs/runbooks/resource-budget.md section 6).
+The breaker never closes the production host. Its stage 1 does close the staging host, until 00:00 UTC:
+`platform:cf-usage` then shows the breaker's stage, and the rehearsal is run again the next day, or once the breaker has
+been opened by hand (same section).
+
+## A usage line at P1
+
+`platform:cf-usage` (health) or `usage-alarm.yml` names the resource. For a **requests** line (Workers requests, or the
+feed-state Workers alone: P2 at 10,000 a day, P1 at 25,000, against about 2,400 of normal use):
+
+1. Find the senders: zone `theshelter.app` → Security → Events and Analytics (source addresses, hosts, paths); for what
+   passed the rules, the state Worker's Workers Logs (`asn`, `route`, `status`).
+2. Block them: Security → WAF → Tools → **IP Access Rules**, action Block, by address, range or network number. Free,
+   not one of the 5 custom rules, and applied before a Worker runs, so a blocked request does not count. Never block
+   AS8075: the feed's runners are in it.
+3. Last resort, by hand: add the network clause to `feed-state-callers` if it is not on; if the requests come from AS8075,
+   narrow that rule to block both hosts outright until 00:00 UTC (the event map, and with it the feed, stops while it is
+   on); or close the platform's hosts with the quota breaker to keep what is left of the day for the feed
+   (platform/docs/runbooks/resource-budget.md section 6).
+
+A **storage or database** line (R2, D1, Durable Objects, KV) is not about addresses: find what writes or reads (the
+dashboard's metrics per bucket, database and Worker) and stop that job or route. Daily limits reset at 00:00 UTC, the R2
+operation limits with the month.
 
 ## Logging
 
 One JSON line per request (Workers Logs, kept 3 days; `wrangler tail` live):
 `{"t":"feed-state","rid","method","route","path","workflow","run_id","run_attempt","repository_id","priority","lane",
 "seq","restore_of","reflog","probe","sha","n","bytes","missing","deleted","dry_run","ops","ledger","status","ms","error",
-"cause","jwks","jwks_ops"}` (fields that do not apply are absent; `jwks` lists what the key store did beyond its
+"cause","jwks","jwks_ops","asn"}` (`asn`: the caller's network number, for the caller rule under "Edge rules"; fields that do not apply are absent; `jwks` lists what the key store did beyond its
 isolate copy, e.g. `bucket-miss,github,bucket-write`, `bucket,github-failed`, `cache`, `bucket-failed` (the read threw),
 `bucket,revalidate` (served from a stale copy, GitHub asked after the answer) or `github-failed,github-failed`,
 and `jwks_ops` its bucket operations; `repository_id` only for a peer repository; `reflog` is
@@ -430,10 +523,10 @@ attempts with `"attempt":1`, a revalidation's with `"revalidate":true`); a faile
 2. Deploy (below). The first deploy creates the custom domain and its DNS record on the zone `theshelter.app`, the
    Durable Object class (migration `v1`) and the bucket binding.
 3. Zone `theshelter.app` (dashboard): the feed's runners call this host from GitHub's datacenter addresses, and the token
-   is the authentication. Keep **Bot Fight Mode OFF** (it would challenge the runners). Check that the rate-limiting
-   rule `worker-paths-per-ip` (50 requests / 10 s per IP on `/v1/*`) is scoped to the `api*`/`config*` hosts or excludes
-   `feed-state*`; otherwise add a Configuration Rule for hostname `feed-state*.theshelter.app` with Browser Integrity
-   Check off and exclude the host from the rate limit (platform/infra/wrangler/README.md lists the zone's rules).
+   is the authentication. Keep **Bot Fight Mode OFF** (it would challenge the runners). Add the two custom rules of
+   "Edge rules" above, with their probes. The zone's rate-limiting rule `worker-paths-per-ip` is the platform's; do not
+   count on it here. If it does cover `feed-state*`, a job that meets its 429 waits as `Retry-After` says
+   (platform/infra/wrangler/README.md lists the zone's rules).
 4. Turn on Cloudflare usage notifications for R2 storage and operations (a second alarm beside the Worker's ceilings).
 5. Before any `state-restore.yml` is merged (storage phase 4.2; production only, staging never admits a restore): in
    the repository's Settings → Environments, create the Environment `state-restore` with the owner as **required
@@ -484,8 +577,8 @@ After every deploy (production host shown; staging the same with its host):
 
 | Check | Expect |
 |---|---|
-| `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://feed-state.theshelter.app/v1/cas:batchGet` | `401` from the Worker (JSON `{"error":"unauthenticated"}`, an `x-request-id`), not a zone `403`/`1010` or `429` |
-| `curl -sS -o /dev/null -w '%{http_code}\n' https://feed-state.theshelter.app/` | `404` |
+| `curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Authorization: Bearer ey.x.y' https://feed-state.theshelter.app/v1/cas:batchGet` | `401` from the Worker (JSON `{"error":"unauthenticated"}`, an `x-request-id`), not a zone `403`/`1010` or `429` (once the network clause of "Edge rules" is on: `403` from outside GitHub's network) |
+| the probes of "Edge rules" | as listed there |
 | `curl -sS -o /dev/null -w '%{http_code}\n' https://earthquakes-feed-state.<account>.workers.dev/` | no answer from the Worker (no workers.dev route) |
 | `state-rehearsal.yml` on staging (dispatch from any branch) | PUT, batchGet (a present and a missing blob, the trailer), a 10037 PUT answered 400, GC dry run, `GET /v1/budget`: all as above; then the protocol-2 table in the job summary, every row `ok` (below) |
 | `wrangler tail` during an aggregate run | one `feed-state` line per call with the run id, status 200 |

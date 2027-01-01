@@ -2,8 +2,10 @@ name: usage-alarm
 
 # Free-tier usage alarm (server-content plan of 2026-11-27, guard G11; scripts/usage-alarm.mjs). Fails, and GitHub emails
 # the owner, when the Cloudflare account nears a free-tier limit: R2 Class B month to date over 60 % or projected over
-# 80 %, R2 Class A over 60 %, Workers requests yesterday over 70,000, D1 rows written yesterday over 60,000. A dataset the
-# plan cannot read fails by name. The repository is public: the log and the summary carry shares in percent only.
+# 80 %, R2 Class A over 60 % or projected to 100 %, Workers requests yesterday over 70,000, D1 rows written yesterday over
+# 60,000, and at 80 % for D1 rows read, Durable Object requests and rows written, KV reads and writes and R2 storage. Also
+# when the two feed-state Workers alone took 10,000 requests yesterday, or the platform's quota breaker is holding hosts.
+# A dataset the plan cannot read fails by name. The repository is public: the log and the summary carry shares only.
 #
 # GitHub delivers this repository's crons late or not at all (README "Health watchdogs"), so there are two a day; the
 # check is idempotent and a second delivery only repeats the same read. The only secret is CF_ANALYTICS_TOKEN
@@ -26,7 +28,7 @@ jobs:
   usage:
     # Pinned, not ubuntu-latest (as health.yml).
     runs-on: ubuntu-24.04
-    # Three GraphQL queries, no retries.
+    # Seven GraphQL queries and one status file, no retries.
     timeout-minutes: 5
     permissions:
       contents: read

@@ -37,10 +37,13 @@
 // Optional fields an older gateway does not publish mean "unknown", never "problem".
 //
 // Optional usage half (board "[health] platform"): when CF_ANALYTICS_TOKEN (Account Analytics: Read) is set, it reads
-// today's (UTC) account-wide Workers requests and D1 rows written from the GraphQL Analytics API: platform:cf-usage P1 at
-// 95 % of a Workers Free daily cap, P2 at 80 % or a projected 100 % (from 02:00 UTC), P4 from 70 %. A token without
-// CF_ACCOUNT_ID, a refused token or an unavailable API is watcher:cf-usage; the API's error text is redacted of the
-// token and the account id before it reaches a finding or a log line. Without the token that half is skipped.
+// the account's usage of every free limit from the GraphQL Analytics API (scripts/lib/cf-usage.mjs: Workers, D1, Durable
+// Objects, KV today; R2 this month and stored) and the platform's quota breaker status file: platform:cf-usage P1 at
+// 95 % of a free limit, P2 at 80 % or a projected 100 % (a day from 02:00 UTC), P4 from 70 %; the feed-state Workers'
+// requests and an open breaker have lines of their own (the rule, scripts/lib/findings.mjs). Shares only are logged. A
+// token without CF_ACCOUNT_ID, a refused token, an unavailable API or a dataset that cannot be read is watcher:cf-usage;
+// the API's error text is redacted of the token and the account id before it reaches a finding or a log line. Without
+// the token that half is skipped.
 // With the token and the account id, its own expiry is asked too (scripts/lib/cf-token.mjs):
 // platform:cf-token-expiry:analytics, P2 at 21 days or less, P1 at 7 or less, P4 'no expiry set'; an answer it cannot
 // get is watcher:cf-token-expiry-analytics.
@@ -67,6 +70,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkToken, tokenKey } from './lib/cf-token.mjs';
+import { BREAKER_URL, METRICS, USAGE_DATASETS, breakerRows, datasetValues, usageRequests } from './lib/cf-usage.mjs';
 import { RULES, ageText, findingsDocument, makeFinding, markdownText as md, oneLine, utcText } from './lib/findings.mjs';
 
 export const STATUS_URL = 'https://data.theshelter.app/alerts/status.json';
@@ -779,22 +783,7 @@ export async function fetchJson(url, { init = {}, fetchImpl = globalThis.fetch, 
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Usage half (optional): account-wide Workers requests + D1 rows written today, via GraphQL Analytics.
-
-export const USAGE_QUERY = `query ShelterFreeTierUsage($accountTag: string!, $datetimeStart: string, $datetimeEnd: string, $date: Date) {
-  viewer {
-    accounts(filter: { accountTag: $accountTag }) {
-      workers: workersInvocationsAdaptive(limit: 10000, filter: { datetime_geq: $datetimeStart, datetime_leq: $datetimeEnd }) {
-        sum { requests }
-        dimensions { scriptName }
-      }
-      d1: d1AnalyticsAdaptiveGroups(limit: 10000, filter: { date_geq: $date, date_leq: $date }) {
-        sum { rowsWritten }
-        dimensions { databaseId }
-      }
-    }
-  }
-}`;
+// Usage half (optional): the account's free limits (GraphQL Analytics, one query per dataset) and the quota breaker.
 
 /** The current UTC day: its date, its start, now, and the elapsed share of the day (>= 1 minute). */
 export function usageWindow(nowMs) {
@@ -807,9 +796,10 @@ export function usageWindow(nowMs) {
   };
 }
 
-export function buildUsageRequest(accountTag, nowMs) {
+/** One request per dataset for the current UTC day (R2 operations: the month to date). */
+export function buildUsageRequests(accountTag, nowMs) {
   const w = usageWindow(nowMs);
-  return { query: USAGE_QUERY, variables: { accountTag, datetimeStart: w.datetimeStart, datetimeEnd: w.datetimeEnd, date: w.date } };
+  return usageRequests(accountTag, { day: w.date, dayStartMs: Date.parse(w.datetimeStart), dayEndMs: nowMs }, nowMs);
 }
 
 const AUTH_RE = /authz|authn|not authori[sz]ed|unauthori[sz]ed|forbidden|permission|authentication/i;
@@ -828,13 +818,14 @@ export function redact(text, secrets) {
 }
 
 /**
- * Parse a GraphQL Analytics response for USAGE_QUERY.
- * Only account totals come out: the run logs of this public repository must not list Worker or database names.
+ * Parse the GraphQL Analytics response for one dataset's request. Only account totals come out (and the two feed-state
+ * Workers' own): the run logs of this public repository must not list Worker or database names. An empty dataset counts
+ * as 0 (a run soon after 00:00 UTC), except R2 storage, which is never nothing.
  * `secrets` (the token, the account id) are redacted from error messages before they are cut to length.
- * @returns {{ ok: true, workersRequests: number, d1RowsWritten: number }
+ * @returns {{ ok: true, values: import('./lib/cf-usage.d.mts').UsageValues }
  *   | { ok: false, kind: 'auth' | 'graphql' | 'shape', message: string }}
  */
-export function parseUsageResponse(json, { secrets = [] } = {}) {
+export function parseUsageResponse(json, dataset, { secrets = [] } = {}) {
   if (!isObject(json)) return { ok: false, kind: 'shape', message: 'the response is not a JSON object' };
   const errors = Array.isArray(json.errors) ? json.errors.filter(isObject) : [];
   if (errors.length > 0) {
@@ -848,46 +839,71 @@ export function parseUsageResponse(json, { secrets = [] } = {}) {
   if (accounts.length === 0) {
     return { ok: false, kind: 'auth', message: 'the token cannot see this account (viewer.accounts is empty): wrong account id, or the token lacks Account Analytics: Read' };
   }
-  const account = accounts[0];
-  if (!isObject(account) || !Array.isArray(account.workers) || !Array.isArray(account.d1)) {
-    return { ok: false, kind: 'shape', message: 'the account has no workers/d1 groups in the response' };
-  }
-  let workersRequests = 0;
-  for (const g of account.workers) {
-    const n = isObject(g) && isObject(g.sum) ? g.sum.requests : undefined;
-    if (!isNum(n)) return { ok: false, kind: 'shape', message: 'a workers group has no numeric sum.requests' };
-    workersRequests += n;
-  }
-  let d1RowsWritten = 0;
-  for (const g of account.d1) {
-    const n = isObject(g) && isObject(g.sum) ? g.sum.rowsWritten : undefined;
-    if (!isNum(n)) return { ok: false, kind: 'shape', message: 'a d1 group has no numeric sum.rowsWritten' };
-    d1RowsWritten += n;
-  }
-  return { ok: true, workersRequests, d1RowsWritten };
+  const name = USAGE_DATASETS[dataset];
+  const rows = isObject(accounts[0]) ? accounts[0][name] : undefined;
+  if (!Array.isArray(rows)) return { ok: false, kind: 'shape', message: `the answer has no ${name}` };
+  if (rows.length === 0 && dataset === 'r2Storage') return { ok: false, kind: 'shape', message: `${name} returned no rows` };
+  const values = datasetValues(dataset, rows);
+  return values ? { ok: true, values } : { ok: false, kind: 'shape', message: `a ${name} row lacks a number it needs` };
 }
 
-/**
- * Query the usage. Never throws. Every message it returns has the token and the account id redacted.
- * @returns {Promise<ReturnType<typeof parseUsageResponse>>}
- */
-export async function fetchUsage({ token, accountTag, nowMs, fetchImpl = globalThis.fetch, sleep = sleepMs }) {
-  const secrets = [token, accountTag];
+async function fetchDataset(dataset, request, { token, secrets, fetchImpl, sleep }) {
   const r = await fetchJson(GRAPHQL_URL, {
     init: {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(buildUsageRequest(accountTag, nowMs)),
+      body: JSON.stringify(request),
     },
     fetchImpl,
     sleep,
     timeoutMs: 20_000,
   });
-  if (r.ok) return parseUsageResponse(r.json, { secrets });
+  if (r.ok) return parseUsageResponse(r.json, dataset, { secrets });
   if (r.kind === 'http' && (r.status === 401 || r.status === 403)) {
     return { ok: false, kind: 'auth', message: `HTTP ${r.status}: the token was rejected` };
   }
   return { ok: false, kind: 'graphql', message: redact(`${r.message} after ${r.attempts} attempt(s)`, secrets) };
+}
+
+/** The quota breaker's status file: {rows} ([] while it holds nothing, and before it is first written), or {message}
+ *  when it cannot be read. No credential goes to that host. */
+async function fetchBreaker({ fetchImpl, sleep }) {
+  const r = await fetchJson(BREAKER_URL, { init: { headers: { accept: 'application/json' } }, fetchImpl, sleep, attempts: 2, timeoutMs: 10_000 });
+  if (!r.ok) return r.status === 404 ? { rows: [] } : { message: r.message };
+  const rows = breakerRows(r.json);
+  return rows ? { rows } : { message: 'not a quota breaker status document' };
+}
+
+/**
+ * Query the usage and read the breaker's status. Never throws. Every message it returns has the token and the account
+ * id redacted. Not ok only when no dataset could be read; one that alone cannot is named in `unreadable`.
+ * @returns {Promise<import('./alerts-watchdog.d.mts').UsageResult>}
+ */
+export async function fetchUsage({ token, accountTag, nowMs, fetchImpl = globalThis.fetch, sleep = sleepMs }) {
+  const secrets = [token, accountTag];
+  const requests = Object.entries(buildUsageRequests(accountTag, nowMs));
+  const [breaker, ...answers] = await Promise.all([
+    fetchBreaker({ fetchImpl, sleep }),
+    ...requests.map(([dataset, request]) => fetchDataset(dataset, request, { token, secrets, fetchImpl, sleep })),
+  ]);
+  const failed = answers.flatMap((a, i) => (a.ok ? [] : [{ ...a, dataset: USAGE_DATASETS[requests[i][0]] }]));
+  if (failed.length === answers.length) {
+    const first = failed.find((a) => a.kind === 'auth') ?? failed[0];
+    return { ok: false, kind: first.kind, message: first.message, breaker: breaker.rows ?? [] };
+  }
+  const unreadable = failed.map((a) => ({ dataset: a.dataset, message: a.message }));
+  if (breaker.message !== undefined) unreadable.push({ dataset: 'status/quota-breaker.json', message: redact(breaker.message, secrets) });
+  return Object.assign({ ok: true, unreadable, breaker: breaker.rows ?? [] }, ...answers.filter((a) => a.ok).map((a) => a.values));
+}
+
+/** The breaker's rows as one row of platform:cf-usage, above every resource of its severity: it has closed hosts. */
+const breakerRow = (breaker) => ({ id: 'breaker', severity: breaker[0].severity, share: Infinity, text: breaker.map((x) => x.text).join('; ') });
+
+function usageFinding(rows) {
+  const l = limits('platform:cf-usage');
+  rows.sort((a, b) => a.severity.localeCompare(b.severity) || b.share - a.share);
+  const text = `account free limits: ${rows.map((x) => x.text).join('. ')}. Lines: P2 at ${pct(l.p2ActualShare)} or a projected ${pct(l.p2ProjectedShare)}, P1 at ${pct(l.p1ActualShare)}`;
+  return makeFinding('platform:cf-usage', { severity: rows[0].severity, text, members: rows.map((x) => x.id) });
 }
 
 /** watcher:cf-usage (P3; reconcile confirms it on the 2nd run): the usage half could not judge, platform:cf-usage frozen. */
@@ -901,41 +917,76 @@ export function usageMisconfigured() {
 }
 
 /**
- * Judge today's account usage (a fetchUsage result) as of `nowMs` against the Workers Free daily caps of
- * platform:cf-usage: P1 when a resource's actual share reaches 0.95; P2 at 0.8, or a share projected to the end of the
- * UTC day (share ÷ the fraction of the day passed, only from 02:00 UTC) of 1.0; P4 from 0.7 (the band that keeps an open
- * row open); nothing below. A refused token or an unavailable API is watcher:cf-usage. Pure.
+ * Judge the account usage (a fetchUsage result) as of `nowMs` against the free limits of platform:cf-usage: P1 when a
+ * resource's actual share reaches 0.95; P2 at 0.8, or a projected share of 1.0 (a UTC day's usage ÷ the fraction of
+ * the day passed, only from 02:00 UTC; a month's from its second day; storage is not projected); P4 from 0.7 (the band
+ * that keeps an open row open); nothing below. The feed-state Workers' requests have lines of their own (P2, P1), and an
+ * open quota breaker is a member too. A resource the result does not carry is not judged. A refused token, an
+ * unavailable API or a dataset that cannot be read is watcher:cf-usage. Shares only, no absolute count. Pure.
  * @returns {{ findings: import('./lib/findings.d.mts').Finding[], unjudged: string[], notes: string[], summary: string }}
  */
 export function usageFindings(r, nowMs) {
   if (!isObject(r) || r.ok !== true) {
     const message = isObject(r) && typeof r.message === 'string' ? r.message : 'no result';
-    return isObject(r) && r.kind === 'auth'
+    const v = isObject(r) && r.kind === 'auth'
       ? usageWatcher(`the account usage check was refused: ${message}. Fix or remove the CF_ANALYTICS_TOKEN secret`, `refused (${oneLine(message, 120)})`)
       : usageWatcher(`the account usage check is unavailable this run: ${message}`, `unavailable (${oneLine(message, 120)})`);
+    // The breaker's status needs no token: what it holds is reported even when the usage cannot be read.
+    const holding = isObject(r) && Array.isArray(r.breaker) && r.breaker.length > 0;
+    return holding ? { ...v, findings: [usageFinding([breakerRow(r.breaker)]), ...v.findings], unjudged: [] } : v;
   }
   const l = limits('platform:cf-usage');
   const w = usageWindow(nowMs);
-  const projecting = nowMs - Date.parse(w.datetimeStart) >= l.projectFromMs;
-  const rows = [
-    ['workersRequests', 'Workers requests', r.workersRequests, l.caps.workersRequests, 'every Worker on the account starts failing'],
-    ['d1RowsWritten', 'D1 rows written', r.d1RowsWritten, l.caps.d1RowsWritten, 'every D1 write on the account (sign-in, device registration, reports) starts failing'],
-  ].map(([id, label, used, cap, consequence]) => ({ id, label, used, cap, consequence, actual: used / cap, projected: used / cap / w.dayFraction }));
-  const summary = rows.map((x) => `${x.label} ${x.used}/${x.cap} (${pct(x.actual)}, projected ${Math.round(x.used / w.dayFraction)}/day)`).join(' · ');
-  const sevOf = (x) => {
-    if (x.actual >= l.p1ActualShare) return 'P1';
-    if (x.actual >= l.p2ActualShare || (projecting && x.projected >= l.p2ProjectedShare)) return 'P2';
-    if (x.actual >= l.resolveShare) return 'P4';
+  const now = new Date(nowMs);
+  const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const monthMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) - monthStart;
+  /** The share a resource is heading for at the end of its window, or null where that is not judged. */
+  const projection = (window, share) => {
+    if (window === 'day') return nowMs - Date.parse(w.datetimeStart) >= l.projectFromMs ? share / w.dayFraction : null;
+    if (window === 'month') return nowMs - monthStart >= l.projectFromMonthMs ? (share * monthMs) / (nowMs - monthStart) : null;
     return null;
   };
-  const hit = rows.map((x) => ({ ...x, severity: sevOf(x) })).filter((x) => x.severity !== null);
-  if (hit.length === 0) return { findings: [], unjudged: [], notes: [], summary };
-  hit.sort((a, b) => a.severity.localeCompare(b.severity) || b.actual - a.actual);
-  const severity = hit[0].severity;
-  const text = `${hit
-    .map((x) => `account ${x.label} today: ${x.used} = ${pct(x.actual)} of the Workers Free daily cap (${x.cap}/day)${projecting ? `, projected ${pct(x.projected)} by 00:00 UTC` : ''}; at 100 % ${x.consequence} until 00:00 UTC`)
-    .join('. ')} (lines: P2 at ${pct(l.p2ActualShare)} or a projected ${pct(l.p2ProjectedShare)} from 02:00 UTC, P1 at ${pct(l.p1ActualShare)})`;
-  return { findings: [makeFinding('platform:cf-usage', { severity, text, members: hit.map((x) => x.id) })], unjudged: [], notes: [], summary };
+  const severityOf = (share, projected) => {
+    if (share >= l.p1ActualShare) return 'P1';
+    if (share >= l.p2ActualShare || (projected !== null && projected >= l.p2ProjectedShare)) return 'P2';
+    return share >= l.resolveShare ? 'P4' : null;
+  };
+  const when = { day: 'today', month: 'this month', level: 'now' };
+  const end = { day: 'by 00:00 UTC', month: 'by month end' };
+  const rows = [];
+  const summary = [];
+  for (const [id, m] of Object.entries(METRICS)) {
+    if (!isNum(r[id])) continue;
+    const share = r[id] / l.caps[id];
+    const projected = projection(m.window, share);
+    summary.push(`${m.label} ${pct(share)}${projected === null ? '' : ` (projected ${pct(projected)})`}`);
+    const severity = severityOf(share, projected);
+    if (severity) rows.push({ id, severity, share, text: `${m.label} ${when[m.window]} ${pct(share)}${projected === null ? '' : `, projected ${pct(projected)} ${end[m.window]}`} (at 100 % ${m.consequence})` });
+  }
+  if (isNum(r.feedStateRequests)) {
+    const cap = l.caps.workersRequests;
+    const share = r.feedStateRequests / cap;
+    summary.push(`feed-state Workers ${pct(share)}`);
+    const severity = r.feedStateRequests >= l.feedStateP1Requests ? 'P1' : r.feedStateRequests >= l.feedStateP2Requests ? 'P2' : null;
+    if (severity) {
+      rows.push({ id: 'feedStateRequests', severity, share, text: `the feed-state Workers alone took ${pct(share)} of the day's Workers requests (P2 at ${pct(l.feedStateP2Requests / cap)}, P1 at ${pct(l.feedStateP1Requests / cap)}; state/README.md "A usage line at P1")` });
+    }
+  }
+  const breaker = r.breaker ?? [];
+  if (breaker.length > 0) rows.push(breakerRow(breaker));
+
+  const findings = rows.length > 0 ? [usageFinding(rows)] : [];
+  const unreadable = r.unreadable ?? [];
+  if (unreadable.length > 0) {
+    findings.push(makeFinding('watcher', {
+      id: 'cf-usage',
+      members: unreadable.map((u) => u.dataset),
+      text: `the account usage check could not read ${unreadable.map((u) => `${u.dataset} (${oneLine(u.message, 80)})`).join(', ')}: not judged this run (the token needs Account Analytics: Read)`,
+    }));
+    summary.push(`unreadable: ${unreadable.map((u) => u.dataset).join(', ')}`);
+  }
+  // With a dataset unread, no row is not proof of nothing: an open entry stays.
+  return { findings, unjudged: unreadable.length > 0 && rows.length === 0 ? ['platform:cf-usage'] : [], notes: [], summary: summary.join(' · ') };
 }
 
 // ---------------------------------------------------------------------------------------------------------

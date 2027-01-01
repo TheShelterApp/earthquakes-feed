@@ -39,7 +39,8 @@
 //     platform:cf-token-expiry:api, the days CF_API_TOKEN has left (scripts/lib/cf-token.mjs). No marker younger than
 //     24 h leaves it unjudged (watcher:cf-token-marker);
 //   - with the job's OIDC token (permissions: id-token: write), the state Worker's GET /v1/budget (feed:state-budget);
-//     the token goes to that host only. A read that fails is the finding watcher:feed-state.
+//     the token goes to that host only. A read that fails is the finding watcher:feed-state; one that Cloudflare's
+//     block page answers (a zone security rule), or a job's state step refused so, is feed:state-edge-block.
 //
 //   node scripts/feed-health.mjs --findings findings/feed.json --samples samples/repo-size.json   # the CI invocation
 //   node scripts/feed-health.mjs                                 # prints the document (a local run: no GitHub parts)
@@ -58,6 +59,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { annotation, fetchJson } from './alerts-watchdog.mjs';
 import { describeToken, judgeToken, MARKER_NAME, readMarker, tokenKey, TOKENS } from './lib/cf-token.mjs';
+import { isEdgeBlock } from './lib/edge-block.mjs';
 import { ageText, findingsDocument, makeFinding, markdownText, oneLine, RULES, utcText } from './lib/findings.mjs';
 import { findTrustedArtifacts } from './lib/trusted-runs.mjs';
 import { describe as describeQueue, describeForeign, isQueued, readQueue, WRITER_GROUP } from './writer-queue.mjs';
@@ -820,6 +822,19 @@ export function quotaOf(read) {
   return null;
 }
 
+/** The state-shadow marker steps younger than holdMs whose error_kind is `kind`, as {atMs, text}. */
+function refusedSteps(stateShadow, kind, refusedBy, holdMs, nowMs) {
+  const seen = [];
+  if (!stateShadow || !stateShadow.ok) return seen;
+  for (const m of stateShadow.markers) {
+    if (!isNum(m.createdAtMs) || nowMs - m.createdAtMs >= holdMs || !isObject(m.steps)) continue;
+    for (const [step, j] of Object.entries(m.steps)) {
+      if (isObject(j) && j.error_kind === kind) seen.push({ atMs: m.createdAtMs, text: `${step} of run ${m.runId ?? '?'} (${utcText(m.createdAtMs)}) was refused by ${refusedBy}: ${oneLine(typeof j.summary === 'string' ? j.summary : 'no summary', 160)}` });
+    }
+  }
+  return seen;
+}
+
 /**
  * feed:state-quota (P1): health's own budget read refused by the platform (quotaOf), or a state-shadow marker step
  * younger than holdMs whose error_kind is `quota`. Unjudged when neither input could be read.
@@ -830,20 +845,35 @@ export function evaluateStateQuota({ stateBudget, stateShadow }, nowMs) {
   const q = quotaOf(stateBudget);
   if (q) seen.push({ atMs: nowMs, text: q === '1027' ? "health's GET /v1/budget answered Cloudflare error 1027 (the account's daily Workers requests are used up until 00:00 UTC)" : `health's GET /v1/budget answered a platform 429 (a zone rate limit, not the Worker's budget)` });
   const markersRead = !!(stateShadow && stateShadow.ok);
-  if (markersRead) {
-    for (const m of stateShadow.markers) {
-      if (!isNum(m.createdAtMs) || nowMs - m.createdAtMs >= holdMs || !isObject(m.steps)) continue;
-      for (const [step, j] of Object.entries(m.steps)) {
-        if (isObject(j) && j.error_kind === 'quota') seen.push({ atMs: m.createdAtMs, text: `${step} of run ${m.runId ?? '?'} (${utcText(m.createdAtMs)}) was refused by the platform: ${oneLine(typeof j.summary === 'string' ? j.summary : 'no summary', 160)}` });
-      }
-    }
-  }
+  seen.push(...refusedSteps(stateShadow, 'quota', 'the platform', holdMs, nowMs));
   const budgetRead = !!stateBudget && (stateBudget.ok || isNum(stateBudget.status));
   if (!seen.length) return budgetRead || markersRead ? { findings: [], unjudged: [], notes: [] } : { findings: [], unjudged: ['feed:state-quota'], notes: [] };
   return {
     findings: [makeFinding('feed:state-quota', {
       sinceMs: Math.min(...seen.map((x) => x.atMs)),
       text: `${seen[0].text}${seen.length > 1 ? ` (+${seen.length - 1} more)` : ''}: the Cloudflare account's shared Workers quota, not the store, stopped the state calls; from phase 3b the feed waits until 00:00 UTC (APIs.md outage table; what spends the 100,000 requests: platform:cf-usage)`,
+    })],
+    unjudged: [],
+    notes: [],
+  };
+}
+
+/**
+ * feed:state-edge-block (P1): health's own budget read answered with Cloudflare's block page (readStateBudget's
+ * edgeBlock), or a state-shadow marker step younger than holdMs whose error_kind is `edge-block`. Unjudged when neither
+ * input could be read.
+ */
+export function evaluateStateEdgeBlock({ stateBudget, stateShadow }, nowMs) {
+  const { holdMs } = RULES['feed:state-edge-block'].limits;
+  const seen = [];
+  if (stateBudget && !stateBudget.ok && stateBudget.edgeBlock) seen.push({ atMs: nowMs, text: "health's GET /v1/budget answered Cloudflare's block page" });
+  seen.push(...refusedSteps(stateShadow, 'edge-block', 'the zone', holdMs, nowMs));
+  const read = (!!stateBudget && (stateBudget.ok || isNum(stateBudget.status))) || !!(stateShadow && stateShadow.ok);
+  if (!seen.length) return { findings: [], unjudged: read ? [] : ['feed:state-edge-block'], notes: [] };
+  return {
+    findings: [makeFinding('feed:state-edge-block', {
+      sinceMs: Math.min(...seen.map((x) => x.atMs)),
+      text: `a theshelter.app security rule (feed-state-callers or worker-hosts-allowlist) refused state calls before the Worker; fix it or switch it off (state/README.md "Edge rules"): ${seen[0].text}${seen.length > 1 ? ` (+${seen.length - 1} more)` : ''}`,
     })],
     unjudged: [],
     notes: [],
@@ -1060,10 +1090,15 @@ export function evaluateFeed(inputs) {
   const samplesRead = !!(inputs.repoSamples && inputs.repoSamples.ok);
   const samples = samplesRead ? nextSamples(inputs.repoSamples.json, nowMs, repo && repo.ok ? repo.kb : null) : { samples: [], changed: false };
   if (inputs.repoSamples) add(samplesRead ? evaluateRepoGrowth(samples.samples, nowMs, repo && repo.ok ? repo.kb : null) : { findings: [], unjudged: ['feed:repo-growth'], notes: [] });
-  if (inputs.stateBudget || inputs.stateShadow) add(evaluateStateQuota({ stateBudget: inputs.stateBudget ?? null, stateShadow: inputs.stateShadow ?? null }, nowMs));
+  if (inputs.stateBudget || inputs.stateShadow) {
+    const state = { stateBudget: inputs.stateBudget ?? null, stateShadow: inputs.stateShadow ?? null };
+    add(evaluateStateQuota(state, nowMs));
+    add(evaluateStateEdgeBlock(state, nowMs));
+  }
   if (inputs.stateBudget) {
     add(evaluateStateBudget(inputs.stateBudget));
-    if (!inputs.stateBudget.ok && !inputs.stateBudget.skipped) {
+    // A blocked read is feed:state-edge-block's to report: the Worker was never asked.
+    if (!inputs.stateBudget.ok && !inputs.stateBudget.skipped && !inputs.stateBudget.edgeBlock) {
       findings.push(makeFinding('watcher', {
         id: 'feed-state',
         text: `feed:state-budget not judged this run: the state Worker's budget could not be read (${oneLine(inputs.stateBudget.message, 200)}); is the state Worker deployed, and does the health workflow hold id-token: write?`,
@@ -1328,7 +1363,9 @@ export async function readStateBudget({ env, fetchImpl, sleep }) {
     attempts: 3,
     backoffMs: [2_000, 5_000],
   });
-  return r.ok ? { ok: true, json: r.json } : { ok: false, message: `GET /v1/budget: ${failText(r)}`, ...(isNum(r.status) ? { status: r.status, body: typeof r.body === 'string' ? r.body.slice(0, 300) : '' } : {}) };
+  if (r.ok) return { ok: true, json: r.json };
+  const body = typeof r.body === 'string' ? r.body : '';
+  return { ok: false, message: `GET /v1/budget: ${failText(r)}`, ...(isNum(r.status) ? { status: r.status, body: body.slice(0, 300) } : {}), ...(isEdgeBlock(r.status, body) ? { edgeBlock: true } : {}) };
 }
 
 /**

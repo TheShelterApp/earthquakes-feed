@@ -226,7 +226,11 @@ test('RULES: the platform and config thresholds (section 3c)', () => {
   assert.deepEqual([RULES['config:bundle:gap'].holdMs, RULES['config:bundle:gap'].severity], [24 * HOUR, 'P3']);
   const usage = limits('platform:cf-usage');
   assert.deepEqual([usage['p1ActualShare'], usage['p2ActualShare'], usage['p2ProjectedShare'], usage['resolveShare'], usage['projectFromMs']], [0.95, 0.8, 1, 0.7, 2 * HOUR]);
-  assert.deepEqual(usage['caps'], { workersRequests: 100_000, d1RowsWritten: 100_000 });
+  assert.deepEqual(usage['caps'], {
+    workersRequests: 100_000, d1RowsWritten: 100_000, d1RowsRead: 5_000_000, doRequests: 100_000, doRowsWritten: 100_000,
+    kvReads: 100_000, kvWrites: 1_000, r2ClassA: 1_000_000, r2ClassB: 10_000_000, r2Storage: 10_000_000_000,
+  });
+  assert.deepEqual([usage['feedStateP2Requests'], usage['feedStateP1Requests'], usage['projectFromMonthMs']], [10_000, 25_000, DAY]);
   assert.deepEqual([RULES['watcher'].severity, RULES['watcher'].confirmRuns, RULES['watcher'].class, RULES['watcher'].board], ['P3', 2, 'watcher', 'platform']);
 });
 

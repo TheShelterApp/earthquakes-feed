@@ -7,7 +7,7 @@ import {
   annotation,
   BACKSTOP_PROVIDER,
   budgetFinding,
-  buildUsageRequest,
+  buildUsageRequests,
   CANARY_URL,
   canaryFinding,
   DELETIONS_MAX_WINDOW_MS,
@@ -16,6 +16,7 @@ import {
   evaluateStatus,
   failureReason,
   fetchJson,
+  fetchUsage,
   GATEWAY_TICK_MS,
   GRAPHQL_URL,
   isFastProvider,
@@ -38,6 +39,7 @@ import {
   type FetchImpl,
   type Verdict,
 } from '../scripts/alerts-watchdog.mjs';
+import { BREAKER_URL, FEED_STATE_SCRIPTS, USAGE_DATASETS, breakerRows } from '../scripts/lib/cf-usage.mjs';
 import { RULES, matchesKey, parseFindingsDocument, type Finding, type FindingsDocument } from '../scripts/lib/findings.mjs';
 
 // The alert-pipeline evaluator (scripts/alerts-watchdog.mjs, run by .github/workflows/health.yml): findings of the
@@ -819,10 +821,10 @@ test('usage: 81 % P2 (gh-capacity), 96 % P1 (gh-deliver), 72 % a P4, 15 % at 03:
   assert.equal(p2.findings.length, 1);
   const f = p2.findings[0]!;
   assert.deepEqual([f.key, f.rule, f.severity, f.board, f.class, f.check, f.members], ['platform:cf-usage', 'platform:cf-usage', 'P2', 'platform', 'capacity', 'gh-capacity', ['workersRequests']]);
-  assert.equal(f.text, 'account Workers requests today: 81000 = 81.0 % of the Workers Free daily cap (100000/day), projected 162.0 % by 00:00 UTC; at 100 % every Worker on the account starts failing until 00:00 UTC (lines: P2 at 80.0 % or a projected 100.0 % from 02:00 UTC, P1 at 95.0 %)');
+  assert.equal(f.text, 'account free limits: Workers requests today 81.0 %, projected 162.0 % by 00:00 UTC (at 100 % every Worker on the account fails until 00:00 UTC). Lines: P2 at 80.0 % or a projected 100.0 %, P1 at 95.0 %');
   const p1 = usageFindings(usage(10_000, 96_000), noon).findings[0]!;
   assert.deepEqual([p1.severity, p1.check, p1.members], ['P1', 'gh-deliver', ['d1RowsWritten']]);
-  assert.match(p1.text, /^account D1 rows written today: 96000 = 96\.0 %/);
+  assert.match(p1.text, /^account free limits: D1 rows written today 96\.0 %/);
   const both = usageFindings(usage(81_000, 96_000), noon).findings[0]!;
   assert.deepEqual([both.severity, both.members], ['P1', ['d1RowsWritten', 'workersRequests']]);
   // 72 % at noon projects to 144 %: P2 by the projection; at 23:00Z it projects to 75 %: the P4 band.
@@ -835,9 +837,105 @@ test('usage: 81 % P2 (gh-capacity), 96 % P1 (gh-deliver), 72 % a P4, 15 % at 03:
   assert.match(usageFindings(usage(15_000), T('2026-10-21T03:00:00Z')).findings[0]!.text, /projected 120\.0 % by 00:00 UTC/);
   const early = usageFindings(usage(15_000), T('2026-10-21T01:00:00Z'));
   assert.deepEqual([early.findings, early.unjudged], [[], []]);
-  assert.match(early.summary, /^Workers requests 15000\/100000 \(15\.0 %, projected 360000\/day\) · D1 rows written 0\/100000/);
+  assert.equal(early.summary, 'Workers requests 15.0 % · D1 rows written 0.0 %');
+  // Shares only: the run log and the board are public.
+  assert.doesNotMatch([f.text, p2.summary].join(' '), /\d{4,}/);
   // The caps come from the rule.
-  assert.deepEqual({ ...(RULES['platform:cf-usage'].limits['caps'] as object) }, { workersRequests: 100_000, d1RowsWritten: 100_000 });
+  assert.deepEqual({ ...(RULES['platform:cf-usage'].limits['caps'] as object) }, {
+    workersRequests: 100_000, d1RowsWritten: 100_000, d1RowsRead: 5_000_000, doRequests: 100_000, doRowsWritten: 100_000,
+    kvReads: 100_000, kvWrites: 1_000, r2ClassA: 1_000_000, r2ClassB: 10_000_000, r2Storage: 10_000_000_000,
+  });
+});
+
+test('usage: every free limit is judged, P4 at 70 %, P2 at 80 %, P1 at 95 %, nothing at 69 %', () => {
+  // The last hour of the month's last day: a projection is next to the actual share.
+  const late = T('2026-10-31T23:00:00Z');
+  const caps = RULES['platform:cf-usage'].limits['caps'] as Record<string, number>;
+  const ids = ['workersRequests', 'd1RowsWritten', 'd1RowsRead', 'doRequests', 'doRowsWritten', 'kvReads', 'kvWrites', 'r2ClassA', 'r2ClassB', 'r2Storage'];
+  assert.deepEqual(Object.keys(caps), ids);
+  for (const id of ids) {
+    for (const [share, severity] of [[0.69, null], [0.7, 'P4'], [0.8, 'P2'], [0.95, 'P1']] as const) {
+      const v = usageFindings({ ok: true, [id]: caps[id]! * share }, late);
+      assert.deepEqual(v.findings.map((f) => [f.key, f.severity, f.members]), severity ? [['platform:cf-usage', severity, [id]]] : [], `${id} at ${share}`);
+    }
+  }
+});
+
+test('usage: a projected 100 % is a P2 (a day from 02:00 UTC, a month from its second day); storage is not projected', () => {
+  // Half of October passed at 12:00 on the 16th.
+  const mid = T('2026-10-16T12:00:00Z');
+  const heading = usageFindings({ ok: true, r2ClassB: 5_100_000 }, mid).findings[0]!;
+  assert.equal(heading.severity, 'P2');
+  assert.match(heading.text, /^account free limits: R2 Class B operations this month 51\.0 %, projected 102\.0 % by month end/);
+  assert.deepEqual(usageFindings({ ok: true, r2ClassB: 4_900_000 }, mid).findings, []);
+  assert.deepEqual(usageFindings({ ok: true, r2ClassA: 200_000 }, T('2026-10-01T23:00:00Z')).findings, []);
+  assert.equal(usageFindings({ ok: true, r2ClassA: 200_000 }, T('2026-10-02T00:00:00Z')).findings[0]!.severity, 'P2');
+  assert.deepEqual(usageFindings({ ok: true, r2Storage: 6_000_000_000 }, T('2026-10-02T00:00:00Z')).findings, []);
+});
+
+test('usage: the feed-state Workers alone are P2 at 10,000 requests a day and P1 at 25,000', () => {
+  const late = T('2026-10-21T23:00:00Z');
+  const at = (n: number) => usageFindings({ ok: true, workersRequests: n, feedStateRequests: n }, late).findings.map((f) => [f.severity, f.members]);
+  assert.deepEqual(at(9_999), []);
+  assert.deepEqual(at(10_000), [['P2', ['feedStateRequests']]]);
+  assert.deepEqual(at(24_999), [['P2', ['feedStateRequests']]]);
+  assert.deepEqual(at(25_000), [['P1', ['feedStateRequests']]]);
+  // The names are the state Worker's own (state/wrangler.toml, production and staging).
+  const toml = readFileSync(join(FIXTURES, '..', '..', 'state', 'wrangler.toml'), 'utf8');
+  assert.deepEqual([...toml.matchAll(/^name = "(earthquakes-feed-state[a-z-]*)"$/gm)].map((m) => m[1]), [...FEED_STATE_SCRIPTS]);
+});
+
+test('usage: a quota breaker that holds something is a member of platform:cf-usage, stage 2 a P1', () => {
+  const noon = T('2026-10-21T12:00:00Z');
+  const status = { v: 1, stage: 0, r2: 'open', r2Writes: 'ok', openedByHand: false, drill: false };
+  const judged = (patch: object) => usageFindings({ ok: true, breaker: breakerRows({ ...status, ...patch })! }, noon).findings.map((f) => [f.severity, f.members]);
+  assert.deepEqual(judged({}), []);
+  assert.deepEqual(judged({ stage: 1 }), [['P2', ['breaker']]]);
+  assert.deepEqual(judged({ stage: 1, drill: true }), [['P4', ['breaker']]]);
+  assert.deepEqual(judged({ stage: 2 }), [['P1', ['breaker']]]);
+  assert.deepEqual(judged({ r2: 'closed' }), [['P1', ['breaker']]]);
+  assert.deepEqual(judged({ r2Writes: 'high' }), [['P2', ['breaker']]]);
+  assert.equal(breakerRows({ ...status, v: 2 }), null);
+  assert.equal(breakerRows('closed'), null);
+});
+
+test('usage: a dataset that cannot be read is named by watcher:cf-usage and hides no other', async () => {
+  const accounts = (cfFixture('usage-ok') as { data: { viewer: { accounts: [Record<string, unknown>] } } }).data.viewer.accounts[0];
+  const answer = (patch: Record<string, unknown>) => ({ data: { viewer: { accounts: [{ ...accounts, ...patch }] } }, errors: null });
+  const noon = T('2026-10-21T12:00:00Z');
+  const ask = (graphql: (query: string) => unknown, breaker: () => Response = () => jsonResponse('missing', 404)) =>
+    fetchUsage({
+      token: 'test-token', accountTag: 'acct123', nowMs: noon, sleep: noSleep,
+      fetchImpl: async (url, init) => (url === BREAKER_URL ? breaker() : jsonResponse(graphql((JSON.parse(String(init!.body)) as { query: string }).query))),
+    });
+
+  const refused = await ask((q) => (q.includes('kvOperationsAdaptiveGroups') ? cfFixture('authz-error') : answer({})));
+  assert.ok(refused.ok);
+  assert.deepEqual(refused.unreadable, [{ dataset: 'kvOperationsAdaptiveGroups', message: 'not authorized for that account' }]);
+  assert.deepEqual([refused.workersRequests, refused.feedStateRequests, refused.kvReads], [16150, 2400, undefined]);
+  const v = usageFindings(refused, noon);
+  assert.deepEqual(v.findings.map((f) => [f.key, f.severity]), [['watcher:cf-usage', 'P3']]);
+  assert.match(v.findings[0]!.text, /^the account usage check could not read kvOperationsAdaptiveGroups \(not authorized for that account\)/);
+  assert.deepEqual(v.unjudged, ['platform:cf-usage'], 'no row is no proof while a dataset is unread');
+
+  // An empty dataset is 0, except storage; the breaker's file is read on its own.
+  const empty = await ask(() => answer({ kvOperationsAdaptiveGroups: [], r2StorageAdaptiveGroups: [], workersInvocationsAdaptive: [{ sum: { requests: 96_000 }, dimensions: { scriptName: 'a' } }] }), () => jsonResponse('down', 500));
+  assert.ok(empty.ok);
+  assert.deepEqual([empty.kvReads, empty.kvWrites, empty.r2Storage], [0, 0, undefined]);
+  assert.deepEqual(empty.unreadable!.map((u) => u.dataset), ['r2StorageAdaptiveGroups', 'status/quota-breaker.json']);
+  const both = usageFindings(empty, noon);
+  assert.deepEqual(both.findings.map((f) => [f.key, f.severity]), [['platform:cf-usage', 'P1'], ['watcher:cf-usage', 'P3']]);
+  assert.deepEqual(both.unjudged, []);
+
+  const holding = await ask(() => answer({}), () => jsonResponse({ v: 1, stage: 2, r2: 'open', r2Writes: 'ok', openedByHand: false, drill: false }));
+  assert.deepEqual(usageFindings(holding, noon).findings.map((f) => [f.key, f.severity, f.members]), [['platform:cf-usage', 'P1', ['breaker']]]);
+
+  // Every dataset refused: what the breaker holds is still reported.
+  const blind = await ask(() => cfFixture('authz-error'), () => jsonResponse({ v: 1, stage: 2, r2: 'open', r2Writes: 'ok', openedByHand: false, drill: false }));
+  assert.equal(blind.ok, false);
+  const seen = usageFindings(blind, noon);
+  assert.deepEqual(seen.findings.map((f) => [f.key, f.severity]), [['platform:cf-usage', 'P1'], ['watcher:cf-usage', 'P3']]);
+  assert.deepEqual(seen.unjudged, []);
 });
 
 test('usage: a missing account id, a refused token and a transient error are watcher:cf-usage, the usage key unjudged', () => {
@@ -855,31 +953,44 @@ test('usage: a missing account id, a refused token and a transient error are wat
   }
 });
 
-test('usage: parseUsageResponse sums every group into account totals and classifies errors', () => {
-  assert.deepEqual(parseUsageResponse(cfFixture('usage-ok')), { ok: true, workersRequests: 16150, d1RowsWritten: 5944 });
-  assert.deepEqual(parseUsageResponse(cfFixture('authz-error')), { ok: false, kind: 'auth', message: 'not authorized for that account' });
-  const empty = parseUsageResponse(cfFixture('empty-accounts'));
+test('usage: parseUsageResponse sums a dataset into account totals and classifies errors', () => {
+  const ok = cfFixture('usage-ok');
+  assert.deepEqual(parseUsageResponse(ok, 'workers'), { ok: true, values: { workersRequests: 16150, feedStateRequests: 2400 } });
+  assert.deepEqual(parseUsageResponse(ok, 'd1'), { ok: true, values: { d1RowsWritten: 5944, d1RowsRead: 80000 } });
+  assert.deepEqual(parseUsageResponse(ok, 'doRequests'), { ok: true, values: { doRequests: 4100 } });
+  assert.deepEqual(parseUsageResponse(ok, 'doRows'), { ok: true, values: { doRowsWritten: 3000 } });
+  assert.deepEqual(parseUsageResponse(ok, 'kv'), { ok: true, values: { kvReads: 5200, kvWrites: 40 } });
+  assert.deepEqual(parseUsageResponse(ok, 'r2'), { ok: true, values: { r2ClassA: 9000, r2ClassB: 120000 } });
+  assert.deepEqual(parseUsageResponse(ok, 'r2Storage'), { ok: true, values: { r2Storage: 400_200_000 } });
+  assert.deepEqual(parseUsageResponse(cfFixture('authz-error'), 'workers'), { ok: false, kind: 'auth', message: 'not authorized for that account' });
+  const empty = parseUsageResponse(cfFixture('empty-accounts'), 'workers');
   assert.equal(!empty.ok && empty.kind, 'auth');
-  const transient = parseUsageResponse(cfFixture('transient-error'));
+  const transient = parseUsageResponse(cfFixture('transient-error'), 'workers');
   assert.equal(!transient.ok && transient.kind, 'graphql');
-  const noAccounts = parseUsageResponse({ data: { viewer: {} } });
+  const noAccounts = parseUsageResponse({ data: { viewer: {} } }, 'workers');
   assert.equal(!noAccounts.ok && noAccounts.kind, 'shape');
-  const badSum = parseUsageResponse({ data: { viewer: { accounts: [{ workers: [{ sum: {} }], d1: [] }] } } });
+  const badSum = parseUsageResponse({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: {} }] }] } } }, 'workers');
   assert.equal(!badSum.ok && badSum.kind, 'shape');
-  const notObject = parseUsageResponse('nope');
+  const notObject = parseUsageResponse('nope', 'workers');
   assert.equal(!notObject.ok && notObject.kind, 'shape');
 });
 
-test('usageWindow covers the current UTC day; buildUsageRequest asks for one account\'s totals', () => {
+test('usageWindow covers the current UTC day; buildUsageRequests asks for one account\'s totals, one query per dataset', () => {
   const w = usageWindow(Date.UTC(2026, 8, 26, 6, 0, 0));
   assert.deepEqual(w, { date: '2026-09-26', datetimeStart: '2026-09-26T00:00:00.000Z', datetimeEnd: '2026-09-26T06:00:00.000Z', dayFraction: 0.25 });
   assert.equal(usageWindow(Date.UTC(2026, 8, 26, 0, 0, 5)).dayFraction, 1 / 1440);
-  const req = buildUsageRequest('acct123', Date.UTC(2026, 8, 26, 12, 0, 0));
-  assert.match(req.query, /workersInvocationsAdaptive\(/);
-  assert.match(req.query, /d1AnalyticsAdaptiveGroups\(/);
-  assert.match(req.query, /sum \{ requests \}/);
-  assert.match(req.query, /sum \{ rowsWritten \}/);
-  assert.deepEqual(req.variables, { accountTag: 'acct123', datetimeStart: '2026-09-26T00:00:00.000Z', datetimeEnd: '2026-09-26T12:00:00.000Z', date: '2026-09-26' });
+  const req = buildUsageRequests('acct123', Date.UTC(2026, 8, 26, 12, 0, 0));
+  assert.deepEqual(Object.keys(req), ['r2', 'workers', 'd1', 'doRequests', 'doRows', 'kv', 'r2Storage']);
+  for (const [key, name] of Object.entries(USAGE_DATASETS)) {
+    const r = req[key as keyof typeof req];
+    assert.equal(r.query.split(`${name}(`).length, 2, name);
+    assert.equal(r.variables['accountTag'], 'acct123');
+    assert.doesNotMatch(r.query, /acct123/);
+  }
+  assert.match(req.d1.query, /sum \{ rowsRead rowsWritten \}/);
+  assert.deepEqual(req.workers.variables, { accountTag: 'acct123', start: '2026-09-26T00:00:00.000Z', end: '2026-09-26T12:00:00.000Z' });
+  assert.equal(req.kv.variables['day'], '2026-09-26');
+  assert.equal(req.r2.variables['start'], '2026-09-01T00:00:00.000Z');
 });
 
 // --- plainExitCode and the arguments ---
@@ -934,7 +1045,8 @@ async function run(opts: RunOptions) {
   const lines: string[] = [];
   const written: Record<string, string> = {};
   // The analytics token's own expiry is asked whenever the token and the account id are set.
-  const f = fakeFetch({ [VERIFY_URL]: [jsonResponse(verified('2027-12-01T00:00:00Z'))], ...(opts.routes ?? {}) });
+  // So is the quota breaker's status file; before it is first written the host answers 404.
+  const f = fakeFetch({ [VERIFY_URL]: [jsonResponse(verified('2027-12-01T00:00:00Z'))], [BREAKER_URL]: [jsonResponse('missing', 404)], ...(opts.routes ?? {}) });
   const code = await main({
     argv: opts.argv ?? [],
     env: opts.env ?? {},
@@ -1065,9 +1177,9 @@ test('main plain mode: the usage half fails at 80 % and sends the token only to 
   const routes = () => ({ [STATUS_URL]: [jsonResponse(HEALTHY)], [CANARY_URL]: [jsonResponse(usgsSummary())] });
   const ok = await run({ routes: { ...routes(), [GRAPHQL_URL]: [jsonResponse(cfFixture('usage-ok'))] }, env: TOKEN_ENV });
   assert.equal(ok.code, 0);
-  assert.match(ok.out, /account usage today \(UTC\): Workers requests 16150\/100000/);
-  assert.doesNotMatch(ok.out, /shelter-api-prod|00000000-0000/, 'no Worker or database names in the public run log');
-  assert.deepEqual(ok.calls.map((c) => c.url).sort(), [CANARY_URL, GRAPHQL_URL, STATUS_URL, VERIFY_URL].sort());
+  assert.match(ok.out, /account usage today \(UTC\): Workers requests 16\.2 %/);
+  assert.doesNotMatch(ok.out, /shelter-api-prod|00000000-0000|bucket-one/, 'no Worker, database or bucket names in the public run log');
+  assert.deepEqual(ok.calls.map((c) => c.url).sort(), [BREAKER_URL, CANARY_URL, ...Array<string>(7).fill(GRAPHQL_URL), STATUS_URL, VERIFY_URL].sort());
   for (const c of ok.calls) {
     assert.equal(new Headers(c.init?.headers).get('authorization'), c.url === GRAPHQL_URL || c.url === VERIFY_URL ? 'Bearer test-token' : null, c.url);
   }
@@ -1078,7 +1190,7 @@ test('main plain mode: the usage half fails at 80 % and sends the token only to 
 
   const over = await run({ routes: { ...routes(), [GRAPHQL_URL]: [jsonResponse(cfFixture('usage-over'))] }, env: TOKEN_ENV });
   assert.equal(over.code, 1);
-  assert.match(over.out, /::error title=Cloudflare free-tier usage high::platform:cf-usage: account D1 rows written today: 85000 = 85\.0 %/);
+  assert.match(over.out, /::error title=Cloudflare free-tier usage high::platform:cf-usage: account free limits: D1 rows written today 85\.0 %/);
 });
 
 test('main: Cloudflare\'s error text reaches no finding, note, log line or step summary with the account id or the token in it', async () => {
@@ -1089,9 +1201,9 @@ test('main: Cloudflare\'s error text reaches no finding, note, log line or step 
   const env = { CF_ANALYTICS_TOKEN: TOKEN, CF_ACCOUNT_ID: ACCOUNT };
   const leaks = new RegExp(`${ACCOUNT}|${TOKEN}`, 'i');
   const echo = { data: null, errors: [{ message: `not authorized for account ${ACCOUNT.toUpperCase()} with token ${TOKEN}`, extensions: { code: 'authz' } }] };
-  assert.deepEqual(parseUsageResponse(echo, { secrets: [TOKEN, ACCOUNT] }), { ok: false, kind: 'auth', message: 'not authorized for account *** with token ***' });
+  assert.deepEqual(parseUsageResponse(echo, 'workers', { secrets: [TOKEN, ACCOUNT] }), { ok: false, kind: 'auth', message: 'not authorized for account *** with token ***' });
   // Redacted before the 500-character cut, so a value across the cut leaves no prefix behind.
-  const cut = parseUsageResponse({ errors: [{ message: `${'x'.repeat(480)} account ${ACCOUNT}` }] }, { secrets: [ACCOUNT] });
+  const cut = parseUsageResponse({ errors: [{ message: `${'x'.repeat(480)} account ${ACCOUNT}` }] }, 'workers', { secrets: [ACCOUNT] });
   assert.ok(!cut.ok && cut.message.endsWith(' account ***') && !cut.message.includes(ACCOUNT.slice(0, 8)), JSON.stringify(cut));
   assert.equal(redact('a ACCT b acct', ['acct', '', undefined]), 'a *** b ***');
 

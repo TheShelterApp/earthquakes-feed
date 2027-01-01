@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -327,6 +327,33 @@ test('state client: 5xx, a non-budget 429 and a cut stream are retried (at most 
     assert.equal(flaky.seen.filter((s) => s.url === '/v1/cas:batchGet').length, 3, 'only the trailer cut: no second request');
   } finally {
     await flaky.stop();
+  }
+});
+
+test('state client: a Cloudflare block page is kind edge-block and never retried; the Worker\'s own 403 stays forbidden', async () => {
+  const page = readFileSync(new URL('./fixtures/cf-block-page.html', import.meta.url), 'utf8');
+  for (const [body, type, kind] of [
+    [page, 'text/html', 'edge-block'],
+    ['error code: 1020', 'text/plain', 'edge-block'],
+    ['{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1020/","status":403,"cloudflare_error":true}', 'application/json', 'edge-block'],
+    ['{"error":"forbidden","reason":"error code: 1020 is not a workflow"}', 'application/json', 'forbidden'],
+    ['no', 'text/plain', 'forbidden'],
+  ] as const) {
+    const w = fakeWorker({
+      before: (_s, res) => {
+        res.writeHead(403, { 'content-type': type });
+        res.end(body);
+        return true;
+      },
+    });
+    const base = await w.start();
+    try {
+      const be = new WorkerBackend({ baseUrl: base, ...quick });
+      await assert.rejects(be.budget(), (e: unknown) => e instanceof StateStoreError && e.kind === kind && e.status === 403 && !e.retryable, body.slice(0, 40));
+      assert.equal(w.seen.length, 1, 'never retried');
+    } finally {
+      await w.stop();
+    }
   }
 });
 

@@ -14,13 +14,15 @@
 //
 // Every route: a GitHub OIDC token (auth.js) → the route's (repository_id, workflow) pairs → (writes and gc) the protocol gate →
 // request validation → the budget reservation (budget.js, Durable Object BUDGET) → the bucket (binding STATE).
-// Order matters for cost: an unauthenticated request never reaches a route's reservation or the blobs, so a flood costs
-// Worker requests only (account-wide 100,000/day on Workers Free; the zone's rate limits sit in front); the one
+// Order matters for cost: an unauthenticated request never reaches a route's reservation or the blobs; the one
 // exception is bounded per isolate: the JWKS copy's GET (and its charge) at most once per 10 s (2 s after a failed
-// read) while it has no key.
+// read) while it has no key. Any request that reaches the Worker counts against the account's 100,000 Workers requests
+// a day (Workers Free), so two custom rules of the zone stand in front of both hosts (README.md "Edge rules"): one
+// blocks every method and path that is not a route above, the other a request without a GitHub token header and, once
+// switched on, one from outside GitHub's hosted runner network.
 //
 // One structured JSON line per request (route, workflow, run_id, run_attempt, lane, n, bytes, status, ms, error, ops,
-// ledger, jwks, jwks_ops), never the token; every response carries x-request-id (the cf-ray when there is one), which
+// ledger, jwks, jwks_ops, asn: the caller's network number), never the token; every response carries x-request-id (the cf-ray when there is one), which
 // the client logs on failure. A ref route's answer also carries x-feed-state-store-ops (bucket and ref-store operations
 // it made) and x-feed-state-ledger-calls (budget ledger calls), so the rehearsal can prove the subrequest bound.
 //
@@ -597,6 +599,8 @@ export function createHandler({
     const url = new URL(request.url);
     const rid = request.headers.get('cf-ray') || crypto.randomUUID();
     const log = { t: 'feed-state', rid, method: request.method, route: null, path: url.pathname };
+    // The caller's network: what shows that every served caller is on GitHub's runner network (README.md "Edge rules").
+    if (Number.isInteger(request.cf?.asn)) log.asn = request.cf.asn;
     let emitted = false;
     const emit = (status, since) => {
       if (emitted) return;

@@ -520,10 +520,16 @@ export interface IdentityRules {
    *  aggregate's Resolver has it (LIVE_RESOLVER_OPTIONS); no epoch does yet, so the offline builders write the same
    *  bytes as before. */
   cleartextAddsOnly: boolean;
+  /** How far a source's own claims go in an event other agencies report too (APIs.md, *What one source decides in an
+   *  event*): a row that disagrees with a higher-priority source's magnitude (REPRESENTATIVE_MAX_DM) or that a revision
+   *  took away from the other agencies' rows (Resolver.strays) does not represent the event, an id names a ComCat event
+   *  only within COMCAT_CLAIM_KM and COMCAT_CLAIM_DT_MS of it, and a late report is withheld only beside an event an
+   *  https source reports from its own region. Where it is on follows `cleartextAddsOnly`, for the same reason. */
+  sourceTrust: boolean;
 }
 export function identityRules(epoch: number): IdentityRules {
   const on = epoch >= 2;
-  return { iscCopies: on, authorityWindow: on, densityAsOfPair: on, largeQuakesInSwarms: on, cleartextAddsOnly: false };
+  return { iscCopies: on, authorityWindow: on, densityAsOfPair: on, largeQuakesInSwarms: on, cleartextAddsOnly: false, sourceTrust: false };
 }
 /**
  * The time cap of `densityAsOfPair` (epoch 2, the offline re-merge only; Resolver.densityCapBlocks). A pair whose two
@@ -545,7 +551,7 @@ export function liveIdentityRules(epoch: number): IdentityRules {
   return { ...identityRules(epoch), densityAsOfPair: false };
 }
 /** The rules a live Resolver runs unless it is given others: the current epoch's, the offline-only density rule left out.
- *  aggregate's adds `cleartextAddsOnly` (LIVE_RESOLVER_OPTIONS). */
+ *  aggregate's adds `cleartextAddsOnly` and `sourceTrust` (LIVE_RESOLVER_OPTIONS). */
 export const LIVE_IDENTITY_RULES: IdentityRules = liveIdentityRules(REMERGE_EPOCH);
 /**
  * ISC's copies of other agencies' origins (epoch 2, `iscCopies`; APIs.md, *ISC*), by the ISC `Author` code: the
@@ -602,9 +608,9 @@ export const REMERGE_MONTHS_PER_RUN = envNumber('REMERGE_MONTHS_PER_RUN', 4);
  *  - REVISED_ID_WINDOWS csn 3 s, phivolcs 60 s; REVIEWED_ID_WINDOWS near 4 s / far 40 s;
  *  - LOCATION_JOIN_DT_MS 8 s; REVIEWED_DT_HARD_MS (the reviewed-vs-reviewed guard only blocks);
  *  - epoch 2: AUTHORITY_WINDOW.maxDtMs 30 s; ISC_COPY_DT_MS 1 s.
- *  ComCat exact-id twins (Resolver.comcatTwin) have no time gate and are not pre-filtered. Live passes it too since
- *  2026-12 (LIVE_RESOLVER_OPTIONS): `scripts/replay-dedup.ts --live` over the observation log writes the same change
- *  lines byte for byte with and without it. */
+ *  ComCat exact-id twins (Resolver.comcatTwin) have no time gate here (COMCAT_CLAIM_DT_MS with `sourceTrust`) and are
+ *  not pre-filtered. Live passes it too since 2026-12 (LIVE_RESOLVER_OPTIONS): `scripts/replay-dedup.ts --live` over the
+ *  observation log writes the same change lines byte for byte with and without it. */
 export const MAX_PAIR_DT_MS = 60_000;
 /** The most rows of one provider one event holds on the live path (Resolver `maxProviderRows`). A report under a new id
  *  that would be one more is not stored and mints nothing (status `rows_held`), and two events whose rows together
@@ -615,8 +621,26 @@ export const MAX_PROVIDER_ROWS_PER_EVENT = 16;
 export const LIVE_RESOLVER_OPTIONS = {
   pairPrefilterMs: MAX_PAIR_DT_MS,
   maxProviderRows: MAX_PROVIDER_ROWS_PER_EVENT,
-  rules: { ...LIVE_IDENTITY_RULES, cleartextAddsOnly: true } as IdentityRules,
+  rules: { ...LIVE_IDENTITY_RULES, cleartextAddsOnly: true, sourceTrust: true } as IdentityRules,
 } as const;
+/** `sourceTrust`: a row more than this many magnitude units from the magnitude of a higher-priority source's row, or with
+ *  none beside it, does not represent the event (Resolver.disagreeingRows). */
+export const REPRESENTATIVE_MAX_DM = 1.0;
+/** `sourceTrust`: from this magnitude on, an event without a magnitude withholds no late report (Resolver.lateTwin). */
+export const LATE_TWIN_MAG = LARGE_EVENT_MAG;
+/** The most withheld late reports kept for the next run (src/late-withheld.ts). In December 2026 a run
+ *  withheld at most 2, a day at most 22. */
+export const LATE_WITHHELD_MAX = 200;
+/** `sourceTrust`: the farthest a COMCAT_ID_PROVIDERS row and the ComCat row that names its id may lie apart to be one
+ *  event by that id (Resolver.comcatClaimFits). On the published days 2026-09-01 to 12-21, 18,982 events hold both rows:
+ *  99.8 % within 100 km and 30 s, and the farthest pair of one quake 426 km and 7 s apart (`aka2026twkxbj`, an automatic
+ *  M1.3), the one farthest in time 47 s and 348 km (NCEDC 75466187). Beyond the bound are two AEC ids, each listed in
+ *  ComCat's `ids` of a quake 1,413 and 3,063 km away and 170 s or more earlier. */
+export const COMCAT_CLAIM_KM = 500;
+export const COMCAT_CLAIM_DT_MS = 60_000;
+/** `sourceTrust`: the farthest a revision may take a row that matched none of the other agencies' rows before it (one a
+ *  wider identity window joined): the widest of those windows (Resolver.strays). */
+export const STRAY_MAX_KM = Math.max(AUTHORITY_WINDOW.km, AUTHORITY_WINDOW.great.km);
 /** The regular heal (FEED-6): every aggregate run that is not an epoch heal runs the same op:merge pass over every live
  *  event of the hot window (Resolver.heal, heal.ts runFeedSideSteps), so a rule change, or a pair a report's merge pass
  *  did not reach (a mint folds nothing; a moderate-event join waits for mutual best), folds on the next run instead of on
@@ -675,8 +699,8 @@ export const COMCAT_PROVIDER = 'usgs';
  *  other (util.ts comcatIdOf). AEC's `event_name` (`aka2026…`) IS the id ComCat gives the same event once AEC sends
  *  it there (PF-5b). NCEDC's and SCEDC's event ids are the NC and CI networks' own ids, which ComCat carries as
  *  `nc<id>` / `ci<id>` (PF-5d, 2026-10-01: NCEDC 75438707 is ComCat nc75438707, SCEDC 41341119 is ci41341119, the two
- *  rows identical to the millisecond and the metre). Identity with the `usgs` row is exact, whatever the distance
- *  between the two solutions and however dense the cell: a report of theirs names `usgs:<ComCat id>`
+ *  rows identical to the millisecond and the metre). Identity with the `usgs` row is exact, however dense the cell and,
+ *  on the live path within COMCAT_CLAIM_KM and COMCAT_CLAIM_DT_MS, whatever the distance: a report of theirs names `usgs:<ComCat id>`
  *  (util.ts knownAliasIdsOf), a ComCat report finds their row through the ComCat ids it names, and a node whose
  *  ComCat row lists the id in `ids` claims it even when ComCat prefers another network's id (`us7000…`). Until
  *  PF-5d the NCEDC and SCEDC rows had no link to ComCat's: in a dense cell (The Geysers) a location join needs a
@@ -687,6 +711,11 @@ export const COMCAT_ID_PREFIX: ReadonlyMap<string, string> = new Map([
   ['scedc', 'ci'],
 ]);
 export const COMCAT_ID_PROVIDERS: ReadonlySet<string> = new Set(COMCAT_ID_PREFIX.keys());
+/** What a native id must start with to be read as a ComCat id, for a COMCAT_ID_PROVIDERS source that publishes whole
+ *  ComCat ids: the Alaska network's. Every AEC id on the data branch starts with it (9,310 rows of the published days
+ *  2026-09-01 to 12-21 and 16,134 lines of the observation log to 2027-01-01, all `aka2026…`; the stale block of AEC's
+ *  file holds `ak2025…`). An AEC report under any other id is a report like another source's (util.ts comcatIdOf). */
+export const COMCAT_NATIVE_ID_PREFIX: ReadonlyMap<string, string> = new Map([['aec', 'ak']]);
 /** Catalogue mirrors (round 17): a source whose service serves another source's catalogue under the same event ids,
  *  mapped to that catalogue's own source. RESIF's FDSN event service (ws.resif.fr) serves RéNaSS's catalogue
  *  (api.franceseisme.fr, `Contributor` RENASS, OVSG, OVSM, …): measured 2026-10-06, the 26 deep-history months both
@@ -1086,6 +1115,7 @@ export function dataPaths(root = DATA_DIR) {
     providerActivity: join(root, 'knowledge', 'index', 'provider_activity.json'),
     providerBreakers: join(root, 'knowledge', 'index', 'provider_breakers.json'),
     logCounts: join(root, 'knowledge', 'index', 'log_counts.json'),
+    lateWithheld: join(root, 'knowledge', 'index', 'late-withheld.json'),
     changesCursor: join(root, 'knowledge', 'index', 'changes.json'),
     changesDir: join(root, 'changes'),
     eventsDir: join(root, 'events'),

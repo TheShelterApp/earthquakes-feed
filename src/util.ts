@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { relative } from 'node:path';
-import { CATALOGUE_MIRRORS, CATALOGUE_MIRROR_ID_PREFIX, COMCAT_ID_PREFIX, COMCAT_PROVIDER } from './config.js';
+import { CATALOGUE_MIRRORS, CATALOGUE_MIRROR_ID_PREFIX, COMCAT_ID_PREFIX, COMCAT_NATIVE_ID_PREFIX, COMCAT_PROVIDER } from './config.js';
 import { BODY_CAPS, fetchTextBounded } from './fetch-body.js';
 
 export const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
@@ -175,18 +175,20 @@ export async function fetchText(url: string, timeoutMs: number, maxBytes: number
 }
 
 /** The ComCat event id a COMCAT_ID_PROVIDERS native id names (AEC `aka2026…` → itself, NCEDC `75438707` →
- *  `nc75438707`, SCEDC `41341119` → `ci41341119`), or null for any other provider. */
+ *  `nc75438707`, SCEDC `41341119` → `ci41341119`), or null for any other provider and for an id that is not of that
+ *  provider's network (config COMCAT_NATIVE_ID_PREFIX). */
 export function comcatIdOf(provider: string, nativeId: string): string | null {
   const prefix = COMCAT_ID_PREFIX.get(provider);
-  return prefix == null || !nativeId ? null : `${prefix}${nativeId}`;
+  return prefix == null || !nativeId || !nativeId.startsWith(COMCAT_NATIVE_ID_PREFIX.get(provider) ?? '') ? null : `${prefix}${nativeId}`;
 }
 
 /** The inverse of comcatIdOf: the native id `provider` would give the ComCat event `comcatId`, or null when the
- *  ComCat id is not of that provider's catalog (`nc75438707` → NCEDC `75438707`; any id → AEC's own). */
+ *  ComCat id is not of that provider's catalog (`nc75438707` → NCEDC `75438707`; `aka2026…` → AEC's own). */
 export function nativeIdOfComcat(provider: string, comcatId: string): string | null {
   const prefix = COMCAT_ID_PREFIX.get(provider);
   if (prefix == null || !comcatId.startsWith(prefix) || comcatId.length === prefix.length) return null;
-  return comcatId.slice(prefix.length);
+  const nativeId = comcatId.slice(prefix.length);
+  return nativeId.startsWith(COMCAT_NATIVE_ID_PREFIX.get(provider) ?? '') ? nativeId : null;
 }
 
 /** The catalogue a source's ids belong to (config CATALOGUE_MIRRORS): the mirrored source for a mirror (`renass` for

@@ -42,6 +42,12 @@ export interface ProvenanceRow {
   doi: string | null;
   /** This provider's original field vocabulary for this report, as RawObs `fields`. */
   fields: Extra;
+  /** The report was read over plain http (config CLEARTEXT_PROVIDERS at that time), so the row only adds to its event
+   *  until the source reports it over https. Event map only, like `stray`: no published file has either. */
+  cleartext?: true;
+  /** A revision took this row away from every other agency's row of its event: it does not represent the event and links
+   *  it to no other (Resolver.strays), until the rows match again. */
+  stray?: true;
 }
 
 /** The persisted per-event state (node of the event_map). */

@@ -24,7 +24,8 @@ export function splitCleartext(rows: readonly RawObs[]): { https: RawObs[]; clea
 }
 
 export interface CleartextJoins {
-  /** Reports held, per source: no event of an https source takes them. */
+  /** Reports held, per source: no event of an https source takes them, or the revision would leave its event's https rows
+   *  behind (IngestResult.moveHeld). */
   held: Record<string, number>;
   heldTotal: number;
 }
@@ -60,6 +61,10 @@ export function joinCleartextRows(
     const r = resolver.joinHttpsEvent(raw, ingestTime);
     // An earlier report of this run took the event's place for its source (two ids of one source are two quakes).
     if (!r) {
+      hold(raw);
+      continue;
+    }
+    if (r.moveHeld) {
       hold(raw);
       continue;
     }

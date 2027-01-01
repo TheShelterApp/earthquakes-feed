@@ -67,7 +67,7 @@ import { ISC_PROVIDER } from './fdsn.js';
 import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { finalsIndex, isPreliminary, supersedingFinal } from './preliminary.js';
 import { isCoordinateless } from './quality.js';
-import { AliasMap, FoldedInto } from './resolver-index.js';
+import { AliasMap, CellIndex, FoldedInto, type TimeRange } from './resolver-index.js';
 import { rowLicense } from './row-license.js';
 import type { DayBudget } from './budget.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
@@ -212,6 +212,8 @@ const rowKey = (r: SourcedSolution): string => `${r.provider}:${nativeIdOf(r)}`;
 const linkingRows = <T extends { stray?: true }>(rows: readonly T[]): readonly T[] => (rows.some((r) => r.stray) ? rows.filter((r) => !r.stray) : rows);
 /** Whether two solutions lie within `km` and the widest origin-time window. */
 const isNear = (a: Solution, b: Solution, km: number): boolean => Math.abs(a.eventTimeMs - b.eventTimeMs) <= TEMPORAL_MS && haversineKm(a.lat, a.lon, b.lat, b.lon) <= km;
+/** The origin times within `ms` of `at`. */
+const around = (at: number, ms: number): TimeRange => [at - ms, at + ms];
 const inBoxes = (boxes: readonly RegionBox[], lat: number, lon: number): boolean =>
   boxes.some(([latMin, latMax, lonMin, lonMax]) => lat >= latMin && lat <= latMax && lon >= lonMin && lon <= lonMax);
 /** The first index of the ascending `xs` whose value is at least `x`. */
@@ -324,7 +326,9 @@ export class Resolver {
   private readonly alias = new AliasMap();
   /** The superseded events each event took over (repointRetired). */
   private readonly foldedInto: FoldedInto;
-  private readonly geo = new Map<string, Set<string>>();
+  /** The live events of the hot window by grid cell and time. A caller asks for the times its own gates can pass, and
+   *  these judge what comes back. */
+  private readonly geo = new CellIndex();
   private readonly hotFloor: number;
   /** The time stored update stamps are judged at (stampOf). */
   private readonly stampNowMs: number;
@@ -366,11 +370,6 @@ export class Resolver {
   /** When set (MAX_PAIR_DT_MS; aggregate and src/remerge.ts), mergeableNeighbours skips a candidate whose rows' origin
    *  times are all more than this far from the node's (no gate can pass beyond the widest pair-time window). */
   private readonly pairPrefilterMs: number | null;
-  /** With pairPrefilterMs: per grid cell, its live events' origin-time ranges sorted by their start, rebuilt when the
-   *  geo index or any event's solution changed since (geoVersion), so mergeableNeighbours reads only the events of a
-   *  dense cell whose times can pass (candidatesInTime). */
-  private readonly cellTimes = new Map<string, { version: number; lo: number[]; hi: number[]; ids: string[]; maxWidth: number }>();
-  private geoVersion = 0;
   /** The identity rules beyond the ones every epoch has (config IdentityRules): the live ones (LIVE_IDENTITY_RULES) by
    *  default, the re-merge's epoch's in src/remerge.ts. */
   private readonly rules: IdentityRules;
@@ -456,16 +455,12 @@ export class Resolver {
   }
 
   private indexGeo(node: EventNode): void {
-    this.geoVersion++;
-    let set = this.geo.get(node.geohash);
-    if (!set) this.geo.set(node.geohash, (set = new Set()));
-    set.add(node.feedId);
+    this.geo.set(node.geohash, node.feedId, Resolver.timeRange(node));
     this.trackAuthoritySide(node);
   }
 
   private deindexGeo(hash: string, feedId: string): void {
-    this.geoVersion++;
-    if (this.geo.get(hash)?.delete(feedId)) this.authoritySideIds.delete(feedId);
+    if (this.geo.delete(hash, feedId)) this.authoritySideIds.delete(feedId);
   }
 
   /** Keep authoritySideIds in step with an indexed node's solution as it is now. */
@@ -476,11 +471,10 @@ export class Resolver {
   }
 
   private isDense(lat: number, lon: number): boolean {
-    const set = this.geo.get(gridKey(lat, lon, GRID_CELL_DEG));
-    if (!set) return false;
-    if (this.denseFloor == null) return set.size >= SWARM_CELL_ABSOLUTE;
+    const cell = gridKey(lat, lon, GRID_CELL_DEG);
+    if (this.denseFloor == null) return this.geo.size(cell) >= SWARM_CELL_ABSOLUTE;
     let n = 0;
-    for (const fid of set) if ((this.eventMap.get(fid)?.eventTimeMs ?? -Infinity) >= this.denseFloor && ++n >= SWARM_CELL_ABSOLUTE) return true;
+    for (const fid of this.geo.idsIn(cell)) if ((this.eventMap.get(fid)?.eventTimeMs ?? -Infinity) >= this.denseFloor && ++n >= SWARM_CELL_ABSOLUTE) return true;
     return false;
   }
 
@@ -1033,23 +1027,21 @@ export class Resolver {
     return w;
   }
 
-  /** Live feed ids within the widest out-of-region window of `node` that may be the other side of one with it (merge
-   *  pass only): for a node that may be a window's provider side (farOwnSide), the nodes of a magnitude a partner side
-   *  may have; for a node of such a magnitude, the nodes that may be a provider side. farWindow decides; this only keeps
-   *  the gather small (the 200 km radius around each of OVSICORI's hundreds of events inside its region had tripled the
-   *  feed-side steps of a run). */
-  private farCandidates(node: EventNode): Set<string> {
+  /** Live feed ids within the widest out-of-region window of `node`, with an origin time in `within`, that may be the
+   *  other side of one with it (merge pass only): for a node that may be a window's provider side (farOwnSide), the nodes
+   *  of a magnitude a partner side may have; for a node of such a magnitude, the nodes that may be a provider side.
+   *  farWindow decides; this only keeps the gather small (the 200 km radius around each of OVSICORI's hundreds of events
+   *  inside its region had tripled the feed-side steps of a run). */
+  private farCandidates(node: EventNode, within: TimeRange): Set<string> {
     const out = new Set<string>();
     if (!this.mergePass || !FAR_WINDOW_MAX_KM || node.mag == null) return out;
     const own = this.farOwnSide(node);
     const partner = node.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE;
     if (!own && !partner) return out;
-    for (const cell of gatherCellKeys(node.lat, node.lon, FAR_WINDOW_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const other = this.eventMap.get(fid);
-        if (!other || other.mag == null) continue;
-        if ((own && other.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE) || (partner && this.farOwnSide(other))) out.add(fid);
-      }
+    for (const fid of this.geo.near(gatherCellKeys(node.lat, node.lon, FAR_WINDOW_MAX_KM, GRID_CELL_DEG), within)) {
+      const other = this.eventMap.get(fid);
+      if (!other || other.mag == null) continue;
+      if ((own && other.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE) || (partner && this.farOwnSide(other))) out.add(fid);
     }
     return out;
   }
@@ -1137,61 +1129,18 @@ export class Resolver {
     return blocks(aRows, bRows, b) || blocks(bRows, aRows, a);
   }
 
-  /** Live feed ids in every grid cell the widest window of `s` can reach. */
-  private candidates(s: Solution): Set<string> {
-    const cand = new Set<string>();
-    for (const cell of gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG)) {
-      const set = this.geo.get(cell);
-      if (set) for (const fid of set) cand.add(fid);
-    }
-    return cand;
-  }
-
-  /** candidates(s) without the events whose origin-time range lies more than `gapMs` from `range` (pairPrefilterMs): the
-   *  same set as candidates(s) filtered by timeGapMs, read from the cells' time-sorted index instead of every event of a
-   *  dense cell (a swarm cell holds thousands in a week, and the heal asks every one of them). */
-  private candidatesInTime(s: Solution, range: [number, number], gapMs: number): Set<string> {
-    const cand = new Set<string>();
-    const [alo, ahi] = range;
-    for (const cell of gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG)) {
-      const set = this.geo.get(cell);
-      if (!set || !set.size) continue;
-      let idx = this.cellTimes.get(cell);
-      if (!idx || idx.version !== this.geoVersion) {
-        const entries = [...set].map((fid) => {
-          const n = this.eventMap.get(fid)!;
-          const [lo, hi] = Resolver.timeRange(n);
-          return { fid, lo, hi };
-        });
-        entries.sort((a, b) => a.lo - b.lo);
-        idx = { version: this.geoVersion, lo: entries.map((e) => e.lo), hi: entries.map((e) => e.hi), ids: entries.map((e) => e.fid), maxWidth: entries.reduce((m, e) => Math.max(m, e.hi - e.lo), 0) };
-        this.cellTimes.set(cell, idx);
-      }
-      // An event passes when lo <= ahi + gap and hi >= alo - gap; hi <= lo + maxWidth bounds where to start.
-      const from = alo - gapMs - idx.maxWidth;
-      let a = 0;
-      let b = idx.lo.length;
-      while (a < b) {
-        const mid = (a + b) >> 1;
-        if (idx.lo[mid]! < from) a = mid + 1;
-        else b = mid;
-      }
-      for (let i = a; i < idx.lo.length && idx.lo[i]! <= ahi + gapMs; i++) if (idx.hi[i]! >= alo - gapMs) cand.add(idx.ids[i]!);
-    }
-    return cand;
+  /** Live feed ids with an origin time in `within` (any row's or the representative's) in every grid cell the widest
+   *  window of `s` can reach. */
+  private candidates(s: Solution, within: TimeRange): string[] {
+    return this.geo.near(gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG), within);
   }
 
   /** Live feed ids whose representative is close enough to hold a revisedIdPair of `row` (a REVISED_ID_WINDOWS provider's
    *  row): within the provider's window plus the widest identity window (an event's rows lie within that of its
-   *  representative). Empty for any other provider. */
-  private revisedCandidates(row: SourcedSolution): Set<string> {
-    const out = new Set<string>();
+   *  representative), and with an origin time in `within`. Empty for any other provider. */
+  private revisedCandidates(row: SourcedSolution, within: TimeRange): string[] {
     const w = REVISED_ID_WINDOWS.get(row.provider);
-    if (!w) return out;
-    for (const cell of gatherCellKeys(row.lat, row.lon, w.km + LARGE_EVENT_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) out.add(fid);
-    }
-    return out;
+    return w ? this.geo.near(gatherCellKeys(row.lat, row.lon, w.km + LARGE_EVENT_MAX_KM, GRID_CELL_DEG), within) : [];
   }
 
   /** Resolve to an existing feed_id (alias → cross-alias → spatial), or null. Never mints. */
@@ -1308,7 +1257,7 @@ export class Resolver {
       const dense = this.isDense(raw.lat, raw.lon);
       let best: string | null = null;
       let bestKm = Infinity;
-      for (const fid of this.candidates(raw)) {
+      for (const fid of this.candidates(raw, around(raw.eventTimeMs, TEMPORAL_MS))) {
         const node = this.eventMap.get(fid);
         if (!node || node.state !== 'live') continue;
         const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
@@ -1348,19 +1297,17 @@ export class Resolver {
     if (this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
-        const twin = linkingRows(node.provenance).find((r) => (r.provider !== raw.provider || !NEW_ID_PER_REVISION_PROVIDERS.has(r.provider)) && Resolver.sameSolution(r, raw));
-        if (!twin) continue;
-        if (this.sameProviderDistinct(raw, node)) continue;
-        if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
-        const km = haversineKm(raw.lat, raw.lon, twin.lat, twin.lon);
-        if (km < bestKm || (km === bestKm && best && node.feedId < best.feedId)) {
-          best = node;
-          bestKm = km;
-        }
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG), around(raw.eventTimeMs, REID_DT_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
+      const twin = linkingRows(node.provenance).find((r) => (r.provider !== raw.provider || !NEW_ID_PER_REVISION_PROVIDERS.has(r.provider)) && Resolver.sameSolution(r, raw));
+      if (!twin) continue;
+      if (this.sameProviderDistinct(raw, node)) continue;
+      if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
+      const km = haversineKm(raw.lat, raw.lon, twin.lat, twin.lon);
+      if (km < bestKm || (km === bestKm && best && node.feedId < best.feedId)) {
+        best = node;
+        bestKm = km;
       }
     }
     return best?.feedId ?? null;
@@ -1373,10 +1320,11 @@ export class Resolver {
    *  solution), and a nearer event of another quake must not take the report. */
   private findRevisedTwin(raw: RawObs): string | null {
     if (REVIEWED_ID_WINDOWS.has(raw.provider)) return this.findReviewedTwin(raw);
-    if (!REVISED_ID_WINDOWS.has(raw.provider) || this.isDense(raw.lat, raw.lon)) return null;
+    const w = REVISED_ID_WINDOWS.get(raw.provider);
+    if (!w || this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const fid of this.revisedCandidates(raw)) {
+    for (const fid of this.revisedCandidates(raw, around(raw.eventTimeMs, w.dtMs))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
       for (const r of linkingRows(node.provenance)) {
@@ -1417,7 +1365,7 @@ export class Resolver {
     if (this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestScore = Infinity;
-    for (const fid of this.candidates(raw)) {
+    for (const fid of this.candidates(raw, around(raw.eventTimeMs, MODERATE_EVENT_MAX_DT_MS))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live') continue;
       if (this.isDense(node.lat, node.lon)) continue;
@@ -1451,21 +1399,19 @@ export class Resolver {
     if (!w0 || !this.mergePass || raw.mag == null) return null;
     let best: EventNode | null = null;
     let bestScore = Infinity;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, Math.max(w0.maxKm, w0.low?.km ?? 0), GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live') continue;
-        const w = this.farWindow([raw], raw.mag, node.provenance, node.mag);
-        if (!w || !w.providerIsA) continue;
-        const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
-        if (Resolver.rejectFar(raw, node, d, w)) continue;
-        if (this.sameProviderDistinct(raw, node)) continue;
-        if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
-        const score = d / w.km + Math.abs(raw.eventTimeMs - node.eventTimeMs) / w.ms;
-        if (score < bestScore || (score === bestScore && best && node.feedId < best.feedId)) {
-          best = node;
-          bestScore = score;
-        }
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, Math.max(w0.maxKm, w0.low?.km ?? 0), GRID_CELL_DEG), around(raw.eventTimeMs, w0.maxDtMs))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live') continue;
+      const w = this.farWindow([raw], raw.mag, node.provenance, node.mag);
+      if (!w || !w.providerIsA) continue;
+      const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
+      if (Resolver.rejectFar(raw, node, d, w)) continue;
+      if (this.sameProviderDistinct(raw, node)) continue;
+      if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
+      const score = d / w.km + Math.abs(raw.eventTimeMs - node.eventTimeMs) / w.ms;
+      if (score < bestScore || (score === bestScore && best && node.feedId < best.feedId)) {
+        best = node;
+        bestScore = score;
       }
     }
     if (!best) return null;
@@ -1775,16 +1721,15 @@ export class Resolver {
 
   /** Re-derive the representative solution and keep the spatial index in step with it. */
   private reposition(node: EventNode): void {
-    // Every change of an event's rows ends here (or in deindexGeo): the time-sorted cell index is stale from now on.
-    this.geoVersion++;
     const beforeHash = node.geohash;
     this.applyRepr(node);
     node.geohash = gridKey(node.lat, node.lon, GRID_CELL_DEG);
     if (beforeHash !== node.geohash) {
       this.deindexGeo(beforeHash, node.feedId);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
-    } else if (this.geo.get(node.geohash)?.has(node.feedId)) {
-      this.trackAuthoritySide(node);
+    } else if (this.geo.has(node.geohash, node.feedId)) {
+      // Every change of an event's rows ends here (or in deindexGeo), so its cell holds its times as they are now.
+      this.indexGeo(node);
     }
     this.budget?.update(node);
   }
@@ -2028,23 +1973,21 @@ export class Resolver {
    *  outsideAuthority); and one without a magnitude withholds no report of LATE_TWIN_MAG or more. */
   private lateTwin(raw: RawObs): { near: EventNode; km: number; dtMs: number } | null {
     let best: { near: EventNode; km: number; dtMs: number } | null = null;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, LATE_TWIN_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live') continue;
-        const dtMs = node.eventTimeMs - raw.eventTimeMs;
-        if (Math.abs(dtMs) > TEMPORAL_MS) continue;
-        const km = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
-        if (km > LATE_TWIN_KM) continue;
-        if (node.provenance.some((r) => r.provider === raw.provider)) continue;
-        if (raw.mag != null && node.mag != null && magsApart(raw.mag, node.mag, LARGE_EVENT_MAX_DELTA)) continue;
-        if (this.rules.sourceTrust) {
-          if (raw.mag != null && raw.mag >= LATE_TWIN_MAG - REID_MAG_TOLERANCE && node.mag == null) continue;
-          const providers = new Set(linkingRows(node.provenance).filter((r) => !this.addsOnly(r)).map((r) => r.provider));
-          if (!providers.size || outsideAuthority(providers, node.lat, node.lon)) continue;
-        }
-        if (!best || km < best.km || (km === best.km && node.feedId < best.near.feedId)) best = { near: node, km, dtMs };
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, LATE_TWIN_KM, GRID_CELL_DEG), around(raw.eventTimeMs, TEMPORAL_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live') continue;
+      const dtMs = node.eventTimeMs - raw.eventTimeMs;
+      if (Math.abs(dtMs) > TEMPORAL_MS) continue;
+      const km = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
+      if (km > LATE_TWIN_KM) continue;
+      if (node.provenance.some((r) => r.provider === raw.provider)) continue;
+      if (raw.mag != null && node.mag != null && magsApart(raw.mag, node.mag, LARGE_EVENT_MAX_DELTA)) continue;
+      if (this.rules.sourceTrust) {
+        if (raw.mag != null && raw.mag >= LATE_TWIN_MAG - REID_MAG_TOLERANCE && node.mag == null) continue;
+        const providers = new Set(linkingRows(node.provenance).filter((r) => !this.addsOnly(r)).map((r) => r.provider));
+        if (!providers.size || outsideAuthority(providers, node.lat, node.lon)) continue;
       }
+      if (!best || km < best.km || (km === best.km && node.feedId < best.near.feedId)) best = { near: node, km, dtMs };
     }
     return best;
   }
@@ -2285,7 +2228,7 @@ export class Resolver {
     const dense = this.isDense(raw.lat, raw.lon);
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const fid of this.candidates(raw)) {
+    for (const fid of this.candidates(raw, around(raw.eventTimeMs, TEMPORAL_MS))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
       const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
@@ -2365,17 +2308,15 @@ export class Resolver {
    *  LATE_TWIN_KM of the copy, the widest identity window, among the hot window's events. */
   private copyHome(copy: RawObs, from: EventNode): { node: EventNode; row: ProvenanceRow } | null {
     let best: { node: EventNode; row: ProvenanceRow; km: number } | null = null;
-    for (const cell of gatherCellKeys(copy.lat, copy.lon, LATE_TWIN_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
-        for (const row of linkingRows(node.provenance)) {
-          if (row.provider === EMSC_PROVIDER || !Resolver.authoredCopy(copy, row)) continue;
-          const km = haversineKm(copy.lat, copy.lon, row.lat, row.lon);
-          if (best && (km > best.km || (km === best.km && node.feedId >= best.node.feedId))) continue;
-          if (this.sameProviderDistinct(copy, node)) continue;
-          best = { node, row, km };
-        }
+    for (const fid of this.geo.near(gatherCellKeys(copy.lat, copy.lon, LATE_TWIN_KM, GRID_CELL_DEG), around(copy.eventTimeMs, REID_DT_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
+      for (const row of linkingRows(node.provenance)) {
+        if (row.provider === EMSC_PROVIDER || !Resolver.authoredCopy(copy, row)) continue;
+        const km = haversineKm(copy.lat, copy.lon, row.lat, row.lon);
+        if (best && (km > best.km || (km === best.km && node.feedId >= best.node.feedId))) continue;
+        if (this.sameProviderDistinct(copy, node)) continue;
+        best = { node, row, km };
       }
     }
     return best;
@@ -2887,11 +2828,9 @@ export class Resolver {
     const near = (other: EventNode): boolean =>
       Math.abs(other.eventTimeMs - node.eventTimeMs) <= AUTHORITY_WINDOW.maxDtMs && haversineKm(node.lat, node.lon, other.lat, other.lon) <= AUTHORITY_MAX_KM;
     if (this.authoritySide(node)) {
-      for (const cell of gatherCellKeys(node.lat, node.lon, AUTHORITY_MAX_KM, GRID_CELL_DEG)) {
-        for (const fid of this.geo.get(cell) ?? []) {
-          const other = this.eventMap.get(fid);
-          if (other && other.mag != null && other.mag >= AUTHORITY_PARTNER_MIN_MAG - REID_MAG_TOLERANCE && near(other)) out.add(fid);
-        }
+      for (const fid of this.geo.near(gatherCellKeys(node.lat, node.lon, AUTHORITY_MAX_KM, GRID_CELL_DEG), around(node.eventTimeMs, AUTHORITY_WINDOW.maxDtMs))) {
+        const other = this.eventMap.get(fid);
+        if (other && other.mag != null && other.mag >= AUTHORITY_PARTNER_MIN_MAG - REID_MAG_TOLERANCE && near(other)) out.add(fid);
       }
       return out;
     }
@@ -2908,9 +2847,12 @@ export class Resolver {
   private mergeableNeighbours(node: EventNode): { node: EventNode; score: number }[] {
     if (node.eventTimeMs < this.hotFloor) return [];
     const out: { node: EventNode; score: number }[] = [];
-    const cands = this.pairPrefilterMs != null ? this.candidatesInTime(node, Resolver.timeRange(node), this.pairPrefilterMs) : this.candidates(node);
-    for (const r of node.provenance) for (const fid of this.revisedCandidates(r)) cands.add(fid);
-    for (const fid of this.farCandidates(node)) cands.add(fid);
+    const [first, last] = Resolver.timeRange(node);
+    const gapMs = this.pairPrefilterMs ?? Infinity;
+    const within: TimeRange = [first - gapMs, last + gapMs];
+    const cands = new Set(this.candidates(node, within));
+    for (const r of node.provenance) for (const fid of this.revisedCandidates(r, within)) cands.add(fid);
+    for (const fid of this.farCandidates(node, within)) cands.add(fid);
     for (const fid of this.authorityCandidates(node)) cands.add(fid);
     for (const other of this.reviewedTwinNodesOf(node)) cands.add(other.feedId);
     for (const fid of cands) {
@@ -2933,7 +2875,7 @@ export class Resolver {
   }
 
   /** The origin-time range of an event: its representative's and every row's. */
-  private static timeRange(n: EventNode): [number, number] {
+  private static timeRange(n: EventNode): TimeRange {
     let lo = n.eventTimeMs;
     let hi = n.eventTimeMs;
     for (const r of n.provenance) {

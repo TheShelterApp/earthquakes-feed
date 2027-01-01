@@ -5,7 +5,7 @@ import { LIVE_RESOLVER_OPTIONS } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { LogBuffer } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import type { AliasMap, FoldedInto } from '../src/resolver-index.js';
+import { type AliasMap, CellIndex, type FoldedInto, type TimeRange } from '../src/resolver-index.js';
 import type { EventNode, RawObs } from '../src/types.js';
 
 // The Resolver's reverse indexes (src/resolver-index.ts): after any run of changes they equal what a scan of the maps
@@ -23,7 +23,16 @@ const obs = (provider: string, id: string, over: Partial<RawObs> = {}): RawObs =
   place: 'test', knownAliasIds: [], fields: {}, ...over,
 });
 const live = (map: Map<string, EventNode>, at = NOW): Resolver => new Resolver(map, prio, cfg, at, LIVE_RESOLVER_OPTIONS);
-const inner = (r: Resolver): { alias: AliasMap; foldedInto: FoldedInto } => r as unknown as { alias: AliasMap; foldedInto: FoldedInto };
+interface Indexes {
+  alias: AliasMap;
+  foldedInto: FoldedInto;
+  geo: CellIndex;
+}
+const inner = (r: Resolver): Indexes => r as unknown as Indexes;
+const rangeOf = (n: EventNode): TimeRange => {
+  const times = [n.eventTimeMs, ...n.provenance.map((row) => row.eventTimeMs)];
+  return [Math.min(...times), Math.max(...times)];
+};
 
 /** A small generator of numbers in [0, 1) that gives the same row for the same seed (mulberry32). */
 function random(seed: number): () => number {
@@ -38,7 +47,7 @@ function random(seed: number): () => number {
 
 /** What a scan of the maps gives for each index of `r`. */
 function assertIndexes(r: Resolver, label: string): void {
-  const { alias, foldedInto } = inner(r);
+  const { alias, foldedInto, geo } = inner(r);
   const keys = new Map<string, string[]>();
   for (const [k, fid] of alias.entries()) keys.set(fid, [...(keys.get(fid) ?? []), k].sort());
   for (const fid of r.eventMap.keys()) assert.deepEqual([...alias.keysOf(fid)].sort(), keys.get(fid) ?? [], `${label}: the alias keys of ${fid}`);
@@ -46,6 +55,11 @@ function assertIndexes(r: Resolver, label: string): void {
   const losers = new Map<string, string[]>();
   for (const n of r.eventMap.values()) if (n.state === 'superseded') losers.set(n.supersededBy!, [...(losers.get(n.supersededBy!) ?? []), n.feedId]);
   assert.deepEqual(new Map(foldedInto.entries()), losers, `${label}: the events folded into each, in the event map's order`);
+
+  // Every event of these tests lies inside the hot window.
+  const placed = [...r.eventMap.values()].filter((n) => n.state === 'live').map((n) => ({ cell: n.geohash, feedId: n.feedId, range: rangeOf(n) }));
+  const byId = (a: { feedId: string }, b: { feedId: string }): number => (a.feedId < b.feedId ? -1 : 1);
+  assert.deepEqual(geo.entries().sort(byId), placed.sort(byId), `${label}: the live events by cell, with their times`);
 }
 
 /** One run of made-up reports over `map`: new and revised ones, some on top of another event, ids that name others, a
@@ -193,4 +207,106 @@ test('a fold reads the loser\'s own ids and retired events, not the whole map', 
   // The indexes built on first use (ComCat ids, strays, reviewed ids) scan the events a few times in all.
   assert.ok(map.scans <= 5, `${map.scans} scans of the event map for ${folds} folds`);
   assertIndexes(r, 'after the folds');
+});
+
+test('a cell gives the events a scan of it gives for any times asked for, in the same order', () => {
+  const next = random(7);
+  const index = new CellIndex();
+  const plain = new Map<string, Map<string, TimeRange>>([['a', new Map()], ['b', new Map()]]);
+  const at = (): number => Math.floor(next() * 40) * 30_000 + [0, 0, -1, 1][Math.floor(next() * 4)]!;
+  let asked = 0;
+  for (let step = 0; step < 4000; step++) {
+    const [cell, ids] = [...plain][next() < 0.8 ? 0 : 1]!;
+    const id = `e${Math.floor(next() * 150)}`;
+    if (next() < 0.3) assert.equal(index.delete(cell, id), ids.delete(id));
+    else {
+      // Most events have one time or a few seconds of it, some a row hours away.
+      const lo = at();
+      const range: TimeRange = [lo, lo + [0, 0, 4_000, 90_000, 20 * 60_000][Math.floor(next() * 5)]!];
+      index.set(cell, id, range);
+      ids.set(id, range);
+    }
+    assert.equal(index.size(cell), ids.size);
+    const from = next() < 0.05 ? -Infinity : at();
+    const within: TimeRange = [from, next() < 0.05 ? Infinity : from + [0, 2_000, 60_000, 120_000, 3_600_000][Math.floor(next() * 5)]!];
+    const scan = [...plain.values()].flatMap((m) => [...m].filter(([, [lo, hi]]) => lo <= within[1] && hi >= within[0]).map(([k]) => k));
+    assert.deepEqual(index.near(['a', 'none', 'b'], within), scan);
+    asked += scan.length;
+  }
+  assert.ok(asked > 10_000, `${asked} events found`);
+});
+
+test('the time index changes no choice: whole-cell scans give the same change lines and events', (t) => {
+  const replay = (): { lines: string[]; events: string } => {
+    const lines: string[] = [];
+    const maps: Map<string, EventNode>[] = [];
+    for (let seed = 101; seed <= 130; seed++) {
+      const next = random(seed);
+      const map = new Map<string, EventNode>();
+      for (let run = 0; run < 2; run++) lines.push(...randomRun(map, next, iso(NOW + run * 300_000), 80, () => {}));
+      maps.push(map);
+    }
+    return { lines, events: JSON.stringify(maps.map((m) => [...m.values()])) };
+  };
+  const indexed = replay();
+  let scans = 0;
+  t.mock.method(CellIndex.prototype, 'near', function (this: CellIndex, cells: Iterable<string>) {
+    scans++;
+    return [...cells].flatMap((c) => [...this.idsIn(c)]);
+  });
+  const scanned = replay();
+  assert.ok(scans > 1000 && indexed.lines.length > 2000 && indexed.lines.some((l) => l.includes('"op":"merge"')), 'setup: a full replay');
+  assert.deepEqual(indexed.lines, scanned.lines);
+  assert.equal(indexed.events, scanned.events);
+});
+
+test('a report in or beside a cell of 3,000 events looks at the events of its minutes, whichever rule asks', () => {
+  // Outside OVSICORI's region and every other regional agency's that the cases below name.
+  const [lat, lon] = [15.1, -88.1];
+  const map = new CountingMap();
+  for (let i = 0; i < 3000; i++) {
+    const time = NOW - 3 * DAY + i * 57_600;
+    const { node } = new Resolver(new Map(), prio, cfg, NOW, { merge: false }).ingest(
+      obs('geofon', `g${i}`, { eventTimeMs: time, lat: lat + ((i * 7919) % 100) / 2000, lon: lon + ((i * 104_729) % 100) / 2000, mag: 2 + (i % 10) / 10 }),
+      iso(NOW),
+    );
+    map.set(node.feedId, node);
+  }
+  const beside = { lat: lat + 0.3, lon, mag: 6.1, eventTimeMs: NOW - 2 * DAY + 20_000 };
+  const inside = { lat: lat + 0.02, lon: lon + 0.02, mag: 2.1, eventTimeMs: NOW - 2 * DAY + 25_000 };
+  const later = (raw: RawObs, over: Partial<RawObs>): RawObs => ({ ...raw, ...over });
+  const cases: [name: string, seed: RawObs | null, report: RawObs][] = [
+    ['a small report in the cell', null, obs('afad', '1', inside)],
+    ['a large one beside it', null, obs('usgs', 'us1', beside)],
+    ['a source that re-locates a quake under a new id', null, obs('csn', '100', beside)],
+    ['a source outside its own region', null, obs('ovsicori', '1450001', { ...beside, status: 'reviewed' })],
+    ['a network that is not minted beside another event', null, obs('aec', 'ak1', { ...beside, mag: 2 })],
+    ['a revision of a large one', obs('usgs', 'us2', beside), obs('usgs', 'us2', { ...beside, mag: 6.3 })],
+    ['a revision of a regional agency\'s large one outside its region', obs('ign', 'es1', beside), obs('ign', 'es1', { ...beside, mag: 6.3 })],
+    ['a revision of a source outside its own region', obs('ovsicori', '1450002', { ...beside, status: 'reviewed' }), obs('ovsicori', '1450002', { ...beside, status: 'reviewed', mag: 6.3 })],
+    ['a revision of a source that re-locates quakes', obs('csn', '200', beside), obs('csn', '200', { ...beside, mag: 6.3 })],
+  ];
+  for (const [name, seed, report] of cases) {
+    const own = new CountingMap(map);
+    if (seed) live(own).ingest(seed, iso(NOW));
+    const r = live(own);
+    own.looks = 0;
+    const { changed, withheld } = r.ingest(report, iso(NOW));
+    assert.ok(changed || withheld, `${name}: taken`);
+    assert.ok(own.looks > 0 && own.looks <= 100, `${name}: ${own.looks} looks at the event map`);
+  }
+
+  // EMSC's row of an event it no longer belongs to: a copy of another agency's solution, and a row moved to another quake.
+  for (const [name, fields] of [['a copy', { auth: 'AFAD' }], ['a moved row', {}]] as const) {
+    const own = new CountingMap(map);
+    const first = live(own);
+    const { node } = first.ingest(obs('usgs', 'us3', beside), iso(NOW));
+    assert.equal(first.ingest(obs('emsc', 'e3', { ...beside, fields }), iso(NOW)).node, node, `setup: ${name} joins`);
+    const row = node.provenance.find((x) => x.provider === 'emsc')!;
+    row.eventTimeMs += 200_000;
+    const r = live(own);
+    own.looks = 0;
+    r.ingest(later(obs('emsc', 'e3', { ...beside, fields }), { eventTimeMs: row.eventTimeMs }), iso(NOW));
+    assert.ok(own.looks > 0 && own.looks <= 100, `${name}: ${own.looks} looks at the event map`);
+  }
 });

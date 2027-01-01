@@ -70,6 +70,7 @@ forward with the same names, plus:
 | `summaries` | v1 entries plus `bytes` and `sha256` of the file |
 | `partitions[]` | v1 entries plus `sha256`; `frozen: true` means the bytes never change again (a day is frozen once it is older than the 10 days the 5-minute run can still revise, delete or add to — see *Late publications*) |
 | `tiles` | the offline region bundle `{version, url, sizeBytes, sha256}` (from `region-tiles/regions-db.json`), or `null` |
+| `area_history` | the index of the per-country earthquake history `{commit, index_sha256, index_bytes}` (`stats/index.json` of `TheShelterApp/region-tiles` at `commit`; see *Area history*); absent when no good index has been read (since 2027-01) |
 | `changes` | the day's change log `{path, sha256, size, firstSeq, lastSeq, urls[]}`, or `null` when the day has none yet; `truncated: true` when the published copy ends before the log does (see *Run logs*) |
 | `stats` | the statistics index `{path, url, bytes, sha256, format}`, or `null` when the run published none (see *Statistics*); the index lists every statistics file's `sha256`, so this one signature covers all of them |
 
@@ -91,6 +92,32 @@ try the next origin. Signing is done by the `derive` workflow after the data com
 helpers: [`@theshelter/signing`](https://www.npmjs.com/package/@theshelter/signing)
 (`openBytes` + `decodeJsonPayload`), or CryptoKit `Curve25519.Signing.PublicKey` on Apple
 platforms. Schema: `schema/manifest-v2.schema.json`.
+
+#### Area history
+
+[`TheShelterApp/region-tiles`](https://github.com/TheShelterApp/region-tiles#readme) publishes an earthquake history per
+country, `stats/adm0/<ISO3>.json`, and a `stats/index.json` whose `files` is `{"<ISO3>": {"sha256", "bytes"}}` for every
+one of them. `area_history` signs that index, so a country file from any mirror can be checked:
+
+1. Take `area_history` from a verified v2 manifest. When it is absent there is nothing to check a file against.
+2. Get `stats/index.json` at `commit`, for example
+   `https://cdn.jsdelivr.net/gh/TheShelterApp/region-tiles@<commit>/stats/index.json`. Its bytes must have the length
+   `index_bytes` and the sha256 `index_sha256`.
+3. Get `stats/adm0/<ISO3>.json` at the same `commit` and check it against `files.<ISO3>`. A country without an entry has
+   no file.
+
+`commit` is always the full sha of the commit `main` was at when its index was read, never a branch: a mirror may serve a
+branch's files from different months. `commit` can change while `index_sha256` does not (another part of region-tiles
+changed): files already checked against that index stay good.
+
+The pointer is kept on the `data` branch (`knowledge/index/area_history.json`: `{asked_at, ok, pointer}`;
+`src/area-history.ts`). Of the runs every 5 minutes only the first one 6 hours after the last answer asks region-tiles
+again, or an hour after an attempt that failed: one GitHub API request for the commit of `main`, and one
+raw.githubusercontent.com request for the index (33 kB) when that commit is new. That is 4 API requests and at most 4 raw
+requests a day, and at most 24 of each while every attempt fails. So a new index reaches the manifest within about 6 hours.
+Each request has 10 seconds. An attempt that fails, or an index that is over 256 KiB, does not parse, has no `files` map
+or has a malformed entry in it, leaves a warning in the run and the last good pointer in the manifest; it never stops the
+run.
 
 ### `GET /v1/{threshold}_{window}.geojson` — rolling summaries
 

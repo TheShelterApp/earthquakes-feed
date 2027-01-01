@@ -17,7 +17,7 @@ import type { ManifestPartition } from './partitions.js';
 /**
  * v2 manifest: the v1 catalog carried forward, plus everything a client needs to fetch the
  * same bytes from any origin and prove they are ours — origin templates pinned to the data
- * commit, a sha256 per partition and per summary, the tiles bundle pointer, the status URL —
+ * commit, a sha256 per partition and per summary, the tiles bundle and area-history pointers, the status URL —
  * canonicalized (RFC 8785) and wrapped in an Ed25519 envelope {payload, sig, kid}. v1 stays
  * byte-for-byte as it was until every shipped build reads v2.
  *
@@ -58,6 +58,15 @@ export interface TilesPointer {
   url: string;
   sizeBytes: number;
   sha256: string;
+}
+
+/** The signed pointer to region-tiles' area-history index (src/area-history.ts): `stats/index.json` at `commit`, whose
+ *  `files` names the sha256 and size of every country file of that commit. */
+export interface AreaHistoryPointer {
+  /** Full git sha, never a branch. */
+  commit: string;
+  index_sha256: string;
+  index_bytes: number;
 }
 
 export interface OriginTemplate {
@@ -108,6 +117,8 @@ export interface ManifestV2 {
   /** The current UTC day's append-only change-log (SD-E3), tailed with Range; null before the first change. */
   changes: ChangesRef | null;
   tiles: TilesPointer | null;
+  /** Left out while no good index has been read (an older reader ignores the key). */
+  area_history?: AreaHistoryPointer;
   archives: unknown[];
   /** The statistics index, or null when this run published none (derive_publish off or shadow, or dropped). */
   stats: StatsRef | null;
@@ -121,6 +132,7 @@ export interface BuildInput {
   dataCommit: string;
   read: ArtifactReader;
   tiles?: TilesPointer | null;
+  areaHistory?: AreaHistoryPointer | null;
   /** The R2 custom-domain base (e.g. https://data-staging.theshelter.app/) — the preferred origin. */
   r2PublicBase?: string;
   /** The current day's change-log bytes + its key (v1/changes/<day>.ndjson), when one exists. */
@@ -257,6 +269,7 @@ export function buildManifestV2(input: BuildInput): ManifestV2 {
     partitions,
     changes: input.changes ? changesRef(input.changes) : null,
     tiles: input.tiles ?? null,
+    ...(input.areaHistory ? { area_history: input.areaHistory } : {}),
     archives: v1.archives,
     stats,
   };

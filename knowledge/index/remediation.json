@@ -4067,14 +4067,14 @@
       "provider": "usgs",
       "day": "2026-12-13",
       "tag": "remediation-2026",
-      "asset": "raw-usgs-2026-12-13.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-13.ndjson.gz",
-      "sha256": "9d4556d08f2e4661bf8617272f8bf344b1dd58591778a106740711fa9a54a35e",
-      "bytes": 41661,
+      "asset": "raw-usgs-2026-12-13.g2.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/raw-usgs-2026-12-13.g2.ndjson.gz",
+      "sha256": "e84997091824294258f626907471289d46736588bcfa12040cc6e234e90459ce",
+      "bytes": 41782,
       "rows": 396,
       "requests": 4,
       "partial": false,
-      "fetched_at": "2027-01-01T13:13:58.049Z",
+      "fetched_at": "2027-01-02T11:46:53.697Z",
       "reason": "late_usgs"
     },
     {
@@ -22882,12 +22882,12 @@
     },
     {
       "day": "2026-12-13",
-      "edition": 1,
+      "edition": 2,
       "tag": "remediation-2026",
-      "asset": "events-2026-12-13.e1.ndjson.gz",
-      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-13.e1.ndjson.gz",
-      "sha256": "1f8763915beaf62c98984d0596fc7628bf39b43c16f77075d01778ecb8058643",
-      "bytes": 330405,
+      "asset": "events-2026-12-13.e2.ndjson.gz",
+      "url": "https://github.com/TheShelterApp/earthquakes-feed/releases/download/remediation-2026/events-2026-12-13.e2.ndjson.gz",
+      "sha256": "4bf6d213fddd40531085193838e6faea003e9227118ca5ff8ee48fe8bcc92341",
+      "bytes": 331744,
       "built_on": {
         "tag": "data",
         "asset": "events/2026/12/13.ndjson",
@@ -22895,7 +22895,7 @@
         "blob": "672061670af3e5656160411d01d1286a8d722f0d"
       },
       "built_from": [
-        "raw-usgs-2026-12-13.ndjson.gz"
+        "raw-usgs-2026-12-13.g2.ndjson.gz"
       ],
       "reason": "late_usgs",
       "context": {
@@ -22924,8 +22924,8 @@
         "live_before": 1035,
         "live_after": 1037,
         "rows": 396,
-        "changed": 5,
-        "unchanged": 391,
+        "changed": 18,
+        "unchanged": 378,
         "screened": 0,
         "new_events": 2,
         "retired": 0,
@@ -22937,7 +22937,7 @@
         "provider_rows": {
           "usgs": {
             "before": 424,
-            "after": 428
+            "after": 438
           }
         },
         "remerge": {
@@ -22945,7 +22945,10 @@
           "from_edition": 0
         }
       },
-      "built_at": "2027-01-01T13:13:58.049Z"
+      "built_at": "2027-01-02T11:46:53.697Z",
+      "superseded": [
+        "events-2026-12-13.e1.ndjson.gz"
+      ]
     },
     {
       "day": "2026-12-15",

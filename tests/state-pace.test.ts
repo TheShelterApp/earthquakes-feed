@@ -31,8 +31,8 @@ const CEILINGS = (() => {
   return { CLASS_A_PER_DAY: value('CLASS_A_PER_DAY'), CLASS_B_PER_DAY: value('CLASS_B_PER_DAY'), BYTES_WRITTEN_PER_DAY: value('BYTES_WRITTEN_PER_DAY'), STORED_BYTES_MAX: value('STORED_BYTES_MAX') };
 })();
 
-const budgetWith = (written: number): StateBudget => ({
-  day: '2027-01-05',
+const budgetWith = (written: number, day = '2027-01-05'): StateBudget => ({
+  day,
   used: { class_a: 0, class_b: 0, bytes_written: written, requests: 0, refused: 0 },
   stored_bytes: 0,
   stored_seeded_at: null,
@@ -57,6 +57,16 @@ test('paceOf: without a count of the bytes written no run waits', () => {
   for (const budget of [null, undefined, {}, { used: {} }, { used: { bytes_written: Number.NaN } }]) {
     const pace = paceOf(budget as StateBudget | null, MIDNIGHT);
     assert.deepEqual([pace.hold, pace.written], [false, null], JSON.stringify(budget));
+  }
+});
+
+test('paceOf: a ledger that counts another UTC day than the runner holds no run', () => {
+  const full = 500 * MiB;
+  assert.equal(paceOf(budgetWith(full), MIDNIGHT).hold, true);
+  // The runner just past 00:00 on the next day, or just before it on the day before, beside the ledger of the 5th.
+  for (const at of [MIDNIGHT + DAY, MIDNIGHT - 1]) {
+    const pace = paceOf(budgetWith(full), at);
+    assert.deepEqual([pace.hold, pace.written, pace.otherDay], [false, null, '2027-01-05'], String(at));
   }
 });
 
@@ -121,7 +131,7 @@ test('December 2026 replayed run by run: no run would have waited', () => {
   for (const [date, runs] of Object.entries(days)) {
     let written = 0;
     for (const [second, bytes] of runs) {
-      assert.equal(paceOf(budgetWith(written), Date.parse(`${date}T00:00:00Z`) + second * 1_000).hold, false, `${date} at ${second} s with ${written} written`);
+      assert.equal(paceOf(budgetWith(written, date), Date.parse(`${date}T00:00:00Z`) + second * 1_000).hold, false, `${date} at ${second} s with ${written} written`);
       written += bytes;
     }
     most = Math.max(most, written);
@@ -155,18 +165,18 @@ test('hydrate --pace: over the line the step writes hold=true; under it, without
   const log = console.log;
   console.log = (l: string) => void lines.push(String(l));
 
-  const run = async (name: string, args: string[] = ['--pace'], backend = 'worker') => {
+  const run = async (name: string, args: string[] = ['--pace'], backend = 'worker', more: NodeJS.ProcessEnv = {}) => {
     const output = join(root, `${name}.output`);
     writeFileSync(output, '');
     lines.length = 0;
     const markers = join(root, name);
     const code = await main(['hydrate', ...args], {
       DATA_DIR: data, FEED_STATE_BACKEND: backend, FEED_STATE_URL: 'https://state.invalid', FEED_STATE_MARKER_DIR: markers, GITHUB_OUTPUT: output,
-      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid/req', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid/req', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token', ...more,
     });
-    const marker = JSON.parse(readFileSync(join(markers, 'hydrate.json'), 'utf8')) as { ok: boolean; summary: string };
+    const marker = JSON.parse(readFileSync(join(markers, 'hydrate.json'), 'utf8')) as { ok: boolean; summary: string; pace?: unknown };
     assert.deepEqual([code, marker.ok], [0, true], name);
-    return { output: readFileSync(output, 'utf8'), summary: marker.summary, log: lines.join('\n') };
+    return { output: readFileSync(output, 'utf8'), summary: marker.summary, pace: marker.pace, log: lines.join('\n') };
   };
   const counted = (written: number) => () => new Response(JSON.stringify(budgetWith(written)));
   try {
@@ -174,6 +184,7 @@ test('hydrate --pace: over the line the step writes hold=true; under it, without
     const under = await run('under');
     assert.equal(under.output, '');
     assert.match(under.summary, /; written today 100\.0 MB, line 167\.8 MB$/);
+    assert.deepEqual(under.pace, { hold: false });
     assert.doesNotMatch(under.log, /State write pace/);
 
     answer = counted(160 * MiB);
@@ -181,6 +192,23 @@ test('hydrate --pace: over the line the step writes hold=true; under it, without
     assert.equal(over.output, 'hold=true\n');
     assert.match(over.summary, /written today 167\.8 MB, line 167\.8 MB: the run waits$/);
     assert.match(over.log, /::warning title=State write pace::written today 167\.8 MB, line 167\.8 MB: this run ingests nothing/);
+    // The marker carries the wait, and since when once a status.json names the last run that ingested.
+    const wait = { hold: true, written: 160 * MiB, line: 160 * MiB };
+    assert.deepEqual(over.pace, wait);
+    writeFileSync(dataPaths(data).status, '{"generated":"2027-01-05T09:35:12.000Z","head_seq":7}\n');
+    assert.deepEqual((await run('since')).pace, { ...wait, since: '2027-01-05T09:35:12.000Z' });
+
+    // A dispatched recovery is not held, so its marker says no wait.
+    const recovery = await run('recovery', ['--pace'], 'worker', { FEED_RECOVER: 'tmd:1' });
+    assert.deepEqual([recovery.output, recovery.pace], ['', { hold: false }]);
+    assert.match(recovery.summary, /line 167\.8 MB: a dispatched recovery is not held$/);
+    assert.deepEqual((await run('blank', ['--pace'], 'worker', { FEED_RECOVER: '  ' })).pace, { ...wait, since: '2027-01-05T09:35:12.000Z' });
+
+    // A ledger that counts another day than the runner's holds nothing.
+    answer = () => new Response(JSON.stringify(budgetWith(500 * MiB, '2027-01-04')));
+    const other = await run('other-day');
+    assert.deepEqual([other.output, other.pace], ['', { hold: false }]);
+    assert.match(other.summary, /write pace not applied \(the store counts 2027-01-04, not the runner's UTC day\)$/);
 
     // A Worker that answers without the counters, and a read that fails.
     for (const [name, response] of [
@@ -191,6 +219,7 @@ test('hydrate --pace: over the line the step writes hold=true; under it, without
       const r = await run(name);
       assert.equal(r.output, '', name);
       assert.match(r.summary, /write pace not applied/, name);
+      assert.deepEqual(r.pace, { hold: false }, name);
       assert.match(r.log, /::notice title=State write pace::not applied, the run goes on/, name);
     }
 
@@ -202,7 +231,7 @@ test('hydrate --pace: over the line the step writes hold=true; under it, without
     answer = counted(500e6);
     reads = 0;
     const plain = await run('plain', []);
-    assert.deepEqual([reads, plain.output, /write pace/.test(plain.summary)], [0, '', false]);
+    assert.deepEqual([reads, plain.output, /write pace/.test(plain.summary), plain.pace], [0, '', false, undefined]);
   } finally {
     console.log = log;
     globalThis.fetch = fetchBefore;
@@ -215,6 +244,8 @@ test('aggregate.yml: only its first hydrate asks for the pace, and the Aggregate
   assert.match(aggregate, /^        id: state-hydrate$/m);
   assert.match(aggregate, /^        run: npx --no-install tsx src\/event-map-store\.ts hydrate --pace$/m);
   assert.match(aggregate, /^          FEED_STATE_HOLD: \$\{\{ steps\.state-hydrate\.outputs\.hold \}\}$/m);
+  // The pace check reads the recover input the Aggregate step reads.
+  assert.match(aggregate, /^          FEED_RECOVER: \$\{\{ inputs\.recover \}\}\n        run: npx --no-install tsx src\/event-map-store\.ts hydrate --pace$/m);
   const others = ['../.github/actions/derive-publish/action.yml', ...readdirSync(here('../.github/workflows')).filter((f) => f !== 'aggregate.yml').map((f) => `../.github/workflows/${f}`)];
   for (const file of others) assert.doesNotMatch(readFileSync(here(file), 'utf8'), /hydrate[^\n]*--pace/, file);
 });

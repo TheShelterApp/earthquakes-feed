@@ -427,7 +427,9 @@ the UTC day from 64 MiB at 00:00 to 256 MiB at 24:00 (`src/config.ts` `STATE_WRI
 count too. The client applies it (`src/state-pace.ts`) with one more budget read a run (about 290 Worker requests a
 day); the Worker and its ceilings are unchanged. From 2026-12-02 to
 12-31 a day's uploads were 101 MB on average and 191 MB at most, under the line in every run. `feed:state-budget` is P2,
-member `pace`, over 192 MiB written in a day.
+member `pace`, over 192 MiB written in a day, and also, at any count, when the newest aggregate run waited: its
+`hydrate.json` marker carries `pace` (`hold`, and for a wait `written`, `line` and, as `since`, the start of the last run
+that ingested). The next run that ingests clears that.
 
 **A waiting run.** The `State hydrate` step succeeds with a warning "State write pace", its summary ending `written
 today X MB, line Y MB: the run waits`. The Aggregate step says it is waiting and loads, fetches and writes nothing:
@@ -437,7 +439,8 @@ wait; `/v1/status.json` keeps the `generated` and `head_seq` of the last run tha
 so the feed goes on at a lower rate. A run dispatched with a `recover` input is not held. A source that lists only its
 newest items (SSN: about half a day) can lose items over a long wait, and `recover` reads back TMD's events only.
 
-A budget that cannot be read holds no run (a notice "State write pace: not applied"): the Worker's ceilings remain.
+A budget that cannot be read holds no run (a notice "State write pace: not applied"), and neither does one whose `day`
+is not the runner's UTC day (around 00:00 the count is another day's): the Worker's ceilings remain.
 
 **Finding the cause.** Each run's `State persist` summary (also the `persist.json` marker in its `state-shadow`
 artifact) names the days it uploaded and their bytes; the observation log on `data`

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { constants as zlibConstants, gunzipSync, zstdCompressSync } from 'node:zlib';
-import { annotate } from './actions-log.js';
+import { markdownText } from '../scripts/lib/findings.mjs';
+import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
 import { REPO } from './config.js';
 import { gzipDay, parseGeneration, type Generation } from './event-map-store.js';
 import { ghApiJson, ghRetry } from './gh.js';
@@ -48,6 +49,8 @@ import { BATCH_CONCURRENCY, StateStoreError, backendFromEnv, casKey, getBlobs, i
  *
  * Restore check: the assets of the newest day a run sealed are downloaded again, and the state of the day's middle
  * commit is put together from them and the day's state-backup (restoreBlobs, what scripts/state-restore.ts --at does).
+ * A day whose check fails stays in the marker (`restore_failed`) until its check passes: each run checks one of them
+ * again beside the day it sealed, and `restore_check` shows a failed one for as long as there is any.
  *
  * Budget: a day is about 550 Class B operations and 50 Worker requests. Before each day the store's own counters are
  * read, and no day starts above VERSIONS_BUDGET_SHARE of a daily ceiling or VERSIONS_REQUESTS_STOP requests.
@@ -486,7 +489,10 @@ export interface VersionsMarker {
   missing_blobs: number;
   missing: Record<string, number>;
   strays: { gc_run: number; named: number; archived: number; missing: number; left: number } | null;
+  /** The first of `restore_failed`, else the newest check made: what feed:state-versions and GC read. */
   restore_check: RestoreCheck | null;
+  /** Every day whose check failed and has not passed since, the next one to be checked first. */
+  restore_failed: RestoreCheck[];
   /** Releases known to be published. */
   published: string[];
   publish_failed: { tag: string; error: string }[];
@@ -519,8 +525,12 @@ export function parseVersionsMarker(m: object): VersionsMarker {
   if ((days.at(-1) ?? null) !== v.through) throw new Error(`its index ends at ${days.at(-1) ?? 'no day'}, through is ${v.through}`);
   const missing: Record<string, number> = {};
   for (const [d, n] of Object.entries(isObject(v.missing) ? v.missing : {})) if (isDay(d) && isCount(n)) missing[d] = n;
-  const c = v.restore_check;
-  const check = isObject(c) && isDay(c.day) && typeof c.commit === 'string' && COMMIT_RE.test(c.commit) && typeof c.ok === 'boolean' ? (c as RestoreCheck) : null;
+  const asCheck = (c: unknown): RestoreCheck | null =>
+    isObject(c) && isDay(c.day) && typeof c.commit === 'string' && COMMIT_RE.test(c.commit) && typeof c.ok === 'boolean' ? (c as unknown as RestoreCheck) : null;
+  const check = asCheck(v.restore_check);
+  const failing = (Array.isArray(v.restore_failed) ? v.restore_failed : []).map(asCheck).filter((c): c is RestoreCheck => c != null && !c.ok);
+  // A marker from before `restore_failed` names its failed day in restore_check alone.
+  if (check && !check.ok && !failing.some((f) => f.day === check.day)) failing.unshift(check);
   return {
     ok: v.ok === true,
     at: typeof v.at === 'string' ? v.at : '',
@@ -533,6 +543,7 @@ export function parseVersionsMarker(m: object): VersionsMarker {
     missing,
     strays: null,
     restore_check: check,
+    restore_failed: failing,
     published: Array.isArray(v.published) ? v.published.filter((t): t is string => typeof t === 'string' && TAG_RE.test(t)) : [],
     publish_failed: [],
     failed: null,
@@ -613,8 +624,9 @@ export function blobsFromManifest(src: ArchiveSource, { tag, manifest }: FoundMa
 
 /**
  * The blobs `want` of a state of UTC day `day`, from the Releases alone: first the day's own backup (state-D, the state
- * at its 00:00), then the versions, from the day after (a commit pushed late) back RESTORE_LOOKBACK_DAYS. `missing` are
- * those found only as gone from the store when their day was copied; any other blob that is in none of them throws.
+ * at its 00:00), then the versions, from the day after (a commit pushed late) back RESTORE_LOOKBACK_DAYS. A backup or a
+ * day's versions that cannot be read are passed over. `missing` are those found only as gone from the store when their
+ * day was copied; any other blob that is in none of them throws.
  */
 export function restoreBlobs(src: ArchiveSource, want: ReadonlySet<string>, day: string, manifestsOf: ManifestsOf, log: (l: string) => void = () => {}): { blobs: Map<string, Buffer>; missing: string[] } {
   const blobs = new Map<string, Buffer>();
@@ -623,12 +635,18 @@ export function restoreBlobs(src: ArchiveSource, want: ReadonlySet<string>, day:
   const left = (): Set<string> => new Set([...want].filter((b) => !blobs.has(b)));
   const daily = dayAssets(src.assets(releaseTag(day)) ?? [], day).complete;
   if (daily) {
-    const members = readTar(decompressBackup(src.download(releaseTag(day), daily.name)));
-    for (const b of want) {
-      const m = members.get(casKey(b));
-      if (m && sha256Hex(m) === b) blobs.set(b, m);
+    try {
+      const members = readTar(decompressBackup(src.download(releaseTag(day), daily.name)));
+      for (const b of want) {
+        const m = members.get(casKey(b));
+        if (m && sha256Hex(m) === b) blobs.set(b, m);
+      }
+      log(`${blobs.size} of ${want.size} blob(s) from ${releaseTag(day)}/${daily.name}`);
+    } catch (e) {
+      // The versions may hold all of them.
+      failure = `${releaseTag(day)}/${daily.name} could not be read: ${logSafe(errMsg(e))}`;
+      log(failure);
     }
-    log(`${blobs.size} of ${want.size} blob(s) from ${releaseTag(day)}/${daily.name}`);
   }
   for (let d = addDays(day, 1), n = 0; n <= RESTORE_LOOKBACK_DAYS + 1 && blobs.size < want.size; d = addDays(d, -1), n++) {
     for (const found of manifestsOf(d)) {
@@ -641,7 +659,7 @@ export function restoreBlobs(src: ArchiveSource, want: ReadonlySet<string>, day:
       } catch (e) {
         // Another build of the day, or another day, may hold them too.
         failure ??= errMsg(e);
-        log(`the versions of ${d} could not be read: ${errMsg(e)}`);
+        log(`the versions of ${d} could not be read: ${logSafe(errMsg(e))}`);
       }
     }
   }
@@ -652,11 +670,11 @@ export function restoreBlobs(src: ArchiveSource, want: ReadonlySet<string>, day:
 }
 
 /** Put the state of a commit together from the Releases (restoreBlobs) and check every day of its generation. */
-export function checkRestore(src: ArchiveSource, at: { day: string; commit: string; text: string }, manifestsOf: ManifestsOf): RestoreCheck {
+export function checkRestore(src: ArchiveSource, at: { day: string; commit: string; text: string }, manifestsOf: ManifestsOf, log?: (l: string) => void): RestoreCheck {
   const res: RestoreCheck = { day: at.day, commit: at.commit, ok: false, blobs: 0, missing: 0 };
   try {
     const entries = Object.entries(parseGeneration(at.text).days);
-    const r = restoreBlobs(src, new Set(entries.map(([, e]) => e.blob)), at.day, manifestsOf);
+    const r = restoreBlobs(src, new Set(entries.map(([, e]) => e.blob)), at.day, manifestsOf, log);
     for (const [day, e] of entries) {
       const gz = r.blobs.get(e.blob);
       if (!gz) continue;
@@ -666,7 +684,7 @@ export function checkRestore(src: ArchiveSource, at: { day: string; commit: stri
     res.missing = r.missing.length;
     res.ok = true;
   } catch (e) {
-    res.error = errMsg(e).slice(0, 500);
+    res.error = logSafe(errMsg(e));
   }
   return res;
 }
@@ -851,6 +869,7 @@ export async function runVersions(io: VersionsIo, backend: StateBackend, opts: R
     missing: { ...prior?.missing },
     strays: null,
     restore_check: prior?.restore_check ?? null,
+    restore_failed: [...(prior?.restore_failed ?? [])],
     published: [...(prior?.published ?? [])],
     publish_failed: [],
     failed: null,
@@ -866,7 +885,7 @@ export async function runVersions(io: VersionsIo, backend: StateBackend, opts: R
     opts.onMarker?.(structuredClone(m));
   };
   const fail = (what: string, e: unknown): void => {
-    m.failed = `${what}: ${errMsg(e)}`.slice(0, 500);
+    m.failed = logSafe(`${what}: ${errMsg(e)}`);
     log(annotate('error', m.failed, 'State versions'));
   };
   const stop = async (): Promise<string | null> => {
@@ -951,22 +970,32 @@ export async function runVersions(io: VersionsIo, backend: StateBackend, opts: R
     }
   }
 
-  // The restore check: the newest day this run sealed, or again the one whose check failed last time.
+  // The restore check: the newest day this run sealed, and one of the days whose check has not passed (restore_failed).
+  const checked = (at: { day: string; commit: string; text: string }): RestoreCheck => {
+    const r = checkRestore(io, at, indexedManifests(io, m.index), log);
+    log(r.ok ? `state versions: the state of ${r.commit.slice(0, 12)} (${r.day}) restored from the Releases, ${r.blobs} blob(s)${r.missing ? `, ${r.missing} recorded as missing` : ''}` : annotate('error', `the state of ${r.commit} (${r.day}) could not be restored from the Releases: ${r.error}`, 'State versions'));
+    return r;
+  };
+  let newest: RestoreCheck | null = null;
   try {
-    const again = !middle && m.restore_check && !m.restore_check.ok ? m.restore_check : null;
-    if (again) {
-      const text = await io.fileAt(again.commit, GENERATION_PATH);
-      if (text) middle = { day: again.day, commit: again.commit, text: text.toString('utf8') };
-    }
-    if (middle) {
-      const r = checkRestore(io, middle, indexedManifests(io, m.index));
-      m.restore_check = r;
-      log(r.ok ? `state versions: the state of ${r.commit.slice(0, 12)} (${r.day}) restored from the Releases, ${r.blobs} blob(s)${r.missing ? `, ${r.missing} recorded as missing` : ''}` : annotate('error', `the state of ${r.commit} (${r.day}) could not be restored from the Releases: ${r.error}`, 'State versions'));
-      if (!r.ok) m.failed ??= `restore check of ${r.day}: ${r.error}`.slice(0, 500);
-    }
+    if (middle) newest = checked(middle);
   } catch (e) {
     fail('restore check', e);
   }
+  const due = m.restore_failed[0];
+  let again: RestoreCheck | null = null;
+  try {
+    const text = due ? await io.fileAt(due.commit, GENERATION_PATH) : null;
+    if (due && text) again = checked({ day: due.day, commit: due.commit, text: text.toString('utf8') });
+  } catch (e) {
+    fail('restore check', e);
+  }
+  // A day that has not passed goes to the back, so the next run checks another first.
+  if (due) m.restore_failed = [...m.restore_failed.slice(1), ...(again?.ok ? [] : [again ?? due])];
+  if (newest && !newest.ok) m.restore_failed.push(newest);
+  const open = m.restore_failed[0];
+  m.restore_check = open ?? newest ?? again ?? m.restore_check;
+  if (open) m.failed ??= logSafe(`restore check of ${open.day}: ${open.error}`);
 
   // Publish each period that is over and sealed to its end (best effort; the next run tries again).
   for (const tag of [...new Set(Object.values(m.index).map((e) => e.tag))].sort()) {
@@ -979,7 +1008,7 @@ export async function runVersions(io: VersionsIo, backend: StateBackend, opts: R
       }
       if (draft !== null) m.published.push(tag);
     } catch (e) {
-      const error = errMsg(e).slice(0, 300);
+      const error = logSafe(errMsg(e), 300);
       m.publish_failed.push({ tag, error });
       log(annotate('warning', `${tag} could not be published (it stays a draft; the next run tries again): ${error}`, 'State versions'));
     }
@@ -1054,12 +1083,33 @@ export function githubVersionsIo(token: string, repo: string = REPO, fetchImpl: 
       const dir = mkdtempSync(join(tmpdir(), 'state-versions-asset-'));
       try {
         const file = join(dir, 'asset');
-        ghRetry(['release', 'download', tag, '-R', repo, '-p', asset, '-O', file]);
+        // gh does not write over a file: what a failed attempt left is removed before the next one.
+        ghRetry(['release', 'download', tag, '-R', repo, '-p', asset, '-O', file], 5, () => rmSync(file, { force: true }));
         return readFileSync(file);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     },
+  };
+}
+
+/** The marker file, written under a temporary name and renamed over the one before: a run cut short in the middle of a
+ *  write leaves the last whole marker for the upload. */
+export function writeVersionsMarker(dir: string, marker: VersionsMarker): void {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, VERSIONS_MARKER.file);
+  writeFileSync(`${file}.tmp`, `${JSON.stringify(marker, null, 1)}\n`);
+  renameSync(`${file}.tmp`, file);
+}
+
+/** A run's summary as the log's line and as the job summary's markdown, what failed as one bounded line in each. */
+export function versionsSummary(m: VersionsMarker, peakGb: number): { line: string; markdown: string } {
+  const text = (failed: string): string =>
+    `sealed ${m.sealed.length} day(s)${m.sealed.length ? ` (${m.sealed[0]} … ${m.sealed.at(-1)})` : ''}; through ${m.through ?? 'none'}, ${m.pending_days} day(s) pending` +
+    `${m.missing_blobs ? `; ${m.missing_blobs} version(s) MISSING from the store` : ''}${failed ? `; FAILED ${failed}` : ''}; peak memory ${peakGb.toFixed(1)} GB`;
+  return {
+    line: logSafe(`state versions: ${text(m.failed ? logSafe(m.failed) : '')}`, LOG_LINE_CHARS),
+    markdown: `### State versions\n\n${text(m.failed ? markdownText(logSafe(m.failed)) : '')}\n`,
   };
 }
 
@@ -1094,16 +1144,12 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
       runId: env.GITHUB_RUN_ID ?? null,
       log: (l) => console.log(l),
       onMarker: (marker) => {
-        if (!out) return;
-        mkdirSync(out, { recursive: true });
-        writeFileSync(join(out, VERSIONS_MARKER.file), `${JSON.stringify(marker, null, 1)}\n`);
+        if (out) writeVersionsMarker(out, marker);
       },
     });
-    const summary =
-      `sealed ${m.sealed.length} day(s)${m.sealed.length ? ` (${m.sealed[0]} … ${m.sealed.at(-1)})` : ''}; through ${m.through ?? 'none'}, ${m.pending_days} day(s) pending` +
-      `${m.missing_blobs ? `; ${m.missing_blobs} version(s) MISSING from the store` : ''}${m.failed ? `; FAILED ${m.failed}` : ''}; peak memory ${(process.resourceUsage().maxRSS / 1e6).toFixed(1)} GB`;
-    console.log(`state versions: ${summary}`);
-    if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `### State versions\n\n${summary}\n`, { flag: 'a' });
+    const summary = versionsSummary(m, process.resourceUsage().maxRSS / 1e6);
+    console.log(summary.line);
+    if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, summary.markdown, { flag: 'a' });
     return m.failed ? 1 : 0;
   } finally {
     rmSync(workDir, { recursive: true, force: true });

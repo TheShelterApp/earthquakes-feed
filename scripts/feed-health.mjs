@@ -853,12 +853,28 @@ export function budgetShares(json) {
   return out.length ? out.sort((a, b) => b.share - a.share) : null;
 }
 
+/**
+ * The wait for the write pace the newest aggregate run reported: the hydrate marker's `pace` (`hydrate --pace`, so no
+ * derive.yml run's) of the newest state-shadow marker younger than feed:state-shadow's holdMs that has one. Null when
+ * that run did not wait, or no such marker has the field (one from before it).
+ */
+export function paceWait(read, nowMs) {
+  if (!read || !read.ok) return null;
+  const { holdMs } = RULES['feed:state-shadow'].limits;
+  const paced = read.markers.filter((m) => isNum(m.createdAtMs) && nowMs - m.createdAtMs < holdMs && isObject(m.steps?.hydrate?.pace));
+  if (!paced.length) return null;
+  const newest = paced.reduce((a, b) => (b.createdAtMs > a.createdAtMs ? b : a));
+  const pace = newest.steps.hydrate.pace;
+  return pace.hold === true ? { createdAtMs: newest.createdAtMs, runId: newest.runId, written: pace.written, line: pace.line, since: pace.since } : null;
+}
+
 /** feed:state-budget: any ceiling over `share` (0.6, the background lane's line) or this Worker's requests over
- *  requestsPerDay, or today's bytes_written over writtenBytes (the feed's write pace): P2; the stored bytes over
+ *  requestsPerDay, or today's bytes_written over writtenBytes (the feed's write pace) or a newest aggregate run that
+ *  waited for that pace (`shadow`: the state-shadow markers, paceWait): P2; the stored bytes over
  *  storedP1Share (they do not start again at 00:00 UTC), any refusal on the critical lane today, or any reflog
  *  collision (a ref swapped onto a reflog slot already taken: the client failed that run, kind integrity): P1.
- *  Unreadable: unjudged. */
-export function evaluateStateBudget(read) {
+ *  Unreadable: unjudged, and so is a budget with nothing to report while the markers are. */
+export function evaluateStateBudget(read, shadow = null, nowMs = Date.now()) {
   const { share, storedP1Share, requestsPerDay, writtenBytes, dayBytes } = RULES['feed:state-budget'].limits;
   if (!read || !read.ok) return { findings: [], unjudged: ['feed:state-budget'], notes: [`state budget: ${read ? oneLine(read.message, 200) : 'not read'}`] };
   const shares = budgetShares(read.json);
@@ -873,10 +889,19 @@ export function evaluateStateBudget(read) {
   const collisions = isNum(used.reflog_collisions) ? used.reflog_collisions : 0;
   const busy = requests > requestsPerDay;
   const paced = isNum(used.bytes_written) && used.bytes_written > writtenBytes;
-  if (!over.length && !busy && !paced && critical === 0 && collisions === 0) return { findings: [], unjudged: [], notes };
+  const wait = paceWait(shadow, nowMs);
+  if (!over.length && !busy && !paced && !wait && critical === 0 && collisions === 0) {
+    // Whether a run waits is in the markers alone: unread, they resolve nothing.
+    if (shadow && !shadow.ok) return { findings: [], unjudged: ['feed:state-budget'], notes };
+    return { findings: [], unjudged: [], notes };
+  }
   const parts = [];
   const mib = (n) => `${Math.round(n / 2 ** 20)} MiB`;
-  if (paced) parts.push(`the feed's runs wait, or will soon wait, for the state store's write pace: ${mib(used.bytes_written)} written today (line ${mib(writtenBytes)}; the day's allowance is ${mib(dayBytes)})`);
+  if (wait) {
+    const counts = isNum(wait.written) && isNum(wait.line) ? `: ${mib(wait.written)} written, line ${mib(wait.line)}` : '';
+    const since = typeof wait.since === 'string' ? `, and no run has ingested since ${oneLine(wait.since, 30)}` : '';
+    parts.push(`the newest aggregate run (run ${wait.runId ?? '?'}, ${utcText(wait.createdAtMs)}) waited for the state store's write pace${counts}: it ingested nothing${since}`);
+  } else if (paced) parts.push(`the feed's runs wait, or will soon wait, for the state store's write pace: ${mib(used.bytes_written)} written today (line ${mib(writtenBytes)}; the day's allowance is ${mib(dayBytes)})`);
   if (over.length) parts.push(`the state store is at ${over.map(fmt).join(', ')} of its daily free-tier ceilings (line ${Math.round(share * 100)} %, where background jobs are refused)`);
   if (full) parts.push(`the stored bytes are over ${Math.round(storedP1Share * 100)} % and only GC lowers them (feed:state-gc): at 95 % the feed's own uploads are refused and the feed stops`);
   if (busy) parts.push(`the state Worker served ${requests} requests today (line ${requestsPerDay}; the account's 100,000 Workers requests a day are shared with the platform)`);
@@ -886,7 +911,7 @@ export function evaluateStateBudget(read) {
   return {
     findings: [makeFinding('feed:state-budget', {
       severity: critical > 0 || collisions > 0 || full ? 'P1' : 'P2',
-      members: [...(paced ? ['pace'] : []), ...over.map((x) => x.key), ...(busy ? ['requests'] : []), ...(critical > 0 ? ['critical'] : []), ...(collisions > 0 ? ['reflog'] : [])],
+      members: [...(paced || wait ? ['pace'] : []), ...over.map((x) => x.key), ...(busy ? ['requests'] : []), ...(critical > 0 ? ['critical'] : []), ...(collisions > 0 ? ['reflog'] : [])],
       text: `${parts.join('; ')}${spend ? ': at a ceiling the store refuses until 00:00 UTC; see what spends them' : ''} (state/README.md)`,
     })],
     unjudged: [],
@@ -1179,7 +1204,7 @@ export function evaluateFeed(inputs) {
     add(evaluateStateEdgeBlock(state, nowMs));
   }
   if (inputs.stateBudget) {
-    add(evaluateStateBudget(inputs.stateBudget));
+    add(evaluateStateBudget(inputs.stateBudget, inputs.stateShadow ?? null, nowMs));
     // A blocked read is feed:state-edge-block's to report: the Worker was never asked.
     if (!inputs.stateBudget.ok && !inputs.stateBudget.skipped && !inputs.stateBudget.edgeBlock) {
       findings.push(makeFinding('watcher', {
@@ -1208,7 +1233,9 @@ export function evaluateFeed(inputs) {
       if (r && !r.ok) failed.push([member, what, r.message]);
     }
     const ghKeys = new Set(['feed:repo-size', 'feed:size', 'feed:writer-queue', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth', tokenKey('api')]);
-    const frozen = [...new Set(unjudged)].filter((k) => ghKeys.has(k) || k.startsWith('walks:') || (k === 'feed:state-shadow' && inputs.stateShadow && !inputs.stateShadow.ok));
+    // Unread state-shadow markers freeze feed:state-shadow, and feed:state-budget when the budget itself was read.
+    const shadowUnread = inputs.stateShadow && !inputs.stateShadow.ok;
+    const frozen = [...new Set(unjudged)].filter((k) => ghKeys.has(k) || k.startsWith('walks:') || (shadowUnread && (k === 'feed:state-shadow' || (k === 'feed:state-budget' && inputs.stateBudget?.ok))));
     if (failed.length > 0) findings.push(githubWatcher(failed, frozen));
   }
 

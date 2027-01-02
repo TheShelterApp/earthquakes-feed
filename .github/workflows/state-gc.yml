@@ -86,8 +86,8 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
-    # About 70 GitHub reads (a commit and a generation per midnight), at most 120 manifests, and two GC calls per 1,000
-    # objects.
+    # About 70 GitHub reads (a commit and a generation per midnight), at most 120 manifests of days (not counting those
+    # of the stray archives an unverified candidate may need), and two GC calls per 1,000 objects.
     timeout-minutes: 20
     permissions:
       contents: read

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -21,6 +21,7 @@ import {
   budgetStop,
   compressVersions,
   generationsOf,
+  githubVersionsIo,
   listedManifests,
   membersAt,
   nextAssetName,
@@ -37,7 +38,9 @@ import {
   straysOfGcMarker,
   verifyPart,
   versionsOf,
+  versionsSummary,
   versionsTag,
+  writeVersionsMarker,
   type RunVersionsOptions,
   type VersionsIo,
   type VersionsManifest,
@@ -654,6 +657,167 @@ test('versions run: a restore check that fails is in the marker, fails the run, 
   asset.bytes = Buffer.concat([asset.bytes.subarray(-1), asset.bytes.subarray(0, -1)]);
   const again = await w.run('2026-12-02T06:31:00Z', carried(m));
   assert.deepEqual([again.ok, again.sealed, again.restore_check], [true, [], { day: '2026-12-01', commit: w.commits[0]!.oid, ok: true, blobs: 1, missing: 0 }]);
+});
+
+/** A Release asset's bytes turned by one, its digest left as it was: the next turn back repairs it. */
+const turn = (w: World, day: string, back = false): void => {
+  const a = w.releases.get(versionsTag(day))!.assets.get(`versions-${day}.p1.tar.zst`)!;
+  a.bytes = back ? Buffer.concat([a.bytes.subarray(-1), a.bytes.subarray(0, -1)]) : Buffer.concat([a.bytes.subarray(1), a.bytes.subarray(0, 1)]);
+};
+
+test('versions run: a day whose restore check failed is checked again until it passes, one such day a run, and newer days that pass clear nothing', async () => {
+  const w = new World();
+  let checks: string[] = [];
+  const log = (l: string): void => {
+    const day = /state of [0-9a-f]+ \((\d{4}-\d{2}-\d{2})\) (restored|could not be restored)/.exec(l);
+    if (day) checks.push(`${day[1]} ${day[2] === 'restored' ? 'ok' : 'failed'}`);
+  };
+  const run = async (now: string, previous?: VersionsMarker): Promise<VersionsMarker> => {
+    checks = [];
+    return w.run(now, previous ? carried(previous) : undefined, { log });
+  };
+  const state = (m: VersionsMarker): unknown => [m.ok, m.restore_check!.day, m.restore_check!.ok, m.restore_failed.map((f) => f.day)];
+  // Each day rewrites the one event day, so its own archive alone holds its state.
+  await w.commit('2026-12-01T10:00:00Z', { '2026-12-01': 'a' });
+  const first = await run('2026-12-02T00:31:00Z');
+  assert.deepEqual([first.restore_check!.ok, first.restore_failed], [true, []]);
+  turn(w, '2026-12-01');
+  await w.commit('2026-12-02T10:00:00Z', { '2026-12-01': 'b' });
+  await w.commit('2026-12-03T10:00:00Z', { '2026-12-01': 'c' });
+  // A marker on record with a failed day 1.
+  const failedFirst: VersionsMarker = { ...first, restore_check: { ...first.restore_check!, ok: false, error: 'no' } };
+  // A marker from before restore_failed names its failed day in restore_check alone.
+  const { restore_failed: _, ...older } = failedFirst;
+  assert.deepEqual(parseVersionsMarker(JSON.parse(JSON.stringify(older)) as object).restore_failed.map((f) => f.day), ['2026-12-01']);
+  // Day 2 is sealed and its archive then turns unreadable too: both days stay.
+  const upload = w.io.upload;
+  w.io.upload = (tag, file) => {
+    upload(tag, file);
+    if (basename(file) === 'versions-2026-12-02.manifest.json') turn(w, '2026-12-02');
+  };
+  const two = await run('2026-12-03T00:31:00Z', older as VersionsMarker);
+  assert.deepEqual(checks, ['2026-12-02 failed', '2026-12-01 failed']);
+  assert.deepEqual(state(two), [false, '2026-12-01', false, ['2026-12-01', '2026-12-02']]);
+  // Day 3 passes: neither of the two is forgotten, and one of them is checked beside it.
+  const three = await run('2026-12-04T00:31:00Z', two);
+  assert.deepEqual(checks, ['2026-12-03 ok', '2026-12-01 failed']);
+  assert.deepEqual(state(three), [false, '2026-12-02', false, ['2026-12-02', '2026-12-01']]);
+  assert.match(three.failed!, /^restore check of 2026-12-02: /);
+  turn(w, '2026-12-02', true);
+  const four = await run('2026-12-04T06:31:00Z', three);
+  assert.deepEqual(checks, ['2026-12-02 ok'], 'no new day: the one earlier day');
+  assert.deepEqual(state(four), [false, '2026-12-01', false, ['2026-12-01']]);
+  turn(w, '2026-12-01', true);
+  const five = await run('2026-12-04T09:00:00Z', four);
+  assert.deepEqual(state(five), [true, '2026-12-01', true, []]);
+  assert.equal(five.failed, null);
+});
+
+test('restore: a daily backup that cannot be read is passed over for the versions, and a member is taken only when it gives its address', async () => {
+  const w = new World();
+  await w.commit('2026-12-01T09:00:00Z', { '2026-11-30': 'old', '2026-12-01': 'a' });
+  const end = await w.commit('2026-12-02T10:00:00Z', { '2026-12-02': 'b' });
+  w.daily('2026-12-02');
+  await w.run('2026-12-03T00:31:00Z');
+  const restored = async (): Promise<string> => {
+    const lines: string[] = [];
+    assert.equal(stateOf(w, await membersAt(w.io, { commit: end }, (l) => lines.push(l))).commit, end);
+    return lines.join('\n');
+  };
+  assert.match(await restored(), /^data commit .*\n2 of 3 blob\(s\) from state-2026-12\/state-2026-12-02\.tar\.zst\n/);
+  // A member whose bytes are another blob's is not taken for the blob its name says.
+  const held = { [casKey(version('old').blob)]: version('a').gz, [casKey(version('a').blob)]: version('a').gz };
+  w.asset('state-2026-12', 'state-2026-12-02.tar.zst', compressBackup(writeTar(new Map(Object.entries(held)))));
+  assert.match(await restored(), /\n1 of 3 blob\(s\) from state-2026-12\/.*\n1 blob\(s\) from the versions of 2026-12-02\n1 blob\(s\) from the versions of 2026-12-01/);
+  // An archive that does not unpack, and one GitHub does not give: all of it from the versions.
+  w.asset('state-2026-12', 'state-2026-12-02.tar.zst', Buffer.from('not an archive'));
+  assert.match(await restored(), /\nstate-2026-12\/state-2026-12-02\.tar\.zst could not be read: .*\n1 blob\(s\) from the versions of 2026-12-02\n2 blob\(s\) from the versions of 2026-12-01/);
+  const download = w.io.download;
+  w.io.download = (tag, name) => {
+    if (tag === 'state-2026-12') throw new Error('HTTP 502');
+    return download(tag, name);
+  };
+  assert.match(await restored(), /could not be read: HTTP 502/);
+  // With no versions either, the failure says why the backup gave nothing.
+  w.releases.delete(versionsTag('2026-12-01'));
+  await assert.rejects(membersAt(w.io, { commit: end }), /3 of 3 blob\(s\) could not be read from any Release.*; state-2026-12\/state-2026-12-02\.tar\.zst could not be read: HTTP 502/);
+});
+
+test('versions marker file: written under another name and renamed, never written over in place', async () => {
+  const w = new World();
+  await w.commit('2026-12-01T10:00:00Z', { '2026-12-01': 'a' });
+  const m = await w.run('2026-12-02T00:31:00Z');
+  const dir = join(tmp('marker'), 'out');
+  const file = join(dir, VERSIONS_MARKER.file);
+  writeVersionsMarker(dir, { ...m, through: null });
+  // A second name for the file as it is: a write in place would change it too.
+  const before = join(dir, 'before');
+  linkSync(file, before);
+  writeVersionsMarker(dir, m);
+  assert.equal((JSON.parse(readFileSync(file, 'utf8')) as VersionsMarker).through, '2026-12-01');
+  assert.equal((JSON.parse(readFileSync(before, 'utf8')) as VersionsMarker).through, null);
+  assert.deepEqual(readdirSync(dir).sort(), ['before', VERSIONS_MARKER.file]);
+});
+
+test('versions download: a retried gh release download starts without the file the failed attempt left', () => {
+  const dir = tmp('gh');
+  // gh as it behaves: the first attempt is cut with half the file written, and none writes over a file.
+  writeFileSync(
+    join(dir, 'gh'),
+    `#!/bin/sh
+for a; do out="$a"; done
+if [ -e "$out" ]; then echo "$out already exists (use --clobber to overwrite file)" >&2; exit 1; fi
+if [ ! -e "${dir}/tried" ]; then : > "${dir}/tried"; printf half > "$out"; echo "read tcp: connection reset by peer" >&2; exit 1; fi
+printf whole > "$out"
+`,
+  );
+  chmodSync(join(dir, 'gh'), 0o755);
+  const path = process.env.PATH;
+  const error = console.error;
+  // The stand-in only: no other gh is on this path.
+  process.env.PATH = `${dir}:/usr/bin:/bin`;
+  console.error = () => {};
+  try {
+    assert.equal(githubVersionsIo('t', 'o/r').download('state-2026-12', 'x.tar.zst').toString(), 'whole');
+  } finally {
+    process.env.PATH = path;
+    console.error = error;
+  }
+});
+
+test('versions marker and summary: what failed is one bounded line, with no workflow command and no markdown of its own', async () => {
+  const text = `gh failed\n::error::x ##[group]y @someone <img> [z](https://example.com)\r\n${'long '.repeat(400)}`;
+  const oneLine = (s: string, max: number): void => {
+    assert.ok(s.length <= max, `${s.length}`);
+    assert.doesNotMatch(s, /[\r\n]|##\[/);
+  };
+  const w = new World();
+  for (let i = 0; i < 10; i++) await w.commit(`${dayOf('2026-12-01', i)}T10:00:00Z`, { [dayOf('2026-12-01', i)]: `d${i}` });
+  const download = w.io.download;
+  w.io.download = (tag, name) => {
+    if (name.endsWith('.tar.zst')) throw new Error(text);
+    return download(tag, name);
+  };
+  w.io.publish = () => {
+    throw new Error(text);
+  };
+  const m = await w.run('2026-12-11T00:31:00Z');
+  oneLine(m.restore_check!.error!, 500);
+  oneLine(m.failed!, 500);
+  assert.equal(m.publish_failed.length, 1);
+  oneLine(m.publish_failed[0]!.error, 300);
+  w.io.commitBefore = async () => {
+    throw new Error(text);
+  };
+  const stopped = await w.run('2026-12-12T00:31:00Z', carried(m));
+  assert.match(stopped.failed!, /^2026-12-11: gh failed /);
+  oneLine(stopped.failed!, 500);
+  const summary = versionsSummary({ ...stopped, failed: text }, 0.25);
+  oneLine(summary.line, 8_000);
+  assert.match(summary.line, /^state versions: sealed 0 day\(s\); through 2026-12-10, 1 day\(s\) pending; FAILED gh failed .*; peak memory 0\.3 GB$/);
+  const [heading, blank, body, end] = summary.markdown.split('\n');
+  assert.deepEqual([heading, blank, end, summary.markdown.split('\n').length], ['### State versions', '', '', 4]);
+  assert.match(body!, /@\u200bsomeone &lt;img&gt; &#91;z&#93;\(https:\u200b\/\/example\.com\)/);
 });
 
 test('a manifest that a restore could not rely on is refused', async () => {

@@ -194,18 +194,32 @@ export function dayAssets(assets: readonly ReleaseAsset[], day: string): { compl
 
 const gh = (args: string[]): string => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** BackupIo over GitHub (gh, GH_TOKEN with contents: write: draft Releases are listed only to writers). */
-export function githubBackupIo(token: string, repo: string = REPO): BackupIo {
+/** Runs `gh` with these arguments and returns its output. */
+export type GhRunner = (args: string[]) => string;
+
+/**
+ * BackupIo over GitHub (gh, GH_TOKEN with contents: write: draft Releases are listed only to writers). A draft is found
+ * only in the list of all Releases (5 pages and some 20 s in January 2027), so every id of a listing is kept: a Release's
+ * id does not change. Only a tag without one is looked up again, as after createDraft.
+ */
+export function githubBackupIo(token: string, repo: string = REPO, run: GhRunner = gh): BackupIo {
   const src = githubSources(token, repo);
+  const ids = new Map<string, string>();
   const releaseId = (tag: string): string | null => {
-    const id = gh(['api', '--paginate', `repos/${repo}/releases?per_page=100`, '--jq', `.[] | select(.tag_name == "${tag}") | .id`]).trim().split('\n')[0];
-    return id || null;
+    if (!ids.has(tag)) {
+      for (const line of run(['api', '--paginate', `repos/${repo}/releases?per_page=100`, '--jq', '.[] | [.tag_name, .id] | @tsv']).split('\n')) {
+        const [name, id] = line.split('\t');
+        // The first of two Releases with one tag, as the list has them.
+        if (name && id && !ids.has(name)) ids.set(name, id);
+      }
+    }
+    return ids.get(tag) ?? null;
   };
   return {
     commitBefore: (iso) => src.commitBefore(iso),
     async fileAt(ref, path) {
       try {
-        return Buffer.from(gh(['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${repo}/contents/${path}?ref=${ref}`]), 'utf8');
+        return Buffer.from(run(['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${repo}/contents/${path}?ref=${ref}`]), 'utf8');
       } catch (e) {
         if (/HTTP 404|Not Found/i.test(String((e as { stderr?: string }).stderr ?? ''))) return null;
         throw e;
@@ -214,7 +228,7 @@ export function githubBackupIo(token: string, repo: string = REPO): BackupIo {
     assets(tag) {
       const id = releaseId(tag);
       if (!id) return null;
-      const out = gh(['api', '--paginate', `repos/${repo}/releases/${id}/assets?per_page=100`, '--jq', '.[] | [.name, .size, .state, (.digest // "")] | @tsv']);
+      const out = run(['api', '--paginate', `repos/${repo}/releases/${id}/assets?per_page=100`, '--jq', '.[] | [.name, .size, .state, (.digest // "")] | @tsv']);
       return out
         .split('\n')
         .filter(Boolean)
@@ -224,19 +238,20 @@ export function githubBackupIo(token: string, repo: string = REPO): BackupIo {
         });
     },
     createDraft(tag, notes = `Daily states of the earthquakes-feed state store (storage phase 3): state-YYYY-MM-DD.tar.zst holds the generation at the last data commit before 00:00 UTC of that day, its cursors and every blob it names. Format and restore: APIs.md, Repository size.`) {
-      gh(['release', 'create', tag, '-R', repo, '--draft', '--latest=false', '--title', tag, '--notes', notes]);
+      ids.delete(tag);
+      run(['release', 'create', tag, '-R', repo, '--draft', '--latest=false', '--title', tag, '--notes', notes]);
     },
     upload(tag, file) {
       // No --clobber, ever: an existing name makes the upload fail.
-      gh(['release', 'upload', tag, file, '-R', repo]);
+      run(['release', 'upload', tag, file, '-R', repo]);
     },
     isDraft(tag) {
       const id = releaseId(tag);
       if (!id) return null;
-      return gh(['api', `repos/${repo}/releases/${id}`, '--jq', '.draft']).trim() === 'true';
+      return run(['api', `repos/${repo}/releases/${id}`, '--jq', '.draft']).trim() === 'true';
     },
     publish(tag) {
-      gh(['release', 'edit', tag, '-R', repo, '--draft=false', '--latest=false']);
+      run(['release', 'edit', tag, '-R', repo, '--draft=false', '--latest=false']);
     },
   };
 }

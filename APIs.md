@@ -2220,7 +2220,7 @@ re-track (`--retrack`) (below, *Rehearsed*).
   if it queued behind the writer group, time to push midnight's last commit before the day's archive, which is never
   replaced.
 - `state-backup.yml`'s second step (`src/state-versions.ts`) copies every version between the midnights: each blob that
-  a data commit's generation named and no daily backup holds.
+  a data commit's generation newly named, whether a daily backup holds it too or not.
   - *A day's versions* are the blobs its generations newly name, each once, with the commit and the time that named it.
     The generations come from GitHub's GraphQL history of `knowledge/index/generation.json` (50 commits a page, smaller
     pages when GitHub does not answer one; each document is checked against its git object id). A day goes from the
@@ -2266,10 +2266,18 @@ give it back.
   requests a day, which the platform's API shares.
 - Operations: about 1,200 Class B a day in phase 3a (4 sampled blob reads a run), about 14,400 in phase 3b (46 a run;
   batching does not change it, a blob is one GET), and 400 Class A.
-- The copies between the midnights read each version once: about 550 Class B and 45–60 Worker requests a day, and 6
-  GraphQL calls (1 point each) of the 1,000 points an hour a workflow's token has. Working through the backlog (24,000
-  versions, 4.3 GB, on 2027-01-01) takes about 4 runs of about 6,200 Class B and 450–600 requests. The Releases are
-  free, as is the runner: the repository is public.
+- The copies between the midnights read each version once: about 550 Class B and 45–60 Worker requests a day. Working
+  through the backlog (24,000 versions, 4.3 GB, on 2027-01-01) takes 4 to 6 runs of at most about 6,200 Class B and
+  450–600 requests. The Releases are free, as is the runner: the repository is public.
+- GitHub's API: every workflow's token draws on the same 1,000 REST requests an hour of the repository, and on 1,000
+  GraphQL points an hour. A day copied between the midnights is 11 REST requests (1 for its last commit; for the archive
+  and for the manifest the assets before, `gh release upload`'s 3, the assets after), 5 more for each further part, and
+  about 8 GraphQL points (6 pages of history, 1 an upload). The list of all Releases, where a draft is found, is 5 more
+  (424 Releases, about 20 s, in January 2027): a run reads it once, and twice more for each Release it creates. With the
+  markers, the restore check and the publishing, the step's ordinary run is about 40 REST requests and 12 points, and
+  one of 12 days of the backlog about 180 and 110. The daily backup before it is about 25 REST requests. So two backlog
+  runs in one hour (the 00:31 dispatch and the 00:41 cron) take about 400 of the 1,000 and leave the rest to health and
+  the writers' gates, which fail closed without an answer.
 - Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
   platform shares (about 0.4 GB).
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,

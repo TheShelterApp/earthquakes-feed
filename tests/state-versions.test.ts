@@ -8,7 +8,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { emptyGeneration, gzipDay, parseGeneration, serializeGeneration, type Generation } from '../src/event-map-store.js';
-import { backupMembers, compressBackup, decompressBackup, readTar, verifyBackup, writeTar, type ReleaseAsset } from '../src/state-backup.js';
+import { backupMembers, compressBackup, decompressBackup, githubBackupIo, readTar, verifyBackup, writeTar, type GhRunner, type ReleaseAsset } from '../src/state-backup.js';
 import { GENERATION_PATH, readMarkerWithGh, type MarkerRead } from '../src/state-gc.js';
 import { FsBackend, StateStoreError, casKey, sha256Hex, type StateBackend, type StateBudget } from '../src/state-store.js';
 import {
@@ -175,6 +175,12 @@ class World {
 }
 /** A marker as the next run reads it: through JSON, from its artifact. */
 const carried = (m: VersionsMarker): MarkerRead<VersionsMarker> => ({ status: 'found', marker: parseVersionsMarker(JSON.parse(JSON.stringify(m)) as object), runId: 7 });
+/** A restored state's commit and event days, once every blob is the one the feed wrote, byte for byte. */
+const stateOf = (w: World, members: Map<string, Buffer>): { commit: string; days: string[] } => {
+  const { generation, commit } = verifyBackup(members);
+  for (const e of Object.values(generation.days)) assert.ok(members.get(casKey(e.blob))!.equals(w.blobs.get(e.blob)!));
+  return { commit, days: Object.keys(generation.days) };
+};
 const dayOf = (from: string, n: number): string => new Date(Date.parse(`${from}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);
 
 test('versions of a day: every blob a generation newly names, once, with the commit and time that named it', async () => {
@@ -268,6 +274,8 @@ test('versions day boundaries: a day starts at the commit the previous manifest 
   assert.deepEqual(m2.prev, { day: '2026-12-01', manifest_sha256: first.index['2026-12-01']!.sha256 });
   assert.deepEqual([m2.from_commit, m2.to_commit, m2.commits], [end, last, 2]);
   assert.deepEqual(m2.blobs.map((r) => [r.commit === late, r.blob]), [[true, version('late').blob], [false, version('c').blob]]);
+  // Its state is restored by its own time, though its version is with the day after.
+  for (const which of [{ commit: late }, { at: parseInstant('2026-12-01T23:59:30Z') }]) assert.deepEqual(stateOf(w, await membersAt(w.io, which)), { commit: late, days: ['2026-12-01'] });
   // A day on which the feed wrote nothing is sealed with no version, and the day after goes on from it.
   const third = await w.run('2026-12-04T00:31:00Z', carried(second));
   assert.deepEqual([third.sealed, w.manifest('2026-12-03').parts, w.manifest('2026-12-03').blobs, w.manifest('2026-12-03').to_commit], [['2026-12-03'], [], [], last]);
@@ -436,6 +444,73 @@ test('versions run: a missing blob is recorded and the day sealed; a failed read
   await assert.rejects(readVersions({ ...counted, batchGet: async () => Promise.reject(new StateStoreError('x', 'auth')) }, new Map([[gone, null]])), /x/);
 });
 
+test('versions run: an archive that does not give a version its address back is not uploaded', async () => {
+  const w = new World();
+  await w.commit('2026-12-01T10:00:00Z', { '2026-12-01': 'a' });
+  await w.commit('2026-12-02T10:00:00Z', { '2026-12-01': 'b', '2026-12-02': 'c' });
+  // The store answers c's bytes for b.
+  const [b, c] = [version('b'), version('c')];
+  const swapped: StateBackend = {
+    label: 'swapped',
+    put: (h, bytes) => w.store.put(h, bytes),
+    batchGet: async (s) => new Map([...(await w.store.batchGet(s))].map(([h, bytes]) => [h, h === b.blob ? c.gz : bytes])),
+    gc: (r) => w.store.gc(r),
+    budget: async () => null,
+  };
+  const m = await w.run('2026-12-03T00:31:00Z', undefined, { backend: swapped });
+  assert.deepEqual([m.ok, m.sealed, m.through, Object.keys(m.index)], [false, ['2026-12-01'], '2026-12-01', ['2026-12-01']]);
+  assert.equal(m.failed, `2026-12-02: versions: member ${casKey(b.blob)} is not blob ${b.blob}`);
+  assert.deepEqual(w.uploads, ['versions-2026-12-01.p1.tar.zst', 'versions-2026-12-01.manifest.json'], 'nothing of the day');
+});
+
+test('versions run over GitHub: the list of all Releases is read once, and again only for a Release that is not in it yet', async () => {
+  const w = new World();
+  for (let i = 0; i < 12; i++) await w.commit(`${dayOf('2026-12-01', i)}T10:00:00Z`, { [dayOf('2026-12-01', i)]: `d${i}` });
+  w.daily('2026-12-09');
+  let calls: string[] = [];
+  // gh as githubBackupIo calls it, over the Releases in memory (the id of a Release is its place in the list).
+  const gh: GhRunner = (args) => {
+    const [cmd, sub, tag] = args as [string, string, string];
+    if (cmd === 'release') {
+      calls.push(sub);
+      if (sub === 'create') w.io.createDraft(tag);
+      else if (sub === 'upload') w.io.upload(tag, args[3]!);
+      else if (sub === 'edit') w.io.publish(tag);
+      else assert.fail(args.join(' '));
+      return '';
+    }
+    const path = args.find((a) => a.startsWith('repos/'))!;
+    const tags = [...w.releases.keys()];
+    if (path === 'repos/o/r/releases?per_page=100') {
+      calls.push('list');
+      return tags.map((t, i) => `${t}\t${i}\n`).join('');
+    }
+    const [, id, assets] = /^repos\/o\/r\/releases\/(\d+)(\/assets\?per_page=100)?$/.exec(path) ?? assert.fail(path);
+    calls.push(assets ? 'assets' : 'get');
+    const held = tags[Number(id)]!;
+    if (!assets) return `${w.io.isDraft(held)}\n`;
+    return w.io.assets(held)!.map((a) => `${a.name}\t${a.size}\t${a.state}\t${a.digest ?? ''}\n`).join('');
+  };
+  const run = async (now: string, previous?: MarkerRead<VersionsMarker>): Promise<{ m: VersionsMarker; count: (what: string) => number }> => {
+    calls = [];
+    // One process, one githubBackupIo.
+    const { assets, createDraft, upload, isDraft, publish } = githubBackupIo('t', 'o/r', gh);
+    const m = await runVersions({ ...w.io, assets, createDraft, upload, isDraft, publish }, w.store, { now: () => Date.parse(now), workDir: w.work, previous: previous ?? { status: 'none' }, firstDay: '2026-12-01' });
+    assert.deepEqual([m.ok, m.failed], [true, null]);
+    const made = calls;
+    return { m, count: (what) => made.filter((c) => c === what).length };
+  };
+  // Three days into a Release that is not there yet: looked for, and found once it is created.
+  const first = await run('2026-12-04T00:31:00Z');
+  assert.deepEqual([first.m.sealed.length, first.count('create'), first.count('list')], [3, 1, 2]);
+  // Six more days, and the restore check on the daily copies: one list for all of it, the assets before and after every upload.
+  const second = await run('2026-12-10T00:31:00Z', carried(first.m));
+  assert.deepEqual([second.m.sealed.length, second.m.restore_check!.day, second.count('upload'), second.count('assets'), second.count('list')], [6, '2026-12-09', 12, 2 * 12 + 1, 1]);
+  // Over the end of a period: the next Release is looked for and created, and the finished one published.
+  const third = await run('2026-12-13T00:31:00Z', carried(second.m));
+  assert.deepEqual([third.m.sealed.length, third.count('create'), third.m.published, third.count('list')], [3, 1, ['state-versions-2026-12-a'], 3]);
+});
+
 test('versions marker: only a scheduled or dispatched state-backup.yml run on main counts; unreadable is never none', async () => {
   const w = new World();
   await w.commit('2026-12-01T10:00:00Z', { '2026-12-01': 'a' });
@@ -547,23 +622,18 @@ test('restore --at: the state of a minute, every blob byte for byte; the run che
   const m = await w.run('2026-12-03T00:31:00Z');
   const middle = w.commits[6 + 3]!;
   assert.deepEqual(m.restore_check, { day: '2026-12-02', commit: middle.oid, ok: true, blobs: 3, missing: 0 });
-  const stateOf = (members: Map<string, Buffer>): { commit: string; days: string[] } => {
-    const { generation, commit } = verifyBackup(members);
-    for (const e of Object.values(generation.days)) assert.ok(members.get(casKey(e.blob))!.equals(w.blobs.get(e.blob)!));
-    return { commit, days: Object.keys(generation.days) };
-  };
   const lines: string[] = [];
   const at = await membersAt(w.io, { at: parseInstant('2026-12-02T10:03Z') }, (l) => lines.push(l));
-  assert.deepEqual(stateOf(at), { commit: middle.oid, days: ['2026-11-30', '2026-12-01', '2026-12-02'] });
+  assert.deepEqual(stateOf(w, at), { commit: middle.oid, days: ['2026-11-30', '2026-12-01', '2026-12-02'] });
   assert.equal(at.get('head.json')!.toString(), '{"seq":1}\n', 'with the commit\'s cursors, as a daily backup has them');
   assert.match(lines.join('\n'), /1 of 3 blob\(s\) from state-2026-12\/state-2026-12-02\.tar\.zst\n2 blob\(s\) from the versions of 2026-12-02/);
   // Every commit of both days, with the daily backup and without it.
   for (const daily of [true, false]) {
     if (!daily) w.releases.delete('state-2026-12');
-    for (const c of w.commits) assert.equal(stateOf(await membersAt(w.io, { commit: c.oid })).commit, c.oid);
+    for (const c of w.commits) assert.equal(stateOf(w, await membersAt(w.io, { commit: c.oid })).commit, c.oid);
   }
   // A time between two commits is the earlier one's state; before the first there is none; today is not copied yet.
-  assert.equal(stateOf(await membersAt(w.io, { at: parseInstant('2026-12-02T10:02:59Z') })).commit, w.commits[6 + 2]!.oid);
+  assert.equal(stateOf(w, await membersAt(w.io, { at: parseInstant('2026-12-02T10:02:59Z') })).commit, w.commits[6 + 2]!.oid);
   await assert.rejects(membersAt(w.io, { at: '2026-12-01T08:59:59Z' }), /no data commit with a knowledge\/index\/generation\.json at or before/);
   const today = await w.commit('2026-12-03T00:05:00Z', { '2026-12-03': 'today' });
   await assert.rejects(membersAt(w.io, { commit: today }), /1 of 4 blob\(s\) could not be read from any Release \(a day's versions are copied once it is over\)/);

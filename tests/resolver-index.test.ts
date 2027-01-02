@@ -5,7 +5,7 @@ import { LIVE_RESOLVER_OPTIONS } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { LogBuffer } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import { type AliasMap, CellIndex, type FoldedInto, ReviewedTwins, type TimeRange } from '../src/resolver-index.js';
+import { AliasMap, CellIndex, type FoldedInto, ReviewedTwins, type TimeRange } from '../src/resolver-index.js';
 import type { EventNode, ProvenanceRow, RawObs } from '../src/types.js';
 
 // The Resolver's reverse indexes (src/resolver-index.ts): after any run of changes they equal what a scan of the maps
@@ -213,6 +213,32 @@ test('a superseded event that a report brings back leaves the events its survivo
   assertIndexes(r, 'brought back');
 });
 
+test('a row that moved to a fold\'s survivor and is revised there is the one its twins are judged by', () => {
+  const map = new Map<string, EventNode>();
+  const r = live(map);
+  const quake = { lat: 9.5, lon: -84, mag: 2.5 };
+  const automatic = (eventTimeMs: number): RawObs => obs('ovsicori', '1450000', { ...quake, eventTimeMs });
+  const first = r.ingest(automatic(T0), iso(NOW)).node;
+  const second = r.ingest(obs('geofon', 'g1', { ...quake, eventTimeMs: T0 + 90_000 }), iso(NOW)).node;
+  assert.equal(r.ingest(obs('emsc', 'e1', { ...quake, eventTimeMs: T0 + 90_000 }), iso(NOW)).node, second);
+  assert.notEqual(first, second, 'setup: two events');
+  // Built before the fold, so that the fold has to keep it up to date.
+  assert.deepEqual(inner(r).reviewedTwins().pairs(), []);
+  // The source takes its row to the second event's time, and the first event, the earlier one in the map, folds into it.
+  const moved = r.ingest(automatic(T0 + 91_000), iso(NOW));
+  assert.deepEqual(moved.merges.map((m) => [m.loser, m.survivor]), [[first, second]]);
+  assertIndexes(r, 'after the fold');
+  // The reviewed solution under a new id, 8 s later: too far to be a twin.
+  const reviewed = r.ingest(obs('ovsicori', '1450001', { ...quake, status: 'reviewed', eventTimeMs: T0 + 99_000 }), iso(NOW)).node;
+  assert.notEqual(reviewed, second, 'setup: the reviewed solution stands apart');
+  assertIndexes(r, 'before the revision');
+  assert.equal(inner(r).reviewedTwins().pairs().length, 0);
+  // The automatic row, now the survivor's, comes within 3 s of it.
+  r.ingest(automatic(T0 + 96_000), iso(NOW));
+  assertIndexes(r, 'after the revision');
+  assert.equal(inner(r).reviewedTwins().pairs().length, 2, 'one pair, both ways');
+});
+
 /** An event map that counts the looks at it: scans of all its events, and single events. */
 class CountingMap extends Map<string, EventNode> {
   scans = 0;
@@ -227,7 +253,7 @@ class CountingMap extends Map<string, EventNode> {
   }
 }
 
-test('a fold reads the loser\'s own ids and retired events, not the whole map', () => {
+test('a fold reads the loser\'s own ids and retired events, not the whole map', (t) => {
   const map = new CountingMap();
   const seed = new Resolver(map, prio, cfg, NOW, { merge: false });
   const pairs = 200;
@@ -239,6 +265,8 @@ test('a fold reads the loser\'s own ids and retired events, not the whole map', 
   assert.equal(map.size, 2 * pairs, 'setup: two events a pair');
   const r = live(map);
   map.scans = 0;
+  const keysAsked = t.mock.method(AliasMap.prototype, 'keysOf');
+  const allListed = t.mock.method(AliasMap.prototype, 'entries');
   let folds = 0;
   for (let i = 0; i < pairs; i++) {
     const place = { eventTimeMs: T0 - i * 600_000 + 1000, lat: -60 + (i % 100), lon: -170 + 3 * (i % 110) };
@@ -247,6 +275,8 @@ test('a fold reads the loser\'s own ids and retired events, not the whole map', 
   assert.equal(folds, pairs);
   // The indexes built on first use (ComCat ids, strays, reviewed ids) scan the events a few times in all.
   assert.ok(map.scans <= 5, `${map.scans} scans of the event map for ${folds} folds`);
+  assert.equal(keysAsked.mock.callCount(), pairs, 'the ids of one event a fold');
+  assert.equal(allListed.mock.callCount(), 0, 'no look at every id');
   assertIndexes(r, 'after the folds');
 });
 
@@ -275,6 +305,58 @@ test('a cell gives the events a scan of it gives for any times asked for, in the
     asked += scan.length;
   }
   assert.ok(asked > 10_000, `${asked} events found`);
+});
+
+test('the reviewed twins are those a look at every pair gives, after any change of the events that hold the rows', () => {
+  const next = random(11);
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)]!;
+  const made = (raw: RawObs): EventNode => new Resolver(new Map(), prio, cfg, NOW, { merge: false }).ingest(raw, iso(NOW)).node;
+  const like = made(obs('ovsicori', '1', { lat: 9.5, lon: -84 })).provenance[0]!;
+  // Twelve events over fourteen ids with few times, places and magnitudes, so that rows compete for a partner, tie, and
+  // stand in two events at once.
+  const events = new Map<string, EventNode>();
+  for (let i = 0; i < 12; i++) events.set(`e${i}`, { ...made(obs('usgs', `us${i}`)), feedId: `e${i}`, provenance: [] });
+  const place = new Map([...events.keys()].map((id, i) => [id, i]));
+  const twins = new ReviewedTwins([], { counts: (x) => x.provider === 'ovsicori' && !x.stray, score: pairScore, spanMs: 40_000, placeOf: (id) => place.get(id)! });
+  const solution = () => ({
+    eventTimeMs: T0 + Math.floor(next() * 6) * 3_000 + pick([0, 0, 1_000]), lat: 9.5 + pick([0, 0, 0.1]), lon: -84, mag: pick([2.5, 2.5, 2.7]), status: pick(['automatic', 'reviewed'] as const),
+  });
+  /** The twin of a report, which counts in place of its own stored row. */
+  const twinByScan = (report: RawObs): string | null => {
+    const own = `${report.provider}:${report.providerEventId}`;
+    return twinsOf(new Map<string, ProvenanceRow | RawObs>(reviewedRows(events)).set(own, report)).get(own) ?? null;
+  };
+  const seen = { pairs: 0, reportTwins: 0, changedAnswers: 0 };
+  for (let step = 0; step < 3000; step++) {
+    const node = pick([...events.values()]);
+    const nativeId = String(1_450_000 + Math.floor(next() * 14));
+    const at = node.provenance.findIndex((x) => x.nativeId === nativeId);
+    const what = next();
+    if (what < 0.45) {
+      const row: ProvenanceRow = { ...like, nativeId, ...solution() };
+      if (at < 0) node.provenance.push(row);
+      else node.provenance[at] = row;
+    } else if (what < 0.65 && at >= 0) node.provenance.splice(at, 1);
+    else if (what < 0.8) node.state = node.state === 'live' ? 'superseded' : 'live';
+    else if (what < 0.9 && at >= 0) node.provenance[at] = { ...node.provenance[at]!, stray: true };
+    twins.update(node);
+    const want = twinsOf(reviewedRows(events));
+    assert.deepEqual(new Map(twins.pairs()), want, `step ${step}`);
+    seen.pairs += want.size;
+
+    const report = obs('ovsicori', nativeId, solution());
+    const before = twinByScan(report);
+    assert.equal(twins.twinOfReport(report), before, `step ${step}: a report`);
+    if (before) seen.reportTwins++;
+    // The same report after one more change: the answer is the one for the rows as they are now.
+    const other = pick([...events.values()]);
+    other.state = other.state === 'live' ? 'superseded' : 'live';
+    twins.update(other);
+    const after = twinByScan(report);
+    assert.equal(twins.twinOfReport(report), after, `step ${step}: the report again`);
+    if (after !== before) seen.changedAnswers++;
+  }
+  assert.ok(seen.pairs > 2000 && seen.reportTwins > 500 && seen.changedAnswers > 50, JSON.stringify(seen));
 });
 
 test('the time index changes no choice: whole-cell scans give the same change lines and events', (t) => {

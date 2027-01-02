@@ -159,7 +159,7 @@ function main(): void {
   // fingerprints, so the app's month carpet re-reads only the days that changed (live-month.ts).
   const month = writeLiveMonth(feats, { publicV1, nowMs, headSeq: state.head.seq });
   // EVT-5: per-hour full-fat files for the event detail, over the same days as the Pages day files.
-  const detail = writeDetailHours(published, pagesDays, { publicV1, nowMs });
+  const detail = writeDetailHours(published, pagesDays, { publicV1, nowMs, dataDir: DATA_DIR });
   // Share links (2026-11, APIs.md Share pages): a static page per significant live event of the detail window, under
   // its id and the ids it absorbed, plus the generic share/event/404.html. A failure drops them, never the feed.
   const share = deriveSharePages(published, {

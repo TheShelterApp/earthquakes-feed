@@ -296,6 +296,19 @@
         "type": "object"
       }
     },
+    "providers": {
+      "type": "object",
+      "description": "The networks the feed reads: the active entries of providers/registry.json. Absent on manifests signed before it was added.",
+      "required": [
+        "count"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "changes": {
       "oneOf": [
         {

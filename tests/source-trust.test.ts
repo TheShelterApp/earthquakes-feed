@@ -127,6 +127,18 @@ test('the same row still represents the event inside its agency’s own region',
   assert.deepEqual([idsOf(feed.event), feed.event.chosenProvider, feed.event.mag], ['ga:g1 usgs:us1', 'ga', 4]);
 });
 
+test('the magnitude of a row read over plain http rules out no https source’s', () => {
+  // NOA stands for a source whose stored row was read over plain http; GA's reviewed solution leads IGN's.
+  const feed = new Feed();
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic' }), obs('noa', 'a1', { mag: 2.9 }), obs('ga', 'g1', { mag: 4, status: 'reviewed' })]);
+  assert.equal(idsOf(feed.event), 'ga:g1 ign:n1 noa:a1');
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic', depth: 11 })]);
+  assert.notEqual(feed.event.chosenProvider, 'ga', 'over https it does: more than one unit apart');
+  rowOf(feed.event, 'noa').cleartext = true;
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic', depth: 12 })]);
+  assert.deepEqual([feed.event.chosenProvider, feed.event.mag], ['ga', 4]);
+});
+
 test('a stored event gets the representative the rule gives it without a new report', () => {
   const feed = new Feed({ rules: { ...LIVE_RESOLVER_OPTIONS.rules, sourceTrust: false } });
   feed.run([obs('usgs', 'us1', { status: 'automatic' }), obs('ga', 'g1', { status: 'reviewed' })]);
@@ -474,6 +486,167 @@ test('the mark goes when its event folds with one that holds another agency’s 
   assert.deepEqual(live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort(), [['ga:g1 geofon:f1', 'ga'], ['ingv:i1 usgs:us1', '']]);
   feed.run([{ ...usgs, lat: 38.05 }]);
   assert.deepEqual([idsOf(feed.event), straysOf(feed.event)], ['ga:g1 geofon:f1 ingv:i1 usgs:us1', '']);
+});
+
+/** GFZ's (or `left`'s) and INGV's rows of one quake; `beside`, another agency's event of it, 111 km north; then INGV's row moves to
+ *  `moved`, by default 2 km from that event. No heal has run yet. */
+const PAIR = { lat: 39, lon: 15 };
+function splitPair(o: { left?: string; first?: Partial<RawObs>; beside?: RawObs[]; moved?: Partial<RawObs>; more?: RawObs[] } = {}): Feed {
+  const feed = new Feed();
+  const own = obs('ingv', 'i1', { mag: 3.9, ...o.first });
+  feed.run([obs(o.left ?? 'geofon', 'f1', o.first), own]);
+  for (const raw of o.beside ?? [obs('usgs', 'us1', PAIR)]) feed.run([raw]);
+  if (o.more) feed.run(o.more);
+  feed.run([{ ...own, lat: PAIR.lat + 2 / KM_PER_DEG, ...o.moved }]);
+  assert.equal(feed.last.strayed.length, 1, 'setup: INGV’s row is marked');
+  return feed;
+}
+/** What a heal folds, in a run of its own, as `loser > survivor` by the rows each held, and the events after it. */
+function healed(feed: Feed, maxFolds?: number, options = LIVE_RESOLVER_OPTIONS) {
+  const held = new Map([...feed.map.values()].map((n) => [n.feedId, idsOf(n)]));
+  const { merges, capped } = new Resolver(feed.map, prio, cfg, NOW + 3600_000, options).heal(iso(NOW + 3600_000), maxFolds);
+  return { folds: merges.map((m) => `${held.get(m.loser.feedId)} > ${held.get(m.survivor.feedId)}`), reasons: merges.map((m) => m.reason), capped, events: live(feed.map) };
+}
+
+test('the heal folds two events when a marked row of one lies beside the solution that represents the other', () => {
+  const feed = splitPair();
+  const before = live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort();
+  assert.deepEqual(before, [['geofon:f1 ingv:i1', 'ingv'], ['usgs:us1', '']], 'the revision itself folds nothing');
+  assert.deepEqual(feed.last.foldAround(feed.map.keys(), iso(NOW + 1800_000)).merges, [], 'nor does the pass behind a correction');
+  const { lat, lon, mag } = live(feed.map).find((n) => idsOf(n) === 'usgs:us1')!;
+  assert.deepEqual(healed(feed, undefined, { ...LIVE_RESOLVER_OPTIONS, rules: { ...LIVE_RESOLVER_OPTIONS.rules, sourceTrust: false } }).folds, [], 'aggregate’s rule alone');
+  const { folds, reasons, events } = healed(feed);
+  assert.equal(folds.length, 1);
+  assert.match(reasons[0]!, /^marked row: ingv i1 of efd_\w+ d=2\.0 km dt=0\.0 s from usgs us1 \(events 111\.2 km and 0\.0 s apart\)$/);
+  assert.equal(events.length, 1);
+  const event = events[0]!;
+  assert.deepEqual([idsOf(event), straysOf(event)], ['geofon:f1 ingv:i1 usgs:us1', ''], 'the row now lies beside another agency’s');
+  assert.deepEqual([event.chosenProvider, event.lat, event.lon, event.mag], ['usgs', lat, lon, mag]);
+  assert.deepEqual(healed(feed).folds, [], 'and nothing is left to fold');
+});
+
+test('a marked row folds no events the other limits keep apart', () => {
+  const alaska = { lat: 62, lon: -150 };
+  const turkey = { lat: 39.3, lon: 29 };
+  const km = (n: number): number => 38 + n / KM_PER_DEG;
+  for (const [label, near, far] of [
+    ['300 km between the rows that stand',
+      { beside: [obs('usgs', 'us1', { lat: km(298) })], moved: { lat: km(296) } },
+      { beside: [obs('usgs', 'us1', { lat: km(302) })], moved: { lat: km(300) } }],
+    ['60 s between the rows that stand',
+      { beside: [obs('usgs', 'us1', { ...PAIR, eventTimeMs: AT + 59_000 })], moved: { eventTimeMs: AT + 9_000 } },
+      { beside: [obs('usgs', 'us1', { ...PAIR, eventTimeMs: AT + 61_000 })], moved: { eventTimeMs: AT + 9_000 } }],
+    ['10 s between the marked row and the row it left',
+      { moved: { eventTimeMs: AT + 10_000 } },
+      { moved: { eventTimeMs: AT + 10_001 } }],
+    ['one unit between the magnitudes of the events',
+      { beside: [obs('usgs', 'us1', { ...PAIR, mag: 3 })], moved: { mag: 3.5 } },
+      { beside: [obs('usgs', 'us1', { ...PAIR, mag: 2.9 })], moved: { mag: 3.5 } }],
+    ['one unit between the marked row and the other event',
+      { beside: [obs('usgs', 'us1', { ...PAIR, mag: 4.2 })], moved: { mag: 3.2 } },
+      { beside: [obs('usgs', 'us1', { ...PAIR, mag: 4.2 })], moved: { mag: 3.1 } }],
+    ['0.8 between two reviewed solutions',
+      { first: { status: 'reviewed' }, beside: [obs('usgs', 'us1', { ...PAIR, mag: 3.2, status: 'reviewed' })], moved: { mag: 3.5 } },
+      { first: { status: 'reviewed' }, beside: [obs('usgs', 'us1', { ...PAIR, mag: 3.1, status: 'reviewed' })], moved: { mag: 3.5 } }],
+    ['the distance at which a report joins an event',
+      { moved: { lat: km(111.195 + 9) } },
+      { moved: { lat: km(111.195 + 21) } }],
+    ['another quake of a source of the event',
+      { beside: [obs('usgs', 'us1', PAIR), obs('emsc', 'e1', PAIR)] },
+      { beside: [obs('usgs', 'us1', PAIR), obs('geofon', 'f2', PAIR)] }],
+    ['another quake of the marked row’s source',
+      { beside: [obs('geonet', 'g1', PAIR)] },
+      { beside: [obs('ingv', 'i2', PAIR)] }],
+    ['a swarm cell where the other event lies', {}, { more: swarm(PAIR.lat, PAIR.lon) }],
+    ['a swarm cell where the marked row’s event lies', {}, { more: swarm(38, 15) }],
+    ['AEC’s location rule',
+      { first: { ...alaska, lat: 61 }, beside: [obs('geonet', 'g1', { ...alaska, eventTimeMs: AT + 20_000 })], moved: { lat: 62 } },
+      { first: { ...alaska, lat: 61 }, beside: [obs('aec', 'aka2026x', { ...alaska, eventTimeMs: AT + 20_000 })], moved: { lat: 62 } }],
+    ['an OVSICORI solution outside its region',
+      { beside: [obs('geonet', 'g1', PAIR)] },
+      { beside: [obs('ovsicori', '1450001', PAIR)] }],
+    ['a NOA solution outside its region',
+      { beside: [obs('geonet', 'g1', PAIR)] },
+      { beside: [obs('noa', 'a1', PAIR)] }],
+    ['a NOA solution outside its region beside the place the marked row left', { left: 'geonet' }, { left: 'noa' }],
+    ['a source read over plain http',
+      { first: { ...turkey, lat: 38.3 }, beside: [obs('geonet', 'g1', turkey)], moved: { lat: 39.3 } },
+      { first: { ...turkey, lat: 38.3 }, beside: [obs('koeri', 'k1', turkey)], moved: { lat: 39.3 } }],
+  ] as [string, Parameters<typeof splitPair>[0], Parameters<typeof splitPair>[0]][]) {
+    const marked = (folds: string[]): number => folds.filter((f) => f.includes('ingv:i1')).length;
+    assert.equal(marked(healed(splitPair(near)).folds), 1, `${label}: within`);
+    assert.equal(marked(healed(splitPair(far)).folds), 0, `${label}: beyond`);
+  }
+});
+
+test('the rows that stand decide, not the representatives alone', () => {
+  // EMSC's row of the other event lies 302 km from GFZ's, USGS's 296 km.
+  const other = [obs('usgs', 'us1', { lat: 38 + 296 / KM_PER_DEG }), obs('emsc', 'e1', { lat: 38 + 302 / KM_PER_DEG })];
+  const feed = splitPair({ beside: other, moved: { lat: 38 + 296 / KM_PER_DEG } });
+  assert.deepEqual(live(feed.map).map(idsOf).sort(), ['emsc:e1 usgs:us1', 'geofon:f1 ingv:i1']);
+  assert.deepEqual(healed(feed).folds, []);
+
+  // The marked row's own event: USGS's event lies 290 km from GFZ's row, which represents it, and GA's row stands south of that.
+  for (const [south, folds] of [[5, 1], [45, 0]] as const) {
+    const own = new Feed();
+    own.run([obs('geofon', 'f1', { status: 'reviewed' }), obs('ingv', 'i1', { mag: 3.9 }), obs('ga', 'g1')]);
+    own.run([obs('usgs', 'us1', { lat: 38 + 290 / KM_PER_DEG })]);
+    own.run([obs('ga', 'g1', { lat: 38 - south / KM_PER_DEG })]);
+    own.run([obs('ingv', 'i1', { mag: 3.9, lat: 38 + 290 / KM_PER_DEG })]);
+    assert.deepEqual(live(own.map).map((n) => [idsOf(n), straysOf(n), n.chosenProvider]).sort(), [['ga:g1 geofon:f1 ingv:i1', 'ingv', 'geofon'], ['usgs:us1', '', 'usgs']]);
+    assert.equal(healed(own).folds.length, folds, `${south} km south`);
+  }
+});
+
+test('only a marked row links the two events, not a row that stands in an event that holds one', () => {
+  // GA's row stands 5 km from USGS's event and 40 km from GFZ's, which represents its own; INGV's moved to where nothing stands.
+  const feed = new Feed();
+  feed.run([obs('geofon', 'f1', { mag: 3, status: 'reviewed' }), obs('ingv', 'i1', { mag: 3 }), obs('ga', 'g1', { mag: 3 })]);
+  feed.run([obs('usgs', 'us1', { mag: 3, lat: 38 + 45 / KM_PER_DEG })]);
+  feed.run([obs('ga', 'g1', { mag: 3, lat: 38 + 40 / KM_PER_DEG })]);
+  feed.run([obs('ingv', 'i1', { mag: 3, lon: 15 + 200 / (KM_PER_DEG * Math.cos((38 * Math.PI) / 180)) })]);
+  assert.deepEqual(live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort(), [['ga:g1 geofon:f1 ingv:i1', 'ingv'], ['usgs:us1', '']]);
+  assert.deepEqual(healed(feed).folds, []);
+  // The mark is all that keeps GA's row from it.
+  rowOf(live(feed.map).find((n) => idsOf(n) !== 'usgs:us1')!, 'ga').stray = true;
+  assert.equal(healed(feed).folds.length, 1);
+});
+
+test('a second marked row does not hold the first one: a row that stands must be within 10 s of it', () => {
+  for (const [seconds, folds] of [[9, 1], [15, 0]] as const) {
+    const feed = new Feed();
+    const eventTimeMs = AT + seconds * 1000;
+    feed.run([obs('geofon', 'f1'), obs('ingv', 'i1'), obs('ga', 'g1')]);
+    feed.run([obs('usgs', 'us1', { ...PAIR, eventTimeMs })]);
+    feed.run([obs('ga', 'g1', { lat: 37, eventTimeMs })]);
+    feed.run([obs('ingv', 'i1', { ...PAIR, eventTimeMs })]);
+    assert.deepEqual(live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort(), [['ga:g1 geofon:f1 ingv:i1', 'ga ingv'], ['usgs:us1', '']]);
+    assert.equal(healed(feed).folds.length, folds, `${seconds} s`);
+  }
+});
+
+test('an event folds by a marked row with its best match only, once a run, and the limit of folds counts', () => {
+  // Two quakes of one source beside the marked row: the nearer one's event takes it, the other stays.
+  const two = splitPair({ beside: [obs('usgs', 'us1', PAIR), obs('usgs', 'us2', { ...PAIR, lat: 39.06 })] });
+  assert.deepEqual(healed(two).events.map(idsOf).sort(), ['geofon:f1 ingv:i1 usgs:us1', 'usgs:us2']);
+
+  // A row of each event lies beside the next one: GFZ's event to CENC's, CENC's to ComCat's.
+  const chain = splitPair({ beside: [obs('cenc', 'c1', PAIR), obs('ga', 'g1', PAIR), obs('usgs', 'us1', { lat: 40, lon: 15 })] });
+  chain.run([obs('ga', 'g1', { lat: 40 - 1 / KM_PER_DEG, lon: 15 })]);
+  assert.equal(live(chain.map).length, 3);
+  const first = healed(chain);
+  assert.deepEqual(first.folds.length, 1, first.folds.join(', '));
+  assert.ok(first.folds[0]!.includes('cenc:c1') && first.folds[0]!.includes('usgs:us1'), 'the nearer pair');
+
+  // Two pairs, one fold allowed.
+  const pairs = splitPair();
+  const east = { lon: 30, lat: 38 };
+  pairs.run([obs('geofon', 'f9', east), obs('ingv', 'i9', east), obs('usgs', 'us9', { ...east, lat: 39 })]);
+  pairs.run([obs('ingv', 'i9', { ...east, lat: 39 })]);
+  const limited = healed(pairs, 1);
+  assert.deepEqual([limited.folds.length, limited.capped], [1, true]);
+  const rest = healed(pairs, 1);
+  assert.deepEqual([rest.folds.length, rest.capped, rest.events.length], [1, false, 2]);
 });
 
 test('a source alone in its event, or with EMSC’s copy of its solution only, moves it as before', () => {

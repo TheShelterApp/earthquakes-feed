@@ -95,6 +95,22 @@ test('a plain http row and a marked row do not make an event one that withholds 
   }
 });
 
+test('without the source trust rules every event beside it withholds a late report', () => {
+  const rules = { ...LIVE_RESOLVER_OPTIONS.rules, sourceTrust: false };
+  for (const [label, beside, report] of [
+    ['KOERI alone', obs('koeri', 'k1'), late()],
+    ['GeoNet far outside its region', obs('geonet', 'g1'), late()],
+    ['EMSC without a magnitude, M7.1', obs('emsc', 'e1', { mag: null }), late({ mag: 7.1 })],
+  ] as const) {
+    const outcome = (options: typeof LIVE_RESOLVER_OPTIONS): string => {
+      const { map } = new Feed([beside]);
+      return new Resolver(map, prio, cfg, NOW, options).reviseOrMintInHotWindow(report, iso(NOW)).kind;
+    };
+    assert.equal(outcome({ ...LIVE_RESOLVER_OPTIONS, rules }), 'withheld', label);
+    assert.equal(outcome(LIVE_RESOLVER_OPTIONS), 'minted', label);
+  }
+});
+
 test('an event without a magnitude withholds no report of M5.5 or more', () => {
   for (const [mag, minted] of [[5.4, 0], [5.5, 1], [7.1, 1], [null, 0]] as const) {
     assert.equal(new Feed([obs('emsc', 'e1', { mag: null })]).run({ sweep: [late({ mag })] }).minted, minted, `M${mag}`);

@@ -1080,15 +1080,25 @@ An event several agencies report shows one agency's solution, and each of them c
   (*Regional agencies outside their own region*) is exempt.
 - **A revision that leaves the others behind moves nothing.** When a source revises a solution that lay beside another
   agency's row of the event (within 60 s, 50 km and one magnitude unit) to one that lies beside none of them, the new
-  solution is stored in `feed.provenance[]` and logged, but it does not represent the event, and it folds no other event
-  into it (`rows_strayed`). It counts in full again once the rows match, by a revision of either side or because another
-  agency reports the quake where the row now lies: that report joins the event when it also lies within 60 s and 300 km
-  of the rows left behind and no other event takes it. An OVSICORI solution outside its region holds no other agency's
-  row back, as it never represents the event beside one, and neither does a row that is itself marked: the agency whose
-  row stands revises it as usual. At least one row of an event is always unmarked: when the last such row leaves, the
-  marked row stored first counts in full again. A row joined from farther off (by an id, or by a wider window) may move
-  within 300 km of the others. ComCat's revisions always apply, a source alone in its event moves it freely,
-  and EMSC's copy of a source's own solution is no second agency.
+  solution is stored in `feed.provenance[]` and logged, but it does not represent the event, and neither a report nor
+  the usual fold joins another event to it by that row (`rows_strayed`). It counts in full again once the rows match, by
+  a revision of either side or because another agency reports the quake where the row now lies: that report joins the
+  event when it also lies within 60 s and 300 km of the rows left behind and no other event takes it. An OVSICORI
+  solution outside its region holds no other agency's row back, as it never represents the event beside one, and neither
+  does a row that is itself marked: the agency whose row stands revises it as usual. At least one row of an event is
+  always unmarked: when the last such row leaves, the marked row stored first counts in full again. A row joined from
+  farther off (by an id, or by a wider window) may move within 300 km of the others. ComCat's revisions always apply, a
+  source alone in its event moves it freely, and EMSC's copy of a source's own solution is no second agency.
+- **A row left behind still says that two events are one quake.** When it lies where another event stands, its source has
+  given both places for one quake, so the merge pass of a run (*Retired events*) folds the two as its last step. The row
+  must be one quake with the solution that represents the other event, another https source's, by the windows a report
+  joins an event by and within one magnitude unit, and its origin time within 10 s of another agency's unmarked row of
+  its own event. All the unmarked rows of the two events must lie within 300 km and 60 s of each other, and the events'
+  magnitudes within one unit (0.8 when both solutions are reviewed). No dense cell, no two ids of one source,
+  and neither event represented by an OVSICORI or NOA solution outside that agency's region; AEC's location rule holds.
+  Each event folds with its best match only, once a run. The row decides that the events are one, never where the quake
+  is: a marked row represents the event only after it matches another agency's. The `op:merge` line's `reason` starts
+  with `marked row:`.
 - **An id joins within limits.** An AEC, NCEDC or SCEDC report and the ComCat event of its id are one event within 500 km
   and 60 s. Farther apart they stay two events, in later runs and heals too (`id_joins_refused`), and the id belongs to
   ComCat's. An AEC id is read as a ComCat id only when it starts with `ak`.
@@ -1102,7 +1112,20 @@ Measured by replaying the observation log of 2026-09-01 to 2027-01-01 in half-ho
   another quake: the M6.7 of 2026-11-28 off Kamchatka (`us6000ue3p`) had joined AEC's automatic M3.7 in the Aleutians,
   1,413 km and 170 s away, as an M5.0 off Japan had another, 3,063 km away, on 12-11. A third such join was refused
   (1,689 km). In the other 19 (15 of them M4 to M4.9) one source, mostly EMSC, revised its solution away from the rest
-  to where another agency's event of the quake stood: the two events no longer fold.
+  to where another agency's event of the quake stood, and the usual fold leaves the two apart.
+- The fold by a marked row, replayed over the same days in the same steps, joins 14 of those 19 and 10 other pairs, 3 of
+  which the usual fold joined up to 19 hours later. The events were 19 to 165 km and 1 to 11 s apart, the marked row 0 to
+  42 km and 0 to 9 s from the other event's solution. What else lies within 400 km of them is the same quake again (6 s
+  or less away) or another one (57 s or more). One pair keeps the other of its two feed ids; no other event changed.
+  Of the five left, two no longer hold the marked row, one is 61 s apart and one 382 km, and in one the other event is a
+  different quake.
+- With 60 s instead of 10 between the marked row and the row it left, one more pair would fold: ComCat's M4.4 and
+  KAGSR's M4.8 of 2026-11-21, 189 km and 24 s apart. They may be one quake, but nothing tells them from two.
+- An event of two agencies shows the solution that stands, also when the marked one is the better. With the fold 57 such
+  events are left (76 without it), EMSC's row the marked one in 36 and the higher-priority source's in 33, half of them
+  more than 61 km from the solution shown. Ten have another agency's event within 300 km and 60 s: 6 times it lies nearer
+  the marked row, each beyond one of the limits above, 4 times not. For the others no third report says which of the two
+  is right, so nothing changes for them.
 - 374 revisions were marked, about three a day (231 EMSC's, 42 AEC's, 38 SCEDC's), and two of KOERI's held.
 - Ranking the stored rows of the 126,183 live events published for 2026-09-01 to 12-21 anew changes the representative
   of one: Geosphere Austria's M3.8 gives way to KAGSR's M4.9 in Kamchatka (`efd_01M4EBMFEGA5816NWPRKX4CEST`).
@@ -1267,7 +1290,8 @@ only for events within 7 days of their origin time (the hot window). Since FEED-
 every aggregate run also runs that merge pass over every live event of the hot window, at most
 100 folds and 45 seconds a run (the rest fold in the next runs; status `heal_merged`, and
 `heal_capped` when a run stopped at either limit; a run stopped by the time limit records the event it
-stopped at in `knowledge/index/heal-position.json`, and the next one goes on after it): its folds are ordinary `op:merge` lines, and each survivor gets one
+stopped at in `knowledge/index/heal-position.json`, and the next one goes on after it): its folds are ordinary `op:merge` lines,
+the last of them by a row its source moved away from its event (*What one source decides in an event*), and each survivor gets one
 `op:correction` line carrying its new revision, `reason` "heal: absorbed …". So events the feed
 split before a rule change, or that no later report touched, fold within a run or two while
 inside those 7 days, and stay split once older; a run with nothing to fold writes nothing, and

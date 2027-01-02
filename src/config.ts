@@ -445,7 +445,11 @@ export const REVIEWED_ID_WINDOWS: ReadonlyMap<string, ReviewedIdWindow> = new Ma
     },
   ],
 ]);
-/** Bound on the post-revision merge chain one ingest may trigger (each round retires a node). */
+/** Bound on the post-revision merge chain one ingest may trigger (each round retires a node). The folds of a run's reports
+ *  have no limit of their own beside it: a fold costs the ids and retired events of the one that goes
+ *  (src/resolver-index.ts), and a source's reports are at most its row limit (src/row-cap.ts). Measured 2027-01-02: 5,000
+ *  folds among 35,000 events take 0.3 s. A limit would hold back true ones: on 2026-09-30, when AFAD's times were
+ *  corrected, one run folded 442 pairs. status.json counts a run's folds (`merged`). */
 export const MERGE_MAX_ROUNDS = 8;
 /** A retired event (superseded by an op:merge, or tombstoned: an upstream delete, a provider's
  *  zeroed withdrawal or the feed's own retraction) stays published, compact and flagged

@@ -2298,8 +2298,9 @@ re-track (`--retrack`) (below, *Rehearsed*).
     verifies every blob. A day whose check fails stays in the marker (`restore_failed`) until its check passes, and each
     run checks one of those days again beside the newest it copied, so a newer day that passes clears nothing.
     `restore_check` shows a failed day for as long as there is one: `feed:state-versions` stays P1 and GC is held. The
-    restore, the check's and `state-restore.ts --at`'s alike, reads the day's daily backup first, then the versions from
-    the day after it (a commit pushed late) back 60 days; a backup that cannot be read is passed over for the versions.
+    restore, the check's and `state-restore.ts --at`'s alike, reads the day's daily backup first, then the versions of
+    the day after it (a commit pushed late), that day and the 60 before it; a backup that cannot be read is passed over
+    for the versions.
   - *The marker* counts only from a scheduled or dispatched run on `main`, like the backup's. One that cannot be read
     stops the step before it copies anything (the daily backup is not affected). If GitHub could not be read, the next
     run goes on; if the newest marker itself is damaged, delete that artifact (`gh api -X DELETE
@@ -2391,10 +2392,11 @@ no day file written by the failed hydrate and the store untouched, and the next 
 
 *A given minute* of a day that is over, in place of steps 1 and 2:
 `npx tsx scripts/state-restore.ts --at 2026-11-20T14:35Z --out restored/` takes the last data commit at or before that
-minute (`--commit <sha>`: that commit), its generation and cursors from git, and each blob from the day's
-`state-D.tar.zst` or from the versions of that day and the 60 before it; the output is the same as an archive's, and
-steps 3–5 follow unchanged. `--blob <sha256>` gives back one version. It needs a token that may read drafts (`gh auth
-token` of someone who may write) while the minute's period is not published yet. If the gzip of the Node in use no longer
+minute (`--commit <sha>`: that commit), its generation and cursors from git, and each blob from the day's daily backup
+`state-D.tar.zst` first, then from the versions of the day after it (a commit pushed late), that day and the 60 before
+it; a backup that cannot be read is passed over for the versions. The output is the same as an archive's, and steps 3–5
+follow unchanged. `--blob <sha256>` gives back one version. It needs a token that may read drafts (`gh auth token` of
+someone who may write) while the minute's period is not published yet. If the gzip of the Node in use no longer
 reproduces an address, it names the Node version to use (the manifest's `built.node`).
 
 Exit path: the bucket is plain S3 keys; `rclone` it to any S3 store and add an S3 backend beside `FsBackend`.

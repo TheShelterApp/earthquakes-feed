@@ -1812,6 +1812,11 @@ test('feed:state-budget: a newest aggregate run that waited for the write pace i
   const unread = { ok: false as const, message: 'HTTP 500' };
   assert.deepEqual([evaluateStateBudget(budget, unread, NOW).findings, evaluateStateBudget(budget, unread, NOW).unjudged], [[], ['feed:state-budget']]);
   assert.deepEqual(evaluateStateBudget({ ok: true, json: snap(200 * MiB) }, unread, NOW).findings.map((f) => f.members), [['pace']]);
+  // watcher:feed-github names what the unread markers leave unjudged: the budget's row only when the budget was read
+  // (an unreadable one is watcher:feed-state's to report).
+  const watcher = (stateBudget: NonNullable<FeedInputs['stateBudget']>) => evaluateFeed(healthyInputs({ stateBudget, stateShadow: unread })).findings.find((f) => f.key === 'watcher:feed-github')!.text;
+  assert.match(watcher(budget), /^feed:state-shadow, feed:state-budget not judged this run: .*the state-shadow markers: HTTP 500$/);
+  assert.match(watcher({ ok: false, message: 'HTTP 503' }), /^feed:state-shadow not judged this run: /);
 
   const feed = evaluateFeed(healthyInputs({ stateBudget: budget, stateShadow: { ok: true, markers: [at(MIN, waited)] } }));
   assert.deepEqual(feed.findings.filter((f) => f.key === 'feed:state-budget').map((f) => f.members), [['pace']]);

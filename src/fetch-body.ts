@@ -140,24 +140,34 @@ export const ZIP_LIMITS = {
 } as const;
 
 /** Unpack the entries of a zip whose names `wanted` accepts. The entry count, each declared size and the declared and
- *  packed totals are checked before an entry is allocated; past a limit the whole bundle is refused. */
+ *  packed totals are checked before an entry is allocated; past a limit the whole bundle is refused. A deflated entry
+ *  that holds more than it declares is cut at the declared size.
+ *  fflate checks each entry against the archive before the filter sees it, an entry nobody wants too: its compressed
+ *  bytes lie inside the archive, and a deflated one declares at most 1032 times their number (the most DEFLATE can
+ *  expand). A bundle that fails this is refused as invalid zip data. Every refusal's message starts with `zip: `. */
 export function unzipBounded(zip: Uint8Array, wanted: (name: string) => boolean): Record<string, Uint8Array> {
   let entries = 0;
   let total = 0;
   let packed = 0;
-  return unzipSync(zip, {
-    // A throw, not `false`: the archive's directory says how many entries there are, and the loop must end here.
-    filter: (f) => {
-      if (++entries > ZIP_LIMITS.entries) throw new Error(`zip: over ${ZIP_LIMITS.entries} entries`);
-      if (!wanted(f.name)) return false;
-      // A stored entry is copied at its packed size, whatever size it declares.
-      const size = f.compression === 0 ? Math.max(f.size, f.originalSize) : f.originalSize;
-      total += size;
-      packed += f.size;
-      if (size > ZIP_LIMITS.entryBytes) throw new Error(`zip: an entry over ${ZIP_LIMITS.entryBytes} bytes`);
-      if (total > ZIP_LIMITS.totalBytes) throw new Error(`zip: over ${ZIP_LIMITS.totalBytes} bytes unpacked`);
-      if (packed > ZIP_LIMITS.packedBytes) throw new Error(`zip: over ${ZIP_LIMITS.packedBytes} bytes packed`);
-      return true;
-    },
-  });
+  try {
+    return unzipSync(zip, {
+      // A throw, not `false`: the archive's directory says how many entries there are, and the loop must end here.
+      filter: (f) => {
+        if (++entries > ZIP_LIMITS.entries) throw new Error(`zip: over ${ZIP_LIMITS.entries} entries`);
+        if (!wanted(f.name)) return false;
+        // A stored entry is copied at its packed size, whatever size it declares.
+        const size = f.compression === 0 ? Math.max(f.size, f.originalSize) : f.originalSize;
+        total += size;
+        packed += f.size;
+        if (size > ZIP_LIMITS.entryBytes) throw new Error(`zip: an entry over ${ZIP_LIMITS.entryBytes} bytes`);
+        if (total > ZIP_LIMITS.totalBytes) throw new Error(`zip: over ${ZIP_LIMITS.totalBytes} bytes unpacked`);
+        if (packed > ZIP_LIMITS.packedBytes) throw new Error(`zip: over ${ZIP_LIMITS.packedBytes} bytes packed`);
+        return true;
+      },
+    });
+  } catch (e) {
+    // fflate's own errors carry a numeric code, and their messages do not say that a zip is at fault.
+    if (typeof (e as { code?: unknown }).code !== 'number') throw e;
+    throw new Error(`zip: ${(e as Error).message}`, { cause: e });
+  }
 }

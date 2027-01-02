@@ -445,7 +445,11 @@ export const REVIEWED_ID_WINDOWS: ReadonlyMap<string, ReviewedIdWindow> = new Ma
     },
   ],
 ]);
-/** Bound on the post-revision merge chain one ingest may trigger (each round retires a node). */
+/** Bound on the post-revision merge chain one ingest may trigger (each round retires a node). The folds of a run's reports
+ *  have no limit of their own beside it: a fold costs the ids and retired events of the one that goes
+ *  (src/resolver-index.ts), and a source's reports are at most its row limit (src/row-cap.ts). Measured 2027-01-02: 5,000
+ *  folds among 35,000 events take 0.3 s. A limit would hold back true ones: on 2026-09-30, when AFAD's times were
+ *  corrected, one run folded 442 pairs. status.json counts a run's folds (`merged`). */
 export const MERGE_MAX_ROUNDS = 8;
 /** A retired event (superseded by an op:merge, or tombstoned: an upstream delete, a provider's
  *  zeroed withdrawal or the feed's own retraction) stays published, compact and flagged
@@ -996,6 +1000,18 @@ export const REVISIONS_PER_DAY = 20_000;
 export const SOURCE_LOG_BYTES_PER_DAY = 20 * 1024 * 1024;
 /** Revisions of known reports wait from this share of SOURCE_LOG_BYTES_PER_DAY on: the rest is for new reports. */
 export const REVISION_LOG_SHARE = 0.75;
+
+// --- the state store's write pace (src/state-pace.ts) ---
+/** The bytes the state store may have been written today before a scheduled aggregate run waits: a line that rises
+ *  through the UTC day from STATE_WRITE_BURST_BYTES at 00:00 to STATE_WRITE_DAY_BYTES at 24:00. A run that starts at or
+ *  above it ingests nothing, so the feed slows down in proportion to the excess and continues, far below the Worker's
+ *  own ceiling (state/wrangler.toml BYTES_WRITTEN_PER_DAY, refused until 00:00 UTC). From 2026-12-02 to 12-31 a day's
+ *  uploads were 101 MB on average and 191 MB at most, and no run would have waited
+ *  (tests/fixtures/state-writes-2026-12.json). The day's total stays within STATE_WRITE_DAY_BYTES plus one run, which
+ *  leaves the Worker's background lane (60 % of its ceiling: GC, backup) open. It also bounds what the GC's minimum age
+ *  (src/state-gc.ts GC_MIN_AGE_DAYS) keeps: (age + 1) days of writes have to fit under STORED_BYTES_MAX. */
+export const STATE_WRITE_DAY_BYTES = 256 * 1024 * 1024;
+export const STATE_WRITE_BURST_BYTES = 64 * 1024 * 1024;
 
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
 /** Sources whose `updatedafter` revision sweep runs every aggregate: the two FDSN nodes whose rows

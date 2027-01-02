@@ -199,6 +199,10 @@ export interface ProviderStatus {
   /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
+  /** Rows of the live answer inside the hot window left out because the answer lists their id more than once
+   *  (src/row-cap.ts oneRowPerId; a plain http source's among the rows an https source's event takes); absent when none
+   *  was. */
+  duplicate_ids?: number;
   /** Reports of a source asked over plain http that no event of an https source takes (src/cleartext.ts); absent when
    *  none was held. */
   cleartext_held?: number;

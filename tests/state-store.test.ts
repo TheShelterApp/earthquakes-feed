@@ -453,9 +453,13 @@ test('directory backend: the Worker\'s checks and GC rules (keep, current, age, 
     writeFileSync(join(dir, 'cas', 'notes.txt'), 'x');
     utimesSync(join(dir, 'cas', 'notes.txt'), old, old);
     const dry = await be.gc(req);
-    assert.deepEqual(dry, { listed: 6, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: blobs[1]!.bytes.length + blobs[2]!.bytes.length, kept: 2, young: 1, capped: 0, foreign: 1, cursor: null, dryRun: true });
+    assert.deepEqual(dry, { listed: 6, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: blobs[1]!.bytes.length + blobs[2]!.bytes.length, kept: 2, young: 1, capped: 0, foreign: 1, shas: null, cursor: null, dryRun: true });
+    assert.deepEqual((await be.gc({ ...req, list: true })).shas!.toSorted(), [blobs[1]!.hex, blobs[2]!.hex].sort(), 'the blobs it selects, when asked');
+    await assert.rejects(be.gc({ ...req, list: 'yes' as unknown as boolean }), client400);
     assert.equal((await getBlobs(be, blobs.map((x) => x.hex))).size, 5, 'a dry run deletes nothing');
-    const capped = await be.gc({ ...req, maxDeletes: 1, dryRun: false });
+    const capped = await be.gc({ ...req, maxDeletes: 1, dryRun: false, list: true });
+    assert.equal(capped.shas!.length, 1);
+    await assert.rejects(be.batchGet(capped.shas!), /missing/, 'it names what it deleted');
     assert.deepEqual([capped.deleted, capped.wouldDelete, capped.capped, capped.bytesDeleted === capped.bytesWouldDelete], [1, 1, 1, true]);
     const rest = await be.gc({ ...req, dryRun: false });
     assert.deepEqual([rest.deleted, rest.capped], [1, 0]);
@@ -489,7 +493,8 @@ test('state client: GC over the Worker: the request checked before it is sent, a
     assert.equal(w.seen.length, sent, 'a request the Worker would refuse is never sent');
     const dry = await be.gc(req);
     const two = blobs[1]!.bytes.length + blobs[2]!.bytes.length;
-    assert.deepEqual(dry, { listed: 4, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: two, kept: 1, young: 1, capped: 0, foreign: 0, cursor: null, dryRun: true });
+    assert.deepEqual(dry, { listed: 4, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: two, kept: 1, young: 1, capped: 0, foreign: 0, shas: null, cursor: null, dryRun: true });
+    assert.equal((await be.gc({ ...req, list: true })).shas, null, 'a Worker from before `list` answers as always');
     assert.equal(w.store.size, 4);
     const real = await be.gc({ ...req, dryRun: false });
     assert.deepEqual([real.deleted, real.bytesDeleted, real.wouldDelete], [2, two, 2]);
@@ -499,9 +504,20 @@ test('state client: GC over the Worker: the request checked before it is sent, a
   }
 });
 
+test('parseGcPage: shas unique and as many as wouldDelete', () => {
+  const page = { listed: 5, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: 9, kept: 1, young: 1, capped: 1, foreign: 0, cursor: null, dryRun: true };
+  const [a, b, c] = ['a', 'b', 'c'].map((x) => blob(x).hex) as [string, string, string];
+  assert.deepEqual(parseGcPage({ ...page, shas: [a, b] }, true).shas, [a, b]);
+  assert.equal(parseGcPage(page, true).shas, null, 'an answer without names');
+  assert.deepEqual(parseGcPage({ ...page, listed: 3, wouldDelete: 0, bytesWouldDelete: 0, shas: [] }, true).shas, []);
+  for (const shas of [[a], [a, b, c], [a, a], [], [a, 'x'], [a, b.toUpperCase()], [a, 1], { 0: a, 1: b }, a]) {
+    assert.throws(() => parseGcPage({ ...page, shas }, true), (e: unknown) => e instanceof StateStoreError && e.kind === 'integrity', JSON.stringify(shas));
+  }
+});
+
 test('state client: a GC or budget answer that is not the Worker\'s shape is an integrity failure', () => {
   const page = { listed: 5, deleted: 0, bytesDeleted: 0, wouldDelete: 2, bytesWouldDelete: 9, kept: 1, young: 1, capped: 1, foreign: 0, cursor: null, dryRun: true };
-  assert.deepEqual(parseGcPage(page, true), page);
+  assert.deepEqual(parseGcPage(page, true), { ...page, shas: null });
   const kind = (f: () => unknown): string => {
     try {
       f();

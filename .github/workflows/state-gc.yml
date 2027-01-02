@@ -2,16 +2,21 @@ name: state-gc
 
 # The state store's garbage collection (storage phase 3; src/state-gc.ts, APIs.md "Repository size"). Every aggregate
 # run that changes an event-map day uploads a new content-addressed blob to the state store and nothing is overwritten,
-# so once a day this deletes the blobs that no generation it must keep names any more: the current generation, the
-# generation at each of the last 31 UTC midnights, and every day the backup (state-backup.yml) has not copied yet;
-# only blobs older than 30 days, at most 600 a listing page. Without a readable backup marker it deletes nothing.
+# so once a day this deletes the blobs that no generation it must keep names any more (it keeps the current generation,
+# the generation at each of the last 31 UTC midnights, and every day the backup, state-backup.yml, has not copied yet),
+# that are older than 15 days, and whose copy it has found in a published Release: the store names the blobs older than
+# 14 days, each is looked up in the digest-checked manifests of the versions' copies (src/state-versions.ts), and one
+# that is in none is kept and named in the marker. At most 600 a listing page. Any doubt (a marker that is missing or
+# unreadable, a manifest or an archive that is not the one on record, a state Worker that does not name its blobs)
+# deletes nothing: the run completes and its marker says why (`hold`).
 #
 # A writer: the job holds the earthquakes-feed-writer group (scripts/writer-queue.mjs WRITERS), so no aggregate can
 # persist, and so re-reference an old blob, between the keep set's read of the current generation and the deletes; the
 # Worker also refuses (409) unless the current generation's blobs are in the keep set and exist. It never commits.
 #
-# Dry run: a dispatch defaults to dry_run (every page listed, what would go counted, nothing deleted); the scheduled
-# run follows STATE_GC_SCHEDULED in src/state-gc.ts ('dry-run' for the first weeks of phase 3a).
+# Dry run: a dispatch defaults to dry_run (everything listed and looked up, what would go counted, nothing deleted); the
+# scheduled run follows STATE_GC_SCHEDULED in src/state-gc.ts ('delete'). To stop GC: `gh workflow disable
+# state-gc.yml` (APIs.md "Repository size", "Stopping GC").
 #
 # Schedule: the heartbeat Worker dispatches it daily at 03:33 UTC with `tick=1` (heartbeat/src/worker.js), which makes
 # the run the scheduled run (STATE_GC_SCHEDULED, a refused gate only a warning), whatever dry_run says. The cron below
@@ -81,11 +86,12 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
-    # About 70 GitHub reads (a commit and a generation per midnight) and one GC call per 1,000 objects.
-    timeout-minutes: 15
+    # About 70 GitHub reads (a commit and a generation per midnight), at most 120 manifests, and two GC calls per 1,000
+    # objects.
+    timeout-minutes: 20
     permissions:
       contents: read
-      # The newest state-backup marker artifact (how far the backup has copied).
+      # The newest state-backup and state-versions marker artifacts (how far the copies go, and where they are).
       actions: read
       # An OIDC token for the state Worker's POST /v1/gc (it admits this workflow only).
       id-token: write
@@ -100,19 +106,29 @@ jobs:
       - run: npm ci
       - name: Collect unreferenced state blobs
         env:
-          # GitHub's API only: the data commits at each midnight, their generation.json, the backup marker.
+          # GitHub's API only: the data commits at each midnight, their generation.json, the markers, the published
+          # Releases' manifests. `contents: read` shows no draft Release, and GC takes none for a copy.
           GH_TOKEN: ${{ github.token }}
-          # Always on since storage phase 3b (no kill switch); GC's brake is STATE_GC_SCHEDULED=dry-run (nothing deleted).
+          # Always on since storage phase 3b (no kill switch); GC's brakes: disable this workflow, or STATE_GC_SCHEDULED.
           FEED_STATE_BACKEND: worker
           FEED_STATE_URL: https://feed-state.theshelter.app
           FEED_STATE_AUDIENCE: earthquakes-feed-state
           STATE_GC_DRY_RUN: ${{ (github.event_name == 'schedule' || inputs.tick == '1') && 'scheduled' || (inputs.dry_run && '1' || '') }}
           STATE_GC_MARKER_DIR: state-gc-out
         run: npx --no-install tsx src/state-gc.ts
-      # Only after a run that completed: the health workflow files feed:state-gc (P2) when the newest is 3 days old.
+      # Only after a run that completed: the health workflow files feed:state-gc (P2) when the newest is 3 days old, was
+      # held, or counts over 500 blobs without a copy; state-backup.yml's next run copies the ones it names.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: state-gc
           path: state-gc-out/state-gc.json
           if-no-files-found: error
+          retention-days: 7
+      # Every blob the run looked at with its verdict and the archive that holds it. An artifact of its own: up to 3 MB,
+      # more than the marker's readers take.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: state-gc-candidates
+          path: state-gc-out/state-gc-candidates.tsv
+          if-no-files-found: ignore
           retention-days: 7

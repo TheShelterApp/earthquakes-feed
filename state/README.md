@@ -68,25 +68,28 @@ a stall costs one small answer, not 10 MB, and an invocation reads about 9 blobs
 **`POST /v1/gc`** (gc) runs one page of garbage collection. Body (≤ 1 MiB):
 
 ```
-{"keep": ["<hex>", …], "current": ["<hex>", …], "cursor": null | "<cursor>", "minAgeDays": 30, "maxDeletes": 600, "dryRun": true}
+{"keep": ["<hex>", …], "current": ["<hex>", …], "cursor": null | "<cursor>", "minAgeDays": 15, "maxDeletes": 600, "dryRun": true, "list": true}
 ```
 
 - `keep`: 1..10,000 unique shas that must survive (the client's keep set: the generations at the last 31 UTC midnights,
-  the current one, and every generation since the last good backup).
+  the current one, every generation since the last good backup, and every old blob without a verified copy in a published
+  Release).
 - `current`: on the first page (`cursor` null) 1..40 blobs of the live generation; on every later page it is absent or
   `[]`. The Worker refuses (409) unless `current ⊆ keep` (body `{"error", "outside": [...]}`) and every `current` blob
   exists (one HEAD each, body `{"error", "missing": [...]}`). A generation spans the 45-day map horizon (about 46
-  blobs), more than one call may check, so the client (src/state-gc.ts `collect`) sorts every blob of the current
+  blobs), more than one call may check, so the client (src/state-gc.ts) sorts every blob of the current
   generation by sha256 and splits them into chunks of 40. Every chunk but the last goes in a first-page call of its own
   with `dryRun: true` (a separate pass that lists one page and deletes nothing: one more Class A listing and up to 40
   HEADs, its counts not used); the last chunk goes with the real pass's first page. So every current blob is proven
   present before anything is deleted, though only the last chunk by the deleting call itself (the writer lock keeps
-  the generation from changing in between). With about 46 blobs that is one extra dry-run call a run.
+  the generation from changing in between). With about 46 blobs that is one extra dry-run call a pass.
 - `cursor`: null for the first page, then the `cursor` the previous page returned. The budget ledger holds the open
   pass: a cursor that is not the one the last page returned, or a `keep` set that differs from the first page's (by
   the sha256 of the sorted list), is refused with 409 `start again with cursor null`, so no page can delete with a
   keep set that was not checked against `current`.
 - `minAgeDays`: an integer ≥ 14 (400 otherwise). `maxDeletes`: an integer 0..1,000. `dryRun`: true or false (required).
+- `list` (optional, true or false, 400 otherwise): name the blobs the page selects, in `shas`. A Worker from before this
+  option ignores it, and the client then deletes nothing.
 
 The page lists at most 1,000 keys under `cas/` from the cursor and deletes (one call, unless `dryRun`) the CAS blobs
 that are not in `keep` and whose `uploaded` is older than `minAgeDays`, at most `maxDeletes` of them. A key that is not
@@ -94,14 +97,17 @@ exactly `cas/sha256/<first 2>/<64 hex>` is never deleted. Answer 200:
 
 ```
 {"listed": n, "deleted": n, "bytesDeleted": n, "wouldDelete": n, "bytesWouldDelete": n, "kept": n, "young": n,
- "capped": n, "foreign": n, "cursor": "<cursor>" | null, "dryRun": bool}
+ "capped": n, "foreign": n, "cursor": "<cursor>" | null, "dryRun": bool, "shas": ["<hex>", …]}
 ```
 
 `kept` = in keep, `young` = not old enough, `capped` = deletable but over `maxDeletes` (left for the next pass),
 `foreign` = not a CAS key, `wouldDelete` / `bytesWouldDelete` = what the rules select: what was deleted or, in a dry
 run, what would have been; `deleted` / `bytesDeleted` = what this call removed (0 in a dry run). Every listed key is
-counted once: `listed` = `kept` + `young` + `capped` + `foreign` + `wouldDelete`. The client loops while
-`cursor` is not null. GC runs inside the writer group (`state-gc.yml`, `earthquakes-feed-writer`), so no aggregate PUT
+counted once: `listed` = `kept` + `young` + `capped` + `foreign` + `wouldDelete`. `shas` is there only with `list`: the
+`wouldDelete` blobs by name. The client loops while
+`cursor` is not null. A GC run is two passes: a dry run at 14 days that names the candidates, then, with every candidate
+without a verified copy in `keep`, the pass that deletes at 15 days (APIs.md "Repository size"). Deletion is permanent:
+R2 keeps no versions. GC runs inside the writer group (`state-gc.yml`, `earthquakes-feed-writer`), so no aggregate PUT
 can refresh a blob between a page's listing and its delete.
 
 **`GET /v1/budget`** (budget) answers 200 with today's counters and the ceilings, for `feed:state-budget` and aggregate's
@@ -389,8 +395,8 @@ meanwhile plus `meta_bytes`: the ref and reflog bytes (outside `cas/`, so never 
 that only a refund lowers until 4.2's reflog retention. The JWKS copy (above) is charged after the fact (`charge`: its GET
 Class B, its PUT Class A and bytes written) and left out of the stored estimate: one object of a few KB, overwritten in
 place. If GC stops, the estimate climbs by the day's writes until PUTs
-are refused; `feed:state-budget` (above 60 % of a ceiling, where background work is refused) and `feed:state-gc` (no
-successful GC in 3 days) fire long before. The ledger's new columns are added in place (`ALTER TABLE … ADD COLUMN`,
+are refused; `feed:state-budget` (above 60 % of a ceiling, where background work is refused; P1 above 80 % of the stored
+bytes) and `feed:state-gc` (no successful GC in 3 days, or the newest run held) fire long before. The ledger's new columns are added in place (`ALTER TABLE … ADD COLUMN`,
 a no-op once present), so a rollback to a protocol-1 version still reads every row; that version's re-seed leaves the
 meta bytes out (the estimate then reads low by them: tens of kB a day).
 
@@ -610,7 +616,7 @@ After every deploy (production host shown; staging the same with its host):
 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Authorization: Bearer ey.x.y' https://feed-state.theshelter.app/v1/cas:batchGet` | `401` from the Worker (JSON `{"error":"unauthenticated"}`, an `x-request-id`), not a zone `403`/`1010` or `429` (once the network clause of "Edge rules" is on: `403` from outside GitHub's network) |
 | the probes of "Edge rules" | as listed there |
 | `curl -sS -o /dev/null -w '%{http_code}\n' https://earthquakes-feed-state.<account>.workers.dev/` | no answer from the Worker (no workers.dev route) |
-| `state-rehearsal.yml` on staging (dispatch from any branch) | PUT, batchGet (a present and a missing blob, the trailer), a 10037 PUT answered 400, GC dry run, `GET /v1/budget`: all as above; then the protocol-2 table in the job summary, every row `ok` (below) |
+| `state-rehearsal.yml` on staging (dispatch from any branch) | PUT, batchGet (a present and a missing blob, the trailer), a 10037 PUT answered 400, GC (a dry run with `list`, then a delete of one old blob that has a copy; a warning when staging holds no two blobs over 15 days old), `GET /v1/budget`: all as above; then the protocol-2 table in the job summary, every row `ok` (below) |
 | `wrangler tail` during an aggregate run | one `feed-state` line per call with the run id, status 200 |
 
 To rehearse on staging (not covered offline): the binding's error on a wrong `sha256` (expected `… (10037)`, mapped to

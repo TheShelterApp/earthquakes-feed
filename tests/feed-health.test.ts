@@ -916,7 +916,7 @@ const runRoute = (id: number, file: string): [string, () => Response] => [`${API
 const versionsMarker = (over: Record<string, unknown> = {}) => ({ ok: true, first_day: '2026-10-01', through: '2026-10-21', pending_days: 0, sealed: ['2026-10-21'], missing_blobs: 0, restore_check: { day: '2026-10-21', ok: true }, failed: null, ...over });
 
 /** Healthy state-store markers as GitHub lists and zips them. */
-function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | null; backupNewest?: string | null } = {}): Array<[string | RegExp, (url: string, n: number) => Response]> {
+function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | null; gc?: Record<string, unknown>; backupNewest?: string | null } = {}): Array<[string | RegExp, (url: string, n: number) => Response]> {
   const art = (id: number, name: string, agoMs: number) => ({ id, name, created_at: ISO(NOW - agoMs), expired: false, workflow_run: { id: id * 10, repository_id: REPO_ID, head_repository_id: REPO_ID, head_branch: 'main' } });
   const run = (id: number, file: string) => [`${API_REPO}/actions/runs/${id}`, () => json(trustedRunJson(id, file))] as [string, () => Response];
   const zipJson = (files: Record<string, unknown>) => new Response(zipSync(Object.fromEntries(Object.entries(files).map(([k, v]) => [`${k}.json`, strToU8(JSON.stringify(v))]))));
@@ -924,6 +924,7 @@ function stateWorld(o: { shadow?: Record<string, unknown>; gcAgoMs?: number | nu
     [`${API_REPO}/actions/artifacts?name=state-shadow&per_page=100&page=1`, () => json({ total_count: 1, artifacts: [art(901, 'state-shadow', 3 * MIN)] })],
     [`${API_REPO}/actions/artifacts/901/zip`, () => zipJson(o.shadow ?? { hydrate: { step: 'hydrate', ok: true, summary: '46 day(s), identical' }, persist: { step: 'persist', ok: true, summary: '46 day(s)' } })],
     [`${API_REPO}/actions/artifacts?name=state-gc&per_page=100&page=1`, () => json({ artifacts: o.gcAgoMs === null ? [] : [art(902, 'state-gc', o.gcAgoMs ?? 20 * HOUR)] })],
+    [`${API_REPO}/actions/artifacts/902/zip`, () => zipJson({ 'state-gc': { ok: true, hold: null, unverified: 0, ...o.gc } })],
     [`${API_REPO}/actions/artifacts?name=state-backup&per_page=100&page=1`, () => json({ artifacts: o.backupNewest === null ? [] : [art(903, 'state-backup', HOUR)] })],
     [`${API_REPO}/actions/artifacts/903/zip`, () => zipJson({ 'state-backup': { ok: true, newest: o.backupNewest ?? '2026-10-22' } })],
     [`${API_REPO}/actions/artifacts?name=state-versions&per_page=100&page=1`, () => json({ artifacts: [art(906, 'state-versions', HOUR)] })],
@@ -1698,10 +1699,11 @@ test('the state markers\' search looks as far back as their workflows keep them'
 });
 
 test('feed:state-gc and feed:state-backup: a GC older than 3 days or none is P2; the newest daily state past 36 h is P2, past 7 days P1', () => {
-  assert.deepEqual(evaluateStateGc({ ok: true, artifact: { id: 1, createdAtMs: NOW - 2 * DAY, runId: 3 } }, NOW).findings, []);
-  const stale = evaluateStateGc({ ok: true, artifact: { id: 1, createdAtMs: NOW - 4 * DAY, runId: 3 } }, NOW);
+  const gc = (ageMs: number, json: unknown = { ok: true, hold: null, unverified: 0 }) => evaluateStateGc({ ok: true, marker: { createdAtMs: NOW - ageMs, runId: 3, json } }, NOW);
+  assert.deepEqual(gc(2 * DAY).findings, []);
+  const stale = gc(4 * DAY);
   assert.deepEqual(stale.findings.map((f) => [f.key, f.severity, f.sinceMs]), [['feed:state-gc', 'P2', NOW - DAY]]);
-  assert.match(evaluateStateGc({ ok: true, artifact: null }, NOW).findings[0]!.text, /^no completed state GC run on record/);
+  assert.match(evaluateStateGc({ ok: true, marker: null }, NOW).findings[0]!.text, /^no completed state GC run on record/);
   const backup = (newest: string | null) => evaluateStateBackup({ ok: true, marker: { createdAtMs: NOW - HOUR, runId: 1, json: { ok: true, newest } } }, NOW);
   assert.deepEqual(backup('2026-10-22').findings, []);
   assert.deepEqual(backup('2026-10-20').findings.map((f) => [f.key, f.severity]), [['feed:state-backup', 'P2']]);
@@ -1717,6 +1719,19 @@ test('feed:state-gc and feed:state-backup: a GC older than 3 days or none is P2;
   assert.match(nullMarker(8 * DAY).findings[0]!.text, /names no backed-up day \(no generation before a midnight yet\) and no run has completed since/);
   assert.match(evaluateStateBackup({ ok: true, marker: null }, NOW).findings[0]!.text, /^no completed state backup on record/);
   assert.deepEqual(evaluateStateBackup({ ok: false, message: 'x' }, NOW).unjudged, ['feed:state-backup']);
+});
+
+test('feed:state-gc: a held newest run, or more than 500 old blobs without a verified copy, is P2', () => {
+  const gc = (json: unknown) => evaluateStateGc({ ok: true, marker: { createdAtMs: NOW - HOUR, runId: 3, json } }, NOW);
+  const rows = (json: unknown) => gc(json).findings.map((f) => [f.key, f.severity, f.members, f.sinceMs]);
+  assert.deepEqual(rows({ hold: 'there is no state-versions marker', unverified: null }), [['feed:state-gc', 'P2', ['hold'], NOW - HOUR]]);
+  assert.match(gc({ hold: 'there is no state-versions marker' }).findings[0]!.text, /^the newest state GC run \(3\) was held: there is no state-versions marker/);
+  assert.deepEqual(rows({ hold: null, unverified: 500 }), []);
+  assert.deepEqual(rows({ hold: null, unverified: 501 }), [['feed:state-gc', 'P2', ['unverified'], NOW - HOUR]]);
+  assert.deepEqual(rows({ hold: 'x', unverified: 501 }).map((r) => r[2]), [['hold', 'unverified']]);
+  // A marker from before these fields, one of a store that is off, and one that is no object are judged by their age.
+  for (const json of [{ ok: true, deleted: 0 }, { ok: true, off: true }, null, 'x']) assert.deepEqual(rows(json), [], JSON.stringify(json));
+  assert.deepEqual(evaluateStateGc({ ok: false, message: 'x' }, NOW).unjudged, ['feed:state-gc']);
 });
 
 test('feed:state-versions: the copied versions over 36 h behind are P2, over 7 days P1, not while a young marker sealed days; a failed restore check is P1, missing versions P2', () => {
@@ -1761,7 +1776,11 @@ test('feed:state-budget: a ceiling over 60 % (the background lane\'s line) is P2
   assert.deepEqual(r.findings.map((f) => [f.key, f.severity, f.members]), [['feed:state-budget', 'P2', ['class_a']]]);
   assert.match(r.findings[0]!.text, /class_a 75 % \(15000 of 20000\)/);
   const full = evaluateStateBudget({ ok: true, json: snap({ class_a: 1, class_b: 1, bytes_written: 1 }, 5 * 2 ** 30) });
-  assert.deepEqual(full.findings.map((f) => f.members), [['stored_bytes']], 'stored bytes are judged against the top-level estimate');
+  assert.deepEqual(full.findings.map((f) => [f.severity, f.members]), [['P1', ['stored_bytes']]], 'stored bytes are judged against the top-level estimate, P1 over 80 %');
+  assert.match(full.findings[0]!.text, /the stored bytes are over 80 % and only GC lowers them/);
+  const stored = (share: number) => evaluateStateBudget({ ok: true, json: snap({ class_a: 1, class_b: 1, bytes_written: 1 }, share * 6 * 2 ** 30) }).findings.map((f) => f.severity);
+  assert.deepEqual([stored(0.59), stored(0.79), stored(0.81)], [[], ['P2'], ['P1']]);
+  assert.deepEqual(evaluateStateBudget({ ok: true, json: snap({ class_a: 18_000, class_b: 1, bytes_written: 1 }, 1) }).findings.map((f) => f.severity), ['P2'], 'a daily ceiling starts again at 00:00 UTC');
   const calm = evaluateStateBudget({ ok: true, json: snap({ class_a: 1, class_b: 1, bytes_written: 1 }, 1) });
   assert.deepEqual([calm.findings, calm.unjudged], [[], []]);
   assert.match(calm.notes[0]!, /^state budget 2026-10-22: /);

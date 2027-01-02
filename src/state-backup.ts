@@ -8,7 +8,7 @@ import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from
 import { annotate } from './actions-log.js';
 import { REPO } from './config.js';
 import { blobSizes, parseGeneration, type Generation } from './event-map-store.js';
-import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, githubSources, readBackupMarkerWithGh, type BackupMarkerRead } from './state-gc.js';
+import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, githubSources, readBackupMarkerWithGh, type BackupMarkerRead } from './state-sources.js';
 import { backendFromEnv, casKey, getBlobs, sha256Hex, type StateBackend } from './state-store.js';
 
 /**

@@ -2060,13 +2060,14 @@ to the ref.
   - `POST /v1/cas:batchGet` `{"shas": [...]}` (1–40): a framed 200 stream. Each blob is `BLOB <hex> <length>\n`, its
     bytes and `\n`; a missing one is `MISSING <hex>\n`; the stream ends with `END <count>\n`. The client fails closed
     on a `MISSING`, a missing trailer, or any length or sha256 mismatch.
-  - `POST /v1/gc` `{keep, current, cursor, minAgeDays, maxDeletes, dryRun}`: one listing page; `keep` 1–10,000 blobs,
+  - `POST /v1/gc` `{keep, current, cursor, minAgeDays, maxDeletes, dryRun, list?}`: one listing page; `keep` 1–10,000 blobs,
     `current` 1–40 on the first page and none later (400 otherwise: the client checks before sending, and `state-gc`
     skips a run whose current generation names no blob, as a hold); 409 unless `current` ⊆ `keep` and every `current`
     blob exists. A generation of more than 40 blobs (about 46) goes in chunks of 40 sorted by sha256: each chunk but
     the last in a dry-run first page of its own (one more listing, its counts unused), the last with the real pass's
     first page. The answer counts every listed key once (`kept` in keep, `young`, `capped`, `foreign`,
     `wouldDelete` with `bytesWouldDelete`); `deleted` / `bytesDeleted` are what the call removed, 0 in a dry run.
+    With `list` it also names the `wouldDelete` blobs (`shas`).
   - `GET /v1/budget`: `{day, used: {class_a, class_b, bytes_written, requests, refused}, stored_bytes,
     stored_seeded_at, gc_pass_open, ceilings: {class_a, class_b, bytes_written, stored_bytes}}`.
   - The other statuses are 400 (`checksum mismatch` on a PUT is an integrity failure; any other 400 a client bug),
@@ -2183,7 +2184,7 @@ Switching the store off in phase 3a was `gh variable set FEED_STATE_BACKEND --bo
 workflow reads that variable: every production job sets `FEED_STATE_BACKEND: worker` itself (tests/state-jobs.test.ts),
 the feed's state steps fail closed without a store, and the variable, if set, changes nothing (delete it:
 `gh variable delete FEED_STATE_BACKEND`). From phase 3b the store holds the only copy of the event map, so "off" would
-mean a feed without its dedup state; GC's brake is `STATE_GC_SCHEDULED=dry-run`.
+mean a feed without its dedup state; GC has its own brakes (*Stopping GC*, below).
 
 Rehearsed on the event map of `origin/data` 1f12e4461c8 (2026-11-16 05:53 UTC; `git archive` of the directory, a
 directory store):
@@ -2207,12 +2208,52 @@ re-track (`--retrack`) (below, *Rehearsed*).
     `commits?sha=data&until=` and `contents?ref=`);
   - every daily generation since the first day the backup has not copied.
 
-  It deletes only blobs older than 30 days, at most 600 per listing page, and nothing at all without a backup marker:
-  that there is none and that it could not be read are two answers in the log, and both hold GC.
-  A dispatch defaults to `dry_run`; the scheduled run follows `STATE_GC_SCHEDULED` (`dry-run` until the first
-  dry runs' counts are reviewed, then `delete` by a commit). The scheduled run is the heartbeat Worker's daily dispatch
-  at 03:33 UTC with `tick=1` (which counts as scheduled), or the 03:23 cron when GitHub delivers it. `feed:state-gc` (P2) fires after 3 days without a
-  completed run.
+  Of the rest it deletes only what has a verified copy in a published Release, in two passes:
+  - *The listing* is a dry run that names every blob older than 14 days outside the keep set: the candidates.
+  - *The copies.* Each candidate is looked up in the manifests of the copies between the midnights (below), newest first
+    over the last 120 days. The index in the newest `state-versions` marker names a manifest by Release, sha256 and size.
+    It counts only when its Release is published, its bytes have that sha256, and every archive it names is in the
+    Release, complete, with the digest and size the manifest says. A blob the manifest records as missing has no copy.
+  - A candidate in no such manifest is kept, and the marker names it (`unverified_shas`, at most 2,000): the next
+    `state-backup.yml` run archives it as a stray, and it can go once that archive's Release is published.
+  - *The deleting pass* takes blobs older than 15 days, at most 600 a listing page and at most 6 hours after the listing
+    began. So whatever it can select was a candidate, and is verified or kept. The names it returns are compared with
+    the verified ones all the same, page by page: one that is not among them fails the run.
+
+  The age is the bucket's `uploaded`: a PUT of the same bytes starts it again, and so does a copy of the whole bucket.
+
+  *When GC is held.* Each of these deletes nothing; the run completes, and `hold` in its marker says which it was:
+
+  | `hold` | What to do |
+  |---|---|
+  | no state-backup marker, one that cannot be read or names no day, or a backup over 120 days behind | `feed:state-backup` |
+  | a UTC midnight of the window without a `generation.json` (a fresh or reset data branch, or GitHub did not show it) | the next run; on a fresh branch, until the window is full |
+  | no state-versions marker, one that cannot be read, or its restore check failed | `feed:state-versions` |
+  | a manifest or an archive in a published Release is missing, unfinished, or not the one on record, or could not be read | the text names the asset. When GitHub did not answer, the next run; otherwise find out who changed the Release before anything else |
+  | the store does not name what it would delete | deploy the state Worker (`bash state/deploy.sh`, state/README.md) |
+  | the listing left blobs out, or the kept blobs are over the store's 10,000 a call | copies that fall behind (`feed:state-versions`), or a period's Release that is not published |
+  | more than 6 h since the listing (the pages before it stay deleted) | the next run |
+
+  A generation that is there and cannot be parsed fails the run. A draft Release is no reason to hold: what only it
+  holds is kept until it is published. A period's Release is published within 12 days of its first day, so an ordinary
+  version has its published copy before it is 14 days old; a stray's comes up to 11 days after it is archived.
+
+  *Reading a GC run*: the log's first line names the keep set (`the generations at N of N UTC midnight(s)`: both numbers
+  equal) and ends in `DRY RUN` when nothing may go. Then come one line a page of each pass and the summary: candidates,
+  how many have a copy, what was deleted. `capped` blobs wait for the next run. The marker (artifact `state-gc`) has the
+  same counts, and the artifact `state-gc-candidates` every candidate with its verdict and its archive; both are kept 7
+  days. `npx tsx scripts/state-restore.ts --blob <sha256>` reads one back from its Release.
+
+  *Stopping GC*: `gh workflow disable state-gc.yml -R TheShelterApp/earthquakes-feed` stops the next runs (the
+  heartbeat's dispatches are refused, and `feed:state-gc` fires after 3 days); `gh run cancel <id>` stops one under way
+  (the pages it finished stay deleted, the rest stays). To keep the daily listing without deletions, set
+  `STATE_GC_SCHEDULED` in `src/state-gc.ts` to `'dry-run'` by a commit. Without GC the store grows until its PUTs are
+  refused (*Cost and budgets*).
+
+  The scheduled run deletes (`STATE_GC_SCHEDULED` is `delete`); a dispatch defaults to `dry_run`. The scheduled run is
+  the heartbeat Worker's daily dispatch at 03:33 UTC with `tick=1` (which counts as scheduled), or the 03:23 cron when
+  GitHub delivers it. `feed:state-gc` (P2) fires after 3 days without a completed run, when the newest run was held, and
+  when over 500 old blobs have no verified copy.
 - `state-backup.yml` copies each day's state to a draft Release `state-YYYY-MM`, published once the month is over and
   complete. The state of day D is the generation at the last data commit before 00:00 UTC of D, that commit's
   cursors and every blob the generation names. It is one deterministic ustar (sorted members, mtime 0, uid/gid 0)
@@ -2260,13 +2301,14 @@ re-track (`--retrack`) (below, *Rehearsed*).
     job off for 90 days) the copying starts again at the first day, as `.g2`: what the store no longer has is then
     recorded as missing there, and stays in the first copies.
   - `feed:state-versions` is P2 past 36 h and P1 past 7 days, P1 when the check failed.
-  GC does not look at these copies: what it deletes is decided by the rules above alone.
+  GC deletes a version only when it finds it here, in a published Release (above).
 - `state-rehearsal.yml` (dispatch, any branch, staging only, synthetic data only) runs the client's whole path:
-  persist, a shadow and an authoritative hydrate, a restore from a backup archive and from an archive of versions, a GC
-  dry run and the budget.
+  persist, a shadow and an authoritative hydrate, a restore from a backup archive and from an archive of versions, GC
+  and the budget. GC runs dry, then deletes one blob that an earlier rehearsal left over 15 days ago and that has a copy,
+  and the old ones without a copy stay; with no two such blobs on staging the run says so in a warning.
 
-**Retention.** In the store every version stays for at least 30 days (GC's minimum age; until the scheduled GC
-deletes, for as long as the bucket has room). In Releases every version and one whole state a day stay for ever: a
+**Retention.** In the store every version stays for at least 15 days, and for as long as it has no verified copy in a
+published Release; one whole state a day stays for 31 days. In Releases every version and one whole state a day stay for ever: a
 version is there from the night after its day on. Until phase 3, git kept every 5-minute version for ever; the owner's
 design decision of 2026-11-16 traded that for the daily copies, and since January 2027 the copies between the midnights
 give it back.
@@ -2291,8 +2333,15 @@ give it back.
   one of 12 days of the backlog about 180 and 110. The daily backup before it is about 25 REST requests. So two backlog
   runs in one hour (the 00:31 dispatch and the 00:41 cron) take about 400 of the 1,000 and leave the rest to health and
   the writers' gates, which fail closed without an answer.
-- Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
-  platform shares (about 0.4 GB).
+- GC: a pass is one Class A a listing page and one more for the first 40 current blobs, one Class B a current blob; the
+  deletes are free. Two passes over the 24,165 blobs of 2027-01-01 are about 60 Class A and 100 Class B, whether they
+  delete or not. At GitHub a run reads about 70 documents for the keep set, one asset list a Release and one manifest a
+  day copied, at most 120. GC stores nothing, so a store at its storage ceiling, which refuses PUTs, still admits it.
+- Storage: about 0.1 GB written a day, against the account's 10 GB, which the platform shares (about 0.4 GB). The store
+  held 4.36 GB on 2027-01-01, 68 % of its 6 GiB ceiling; after the first deletions about 1.5 GB is expected. The lines:
+  3.87 GB (60 %: the PUTs of background work are refused, `feed:state-budget` P2), 5.15 GB (80 %: P1; without deletions about
+  2027-01-11) and 6.12 GB (95 %: the feed's own PUTs are refused and the feed stops; without deletions about 2027-01-20
+  to 23).
 - **Write pace** (state/README.md): a scheduled aggregate run that starts when the day's bytes written are at or above a
   line rising from 64 MiB at 00:00 UTC to 256 MiB at 24:00 ingests nothing and leaves the state as it was; the next one
   compares again. A run dispatched to recover is not held, and a ledger that cannot be read holds none.
@@ -2300,7 +2349,8 @@ give it back.
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
   6 GiB stored. Since phase 4.0 the ceilings have priority lanes: background work (GC, backup, history,
   first-solutions, stats, health) is refused above 60 % of any of them, the feed (aggregate, derive, the restore)
-  only above 95 %. `feed:state-budget` fires at 60 % (P2) and on any refusal of the feed's own lane (P1).
+  only above 95 %. `feed:state-budget` fires at 60 % (P2), at 80 % of the stored bytes (P1) and on any refusal of the
+  feed's own lane (P1).
 - The coupling to the shared request cap: when the account reaches 100,000 requests a day (Error 1027 until 00:00
   UTC), the store refuses with it. In phase 3a that is a `feed:state-shadow` row. From phase 3b the feed stops until
   then; the 30-minute freshness contract is broken, and `feed:freshness` fires. `feed:state-quota` (P1) names the
@@ -2322,8 +2372,9 @@ no day file written by the failed hydrate and the store untouched, and the next 
 1. `gh release download state-YYYY-MM -p state-D.tar.zst`.
 2. `npx tsx scripts/state-restore.ts state-D.tar.zst --out restored/` verifies every blob the generation names and
    unpacks the archive.
-3. Refill the bucket: the owner runs `rclone copy restored/cas r2:earthquakes-feed-state/cas` with their own
-   credentials. That is the only production path: the Worker's production write allow-list is `aggregate.yml` alone,
+3. Refill the bucket: the owner runs `rclone copy --ignore-times restored/cas r2:earthquakes-feed-state/cas` with their
+   own credentials. `--ignore-times` uploads also the blobs the bucket still holds, which renews their `uploaded`: GC
+   takes none of them before step 5 names them. That is the only production path: the Worker's production write allow-list is `aggregate.yml` alone,
    which never runs the restore, so `--put` through the Worker would need a workflow of its own on that list and a
    Worker redeploy. `--put` through the Worker is the staging path, which `state-rehearsal.yml` rehearses.
 4. Bump `SWEEP_EPOCH` on main first: a restored generation is older than the cursors git holds, and the 7-day catch-up

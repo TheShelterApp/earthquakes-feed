@@ -11,6 +11,7 @@ import { RULES } from '../scripts/lib/findings.mjs';
 import { STATE_WRITE_BURST_BYTES, STATE_WRITE_DAY_BYTES, dataPaths } from '../src/config.js';
 import { emptyGeneration, main, writeGeneration } from '../src/event-map-store.js';
 import { loadRegistry } from '../src/providers.js';
+import { GC_MIN_AGE_DAYS } from '../src/state-gc.js';
 import { paceOf } from '../src/state-pace.js';
 import type { StateBudget } from '../src/state-store.js';
 import { migrate, reserve, snapshot, type Sql } from '../state/src/budget.js';
@@ -65,6 +66,14 @@ test('the pace and the Worker\'s ceiling: a day at the allowance, one run over, 
   assert.ok(STATE_WRITE_DAY_BYTES + oneRun < 0.6 * CEILINGS.BYTES_WRITTEN_PER_DAY);
   const { writtenBytes, dayBytes } = RULES['feed:state-budget']!.limits as { writtenBytes: number; dayBytes: number };
   assert.deepEqual([writtenBytes, dayBytes], [(3 * STATE_WRITE_DAY_BYTES) / 4, STATE_WRITE_DAY_BYTES]);
+});
+
+test('the pace and GC\'s age fit the storage ceiling: what GC keeps at the allowance stays under the line where the feed\'s uploads are refused', () => {
+  const oneRun = 64 * MiB;
+  // GC takes a blob in its first run past GC_MIN_AGE_DAYS, so a day's writes stay for up to a day more. The midnights'
+  // generations it keeps for longer are about 0.1 GB.
+  const held = (GC_MIN_AGE_DAYS + 1) * (STATE_WRITE_DAY_BYTES + oneRun) + 100_000_000;
+  assert.ok(held <= 0.95 * CEILINGS.STORED_BYTES_MAX, `${held} bytes`);
 });
 
 /** The Worker's ledger (state/src/budget.js) on node:sqlite, with production's ceilings. */

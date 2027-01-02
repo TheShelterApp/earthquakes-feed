@@ -114,13 +114,14 @@ export async function keepHash(keep) {
  * Returns {listed, deleted, wouldDelete, bytesDeleted, bytesWouldDelete, kept, young, capped, foreign, keptBytes,
  * cursor}: `wouldDelete`/`bytesWouldDelete` are what the rules select (deleted, or in a dry run what would be), while
  * `deleted`/`bytesDeleted` are what this call removed (0 in a dry run). Every listed key is counted exactly once in
- * kept, young, capped, foreign or wouldDelete.
+ * kept, young, capped, foreign or wouldDelete. With `list` the answer also has `shas`: the blobs behind wouldDelete.
  */
-export async function gcPage(bucket, { keep, cursor, minAgeDays, maxDeletes, dryRun, nowMs }) {
+export async function gcPage(bucket, { keep, cursor, minAgeDays, maxDeletes, dryRun, list = false, nowMs }) {
   const keepSet = new Set(keep);
   const page = await bucket.list({ prefix: BLOB_PREFIX, limit: 1000, ...(cursor ? { cursor } : {}) });
   const cutoffMs = nowMs - minAgeDays * 86_400_000;
   const doomed = [];
+  const shas = [];
   let doomedBytes = 0;
   let kept = 0;
   let young = 0;
@@ -144,6 +145,7 @@ export async function gcPage(bucket, { keep, cursor, minAgeDays, maxDeletes, dry
       keptBytes += object.size;
     } else {
       doomed.push(object.key);
+      shas.push(sha);
       doomedBytes += object.size;
     }
   }
@@ -161,5 +163,6 @@ export async function gcPage(bucket, { keep, cursor, minAgeDays, maxDeletes, dry
     foreign,
     keptBytes: dryRun ? keptBytes + doomedBytes : keptBytes,
     cursor: next,
+    ...(list ? { shas } : {}),
   };
 }

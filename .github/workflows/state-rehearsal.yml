@@ -1,9 +1,12 @@
 name: state-rehearsal
 
 # The state store's rehearsal against STAGING (storage phase 3; src/state-rehearsal.ts): the whole client path (PUT,
-# batchGet, the shadow and the authoritative hydrate, both restore archives, a GC dry run, the budget) on synthetic
-# data, from any branch, so a change to the client or to the Worker (state/, its staging environment) is rehearsed
-# before it reaches main. Then
+# batchGet, the shadow and the authoritative hydrate, both restore archives, GC, the budget) on synthetic data, from any
+# branch, so a change to the client or to the Worker (state/, its staging environment) is rehearsed before it reaches
+# main. GC is rehearsed as a dry run and as a run that deletes: of the blobs that rehearsals over 15 days ago left on
+# staging it makes a copy of one (a Release in memory), and only that one may go. R2 dates a blob itself, so a staging
+# bucket without two blobs of that age gives a warning that no delete was rehearsed. A staging Worker that does not name
+# its blobs (from before the `list` option) fails the job: deploy it first (`bash state/deploy.sh --env staging`). Then
 # protocol 2 (storage phase 4.0's gate, state/README.md "The 4.0 gate"): R2's create-only precondition, the bootstrap
 # twice and racing creates, two racing writers on one ref, the ambiguous-answer reconcile, the reflog repair, the
 # refused answers and at most 5 store operations per ref PUT, on fresh rehearsal lanes, written to the job summary as a

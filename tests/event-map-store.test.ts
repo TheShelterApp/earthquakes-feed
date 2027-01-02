@@ -197,6 +197,37 @@ test('persist: every day uploaded once as gzip, the generation names the blobs; 
   }
 });
 
+test('persist: a day that returns to an earlier content is PUT again, so GC keeps its old blob even with a keep set from before', async () => {
+  const r = dataRoot();
+  const dir = tmp();
+  try {
+    let now = NOW;
+    const be = new FsBackend(dir, () => now);
+    const save = async (place: string): Promise<string> => {
+      const m = loadEventMap(r);
+      m.get('efd_b')!.place = place;
+      saveEventMap(r, m);
+      await persist(r, be, { cutoffDay: CUTOFF });
+      return readGeneration(r)!.generation.days['2026-11-15']!.blob;
+    };
+    const first = await save('one');
+    const second = await save('two');
+    const keep = Object.values(readGeneration(r)!.generation.days).map((e) => e.blob);
+    const gc = (dryRun: boolean) => be.gc({ keep, current: keep, cursor: null, minAgeDays: 15, maxDeletes: 600, dryRun });
+    now += 40 * 86_400_000;
+    assert.ok((await gc(true)).wouldDelete >= 1, 'the first content\'s blob is old and unnamed');
+    // The day goes back to its first content: the same key, uploaded again.
+    assert.equal(await save('one'), first);
+    assert.notEqual(first, second);
+    await gc(false);
+    const blobs = await be.batchGet(Object.values(readGeneration(r)!.generation.days).map((e) => e.blob));
+    assert.ok(blobs.has(first), 'the new generation\'s blobs are all there');
+  } finally {
+    rmSync(r, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('gzipDay: the blob\'s gzip header names Unix whatever the platform, so a Mac persists the runners\' blob keys', async () => {
   // zlib writes its build platform into byte 9 (3 on Linux, 19 on macOS); the 2026-11-26 rehearsal's seed on a Mac
   // re-keyed every day of production's generation until the byte was pinned (46 of 46 keys equal since).

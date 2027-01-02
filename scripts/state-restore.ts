@@ -22,8 +22,10 @@
  * FEED_STATE_BACKEND=worker works only from a workflow the Worker allows to write, which on production is aggregate.yml
  * alone (state/src/auth.js), and aggregate never runs this script: `--put` through the Worker is the staging path
  * (state-rehearsal.yml rehearses a restore there). Production's bucket is refilled by the owner alone, from `--out`'s
- * cas/ directory with their own Cloudflare credentials (`rclone copy restored/cas r2:earthquakes-feed-state/cas`); a
- * workflow that ran `--put` on production would need its own write allow-list entry and a Worker redeploy. Then, under the writer lock (README "Writer group"), the generation is committed by hand:
+ * cas/ directory with their own Cloudflare credentials (`rclone copy --ignore-times restored/cas
+ * r2:earthquakes-feed-state/cas`: every blob uploaded anew, so none is old enough for GC to take); a workflow that ran
+ * `--put` on production would need its own write allow-list entry and a Worker redeploy. Then, under the writer lock
+ * (README "Writer group"), the generation is committed by hand:
  * `--data-dir` writes it into a fresh checkout of `data`, with SWEEP_EPOCH bumped in src/config.ts on main first.
  */
 import { execFileSync } from 'node:child_process';

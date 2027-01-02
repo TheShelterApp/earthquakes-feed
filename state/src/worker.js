@@ -364,7 +364,7 @@ async function handleGc(request, env, cfg, log, nowMs) {
   // carry no `current` and are tied to that page by the ledger (same cursor chain, same keep hash). At most MAX_CURRENT
   // HEADs per invocation (the Free plan's subrequest limit is 50 under its stricter reading), so the client sends a
   // larger generation in chunks of 40: each but the last in a dry-run first page of its own, the last with the real
-  // pass's first page (src/state-gc.ts collect; state/README.md).
+  // pass's first page (src/state-gc.ts pass; state/README.md).
   const current = cursor === null ? shaList(body.current, 'current', 1, MAX_CURRENT) : shaList(body.current ?? [], 'current', 0, 0);
   const minAgeDays = body.minAgeDays;
   if (!Number.isInteger(minAgeDays) || minAgeDays < MIN_AGE_DAYS || minAgeDays > 36_500) {
@@ -376,6 +376,8 @@ async function handleGc(request, env, cfg, log, nowMs) {
   }
   if (typeof body.dryRun !== 'boolean') throw new HttpError(400, 'dryRun must be true or false');
   const dryRun = body.dryRun;
+  if (body.list !== undefined && typeof body.list !== 'boolean') throw new HttpError(400, 'list must be true or false');
+  const list = body.list ?? false;
   log.n = keep.length;
   log.dry_run = dryRun;
   const keepSet = new Set(keep);
@@ -391,7 +393,7 @@ async function handleGc(request, env, cfg, log, nowMs) {
     if (!(await env.STATE.head(blobKey(sha)))) missing.push(sha);
   }
   if (missing.length) throw new HttpError(409, 'a current blob is missing from the store', { missing });
-  const page = await gcPage(env.STATE, { keep, cursor, minAgeDays, maxDeletes, dryRun, nowMs });
+  const page = await gcPage(env.STATE, { keep, cursor, minAgeDays, maxDeletes, dryRun, list, nowMs });
   await ledger(env, log, (b) =>
     b.gcEnd({
       nowMs,

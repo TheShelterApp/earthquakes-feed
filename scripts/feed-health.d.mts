@@ -107,8 +107,9 @@ export interface FeedInputs {
   stats?: StatsInputs;
   /** The state store's markers and budget (storage phase 3); absent or null: not judged. */
   stateShadow?: StateShadowRead | null;
-  stateGc?: { ok: true; artifact: { id: number; createdAtMs: number; runId: number | null } | null } | { ok: false; message: string } | null;
+  stateGc?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateBackup?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
+  stateVersions?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateBudget?: StateBudgetRead | null;
   /** The store is off (FEED_STATE_BACKEND off): the state inputs are absent and a note says so. */
   stateOff?: boolean;
@@ -134,7 +135,7 @@ export function stateSteps(steps: unknown): Array<[string, Record<string, unknow
 /** feed:state-shadow (P2): a state step not ok in the newest markers younger than 2 h; none that young: unjudged.
  *  `newestFailed`: the newest marker has a step not ok (feed:freshness then names the store). */
 export function evaluateStateShadow(read: StateShadowRead | undefined, nowMs: number): Judged & { newestFailed?: boolean };
-/** feed:state-gc (P2): no completed state GC run in 3 days, or none on record. */
+/** feed:state-gc (P2): no completed state GC run in 3 days, or none on record; the newest one held; over 500 old blobs without a verified copy. */
 /** The Pages token's expiry marker as read. */
 export type CfTokenRead = { ok: true; marker: { createdAtMs: number; runId: number | null; token: TokenState | null } | null } | { ok: false; message: string };
 /** platform:cf-token-expiry:api; no marker younger than 24 h: unjudged and watcher:cf-token-marker. */
@@ -143,10 +144,16 @@ export function evaluateCfToken(read: CfTokenRead | undefined, nowMs: number): J
 export function evaluateStateGc(read: FeedInputs['stateGc'], nowMs: number): Judged;
 /** feed:state-backup: the newest daily state over 36 h old (P2) or 7 days (P1); no backup on record: P2. */
 export function evaluateStateBackup(read: FeedInputs['stateBackup'], nowMs: number): Judged;
+/** feed:state-versions: the versions copied through a day over 36 h past (P2) or 7 days (P1), a failed restore check
+ *  (P1), versions missing from the store (P2), no marker (P2). */
+export function evaluateStateVersions(read: FeedInputs['stateVersions'], nowMs: number): Judged;
 /** Each ceiling's used share from GET /v1/budget ({used, stored_bytes, ceilings}, snake_case), the highest first. */
 export function budgetShares(json: unknown): Array<{ key: string; used: number; cap: number; share: number }> | null;
-/** feed:state-budget (P2): a ceiling over 70 % used. */
-export function evaluateStateBudget(read: StateBudgetRead | undefined): Judged;
+/** The wait for the write pace the newest aggregate run's hydrate marker reports, or null. */
+export function paceWait(read: StateShadowRead | null | undefined, nowMs: number): { createdAtMs: number; runId: number | null; written?: number; line?: number; since?: string } | null;
+/** feed:state-budget (P2): a ceiling over 60 % used, today's bytes written over the write pace's line, or the newest
+ *  aggregate run waiting for the pace (`shadow`). */
+export function evaluateStateBudget(read: StateBudgetRead | undefined, shadow?: StateShadowRead | null, nowMs?: number): Judged;
 export function quotaOf(read: StateBudgetRead | null | undefined): '1027' | '429' | null;
 export function evaluateStateQuota(inputs: { stateBudget: StateBudgetRead | null; stateShadow: StateShadowRead | null }, nowMs: number): Judged;
 export function evaluateStateEdgeBlock(inputs: { stateBudget: StateBudgetRead | null; stateShadow: StateShadowRead | null }, nowMs: number): Judged;

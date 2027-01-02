@@ -1,6 +1,8 @@
 import {
   AUTHORITY_WINDOW,
   CLEARTEXT_PROVIDERS,
+  COMCAT_CLAIM_DT_MS,
+  COMCAT_CLAIM_KM,
   COMCAT_ID_PREFIX,
   COMCAT_ID_PROVIDERS,
   COMCAT_LIFECYCLE_PROVIDERS,
@@ -23,6 +25,7 @@ import {
   LARGE_EVENT_MAG,
   LARGE_EVENT_MAX_DELTA,
   LARGE_EVENT_MAX_KM,
+  LATE_TWIN_MAG,
   LOCATION_JOIN_DT_MS,
   LOCATION_JOIN_MAX_DM,
   MAG_MERGE_MAX_DELTA,
@@ -39,6 +42,7 @@ import {
   REID_KM,
   REID_MAG_DELTA,
   REID_MAG_TOLERANCE,
+  REPRESENTATIVE_MAX_DM,
   REVISED_ID_WINDOWS,
   REVIEWED_ID_WINDOWS,
   SPATIAL_KM,
@@ -48,6 +52,8 @@ import {
   REGION_RULES,
   SOURCE_NETWORK_COPIES,
   STATS_GLOBAL_PROVIDERS,
+  STRAY_FOLD_DT_MS,
+  STRAY_MAX_KM,
   type IdentityRules,
   type RegionalLargeKm,
   type RegionalLowMag,
@@ -62,6 +68,7 @@ import { ISC_PROVIDER } from './fdsn.js';
 import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { finalsIndex, isPreliminary, supersedingFinal } from './preliminary.js';
 import { isCoordinateless } from './quality.js';
+import { AliasMap, CellIndex, FoldedInto, ReviewedTwins, type TimeRange } from './resolver-index.js';
 import { rowLicense } from './row-license.js';
 import type { DayBudget } from './budget.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
@@ -196,36 +203,22 @@ interface SourcedSolution extends Solution {
   nativeId?: string;
   /** A report's native id (RawObs). */
   providerEventId?: string;
+  /** A stored row's mark (ProvenanceRow). */
+  stray?: true;
 }
 
 const nativeIdOf = (r: SourcedSolution): string => r.nativeId ?? r.providerEventId ?? '';
 const rowKey = (r: SourcedSolution): string => `${r.provider}:${nativeIdOf(r)}`;
+/** The rows that stand, which may link their event to another report or event: all but the strays (ProvenanceRow `stray`). */
+const linkingRows = <T extends { stray?: true }>(rows: readonly T[]): readonly T[] => (rows.some((r) => r.stray) ? rows.filter((r) => !r.stray) : rows);
+/** Whether two solutions lie within `km` and the widest origin-time window. */
+const isNear = (a: Solution, b: Solution, km: number): boolean => Math.abs(a.eventTimeMs - b.eventTimeMs) <= TEMPORAL_MS && haversineKm(a.lat, a.lon, b.lat, b.lon) <= km;
+/** The origin times within `ms` of `at`. */
+const around = (at: number, ms: number): TimeRange => [at - ms, at + ms];
 const inBoxes = (boxes: readonly RegionBox[], lat: number, lon: number): boolean =>
   boxes.some(([latMin, latMax, lonMin, lonMax]) => lat >= latMin && lat <= latMax && lon >= lonMin && lon <= lonMax);
-/** The first index of the ascending `xs` whose value is at least `x`. */
-function lowerBound(xs: readonly number[], x: number): number {
-  let lo = 0;
-  let hi = xs.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (xs[mid]! < x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
 /** The widest time window of any REVIEWED_ID_WINDOWS provider: how far apart in time two twins can be. */
 const REVIEWED_MAX_DT_MS = Math.max(0, ...[...REVIEWED_ID_WINDOWS.values()].map((w) => Math.max(w.near.dtMs, w.far.dtMs)));
-
-/** The live rows of the REVIEWED_ID_WINDOWS providers (by event time, then key) and their mutual-best twins, both ways
- *  (Resolver.reviewedTwinIndex). `memo` caches a report's twin (Resolver.reportTwinKey) while the index holds. */
-interface ReviewedTwinIndex {
-  rows: ProvenanceRow[];
-  times: number[];
-  twins: Map<string, string>;
-  /** The feed id of the live node that held each row when the index was built (a fold since then is followed). */
-  holder: Map<string, string>;
-  memo: WeakMap<RawObs, string | null>;
-}
 
 /** Where a heal stopped at its time limit: the last event it looked at, by the pass's order (event time, then feed id), so
  *  the next heal finds its place even when that event has folded, moved or left the window since. */
@@ -257,6 +250,31 @@ export interface MergeRecord {
   reason: string;
 }
 
+/** Two events that are one quake by a marked row of `node` (Resolver.strayLink), a lower `score` the better match; `key`
+ *  decides a tie. */
+interface StrayLink {
+  node: EventNode;
+  other: EventNode;
+  key: string;
+  score: number;
+  reason: string;
+}
+
+/** The folds of one ingest or one pass, in order, with the record of each loser kept beside them (repointRetired). */
+class Folds {
+  readonly list: MergeRecord[] = [];
+  private readonly byLoser = new Map<EventNode, MergeRecord>();
+
+  add(m: MergeRecord): void {
+    this.list.push(m);
+    this.byLoser.set(m.loser, m);
+  }
+
+  of(loser: EventNode): MergeRecord | undefined {
+    return this.byLoser.get(loser);
+  }
+}
+
 export interface IngestResult {
   /** The node the report lives in — after any merge this is the final survivor. */
   node: EventNode;
@@ -280,6 +298,9 @@ export interface IngestResult {
   /** Set, with `changed` false, when the report was left out over its source's budget for an event day (budget.ts
    *  DayBudget); with a new id and no event, `node` is then not in the map. */
   overBudget?: boolean;
+  /** Set, with `changed` false, when the report would take a plain http source's row away from every https row of its
+   *  event (Resolver.strays): the stored row stays. */
+  moveHeld?: boolean;
 }
 
 /** What reviseOrMintInHotWindow did with one sweep row of a late-publishing catalog. */
@@ -291,8 +312,12 @@ export type LateSweepOutcome =
   | { kind: 'skipped' };
 
 export class Resolver {
-  private readonly alias = new Map<string, string>();
-  private readonly geo = new Map<string, Set<string>>();
+  private readonly alias = new AliasMap();
+  /** The superseded events each event took over (repointRetired). */
+  private readonly foldedInto: FoldedInto;
+  /** The live events of the hot window by grid cell and time. A caller asks for the times its own gates can pass, and
+   *  these judge what comes back. */
+  private readonly geo = new CellIndex();
   private readonly hotFloor: number;
   /** The time stored update stamps are judged at (stampOf). */
   private readonly stampNowMs: number;
@@ -309,9 +334,9 @@ export class Resolver {
   readonly rehomedCopies: string[] = [];
   /** Round 14 (rehomeStranded), in order: the EMSC rows this resolver moved after EMSC re-pointed their id. */
   readonly rehomedStranded: string[] = [];
-  /** REVIEWED_ID_WINDOWS (round 27), built on first use (reviewedTwinIndex) and cleared whenever a row of such a provider
-   *  is stored or withdrawn (makeRow, withdrawRow). */
-  private reviewedIndex: ReviewedTwinIndex | null = null;
+  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins, built on first use
+   *  (reviewedTwins) and then kept in step with every event whose rows or state changed. */
+  private reviewed: ReviewedTwins | null = null;
   /** The offline re-merge's context (src/remerge.ts; live passes neither): `pinned` events (the newer neighbour, an older
    *  unit's anchored survivors) may survive a fold but never lose one; `frozen` events (the older neighbour) count for
    *  density only and never fold. Neither is ever a heal's starting node, a rehome's source or a rehome's home. */
@@ -322,17 +347,18 @@ export class Resolver {
   private readonly maxProviderRows: number;
   /** The reports (`provider:id`) not stored because their event holds maxProviderRows rows of their provider. */
   readonly rowsHeld = new Set<string>();
+  /** The rows this resolver marked as strays, and the revisions of plain http sources it did not take (strays). */
+  readonly strayed: string[] = [];
+  readonly movesHeld: string[] = [];
+  private strayIds: Set<string> | null = null;
+  /** The joins by a ComCat id this resolver refused, the report too far from the row that names the id (claimHolds). */
+  readonly claimsRefused = new Set<string>();
   /** What each source may take up in an event day (aggregate only): asked before a row is stored or two events fold, and
    *  told of every event that changed. */
   private readonly budget: DayBudget | null;
   /** When set (MAX_PAIR_DT_MS; aggregate and src/remerge.ts), mergeableNeighbours skips a candidate whose rows' origin
    *  times are all more than this far from the node's (no gate can pass beyond the widest pair-time window). */
   private readonly pairPrefilterMs: number | null;
-  /** With pairPrefilterMs: per grid cell, its live events' origin-time ranges sorted by their start, rebuilt when the
-   *  geo index or any event's solution changed since (geoVersion), so mergeableNeighbours reads only the events of a
-   *  dense cell whose times can pass (candidatesInTime). */
-  private readonly cellTimes = new Map<string, { version: number; lo: number[]; hi: number[]; ids: string[]; maxWidth: number }>();
-  private geoVersion = 0;
   /** The identity rules beyond the ones every epoch has (config IdentityRules): the live ones (LIVE_IDENTITY_RULES) by
    *  default, the re-merge's epoch's in src/remerge.ts. */
   private readonly rules: IdentityRules;
@@ -384,6 +410,7 @@ export class Resolver {
     // appended nothing, no change-log line either). Folds happen only on aggregate's logged
     // path; a duplicate those paths leave heals on its next logged revision (hot window only).
     this.mergePass = opts.merge ?? true;
+    this.foldedInto = new FoldedInto(eventMap.values());
     for (const node of eventMap.values()) {
       if (node.state === 'live') {
         this.alias.set(`${node.chosenProvider}:${node.provenance.find((r) => r.chosen)?.nativeId ?? ''}`, node.feedId);
@@ -391,6 +418,14 @@ export class Resolver {
         if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
       } else if (node.state === 'tombstoned') {
         for (const a of node.aliases) this.retired.set(a, node.feedId);
+      }
+    }
+    // A COMCAT_LIFECYCLE_PROVIDERS report puts the ComCat id it names on its event, and that event may stand apart from
+    // ComCat's own (comcatClaimFits): the id leads to the event that holds ComCat's row.
+    if (this.rules.sourceTrust) {
+      for (const node of eventMap.values()) {
+        if (node.state !== 'live') continue;
+        for (const r of node.provenance) if (r.provider === COMCAT_PROVIDER) this.alias.set(rowKey(r), node.feedId);
       }
     }
   }
@@ -409,16 +444,12 @@ export class Resolver {
   }
 
   private indexGeo(node: EventNode): void {
-    this.geoVersion++;
-    let set = this.geo.get(node.geohash);
-    if (!set) this.geo.set(node.geohash, (set = new Set()));
-    set.add(node.feedId);
+    this.geo.set(node.geohash, node.feedId, Resolver.timeRange(node));
     this.trackAuthoritySide(node);
   }
 
   private deindexGeo(hash: string, feedId: string): void {
-    this.geoVersion++;
-    if (this.geo.get(hash)?.delete(feedId)) this.authoritySideIds.delete(feedId);
+    if (this.geo.delete(hash, feedId)) this.authoritySideIds.delete(feedId);
   }
 
   /** Keep authoritySideIds in step with an indexed node's solution as it is now. */
@@ -429,11 +460,10 @@ export class Resolver {
   }
 
   private isDense(lat: number, lon: number): boolean {
-    const set = this.geo.get(gridKey(lat, lon, GRID_CELL_DEG));
-    if (!set) return false;
-    if (this.denseFloor == null) return set.size >= SWARM_CELL_ABSOLUTE;
+    const cell = gridKey(lat, lon, GRID_CELL_DEG);
+    if (this.denseFloor == null) return this.geo.size(cell) >= SWARM_CELL_ABSOLUTE;
     let n = 0;
-    for (const fid of set) if ((this.eventMap.get(fid)?.eventTimeMs ?? -Infinity) >= this.denseFloor && ++n >= SWARM_CELL_ABSOLUTE) return true;
+    for (const fid of this.geo.idsIn(cell)) if ((this.eventMap.get(fid)?.eventTimeMs ?? -Infinity) >= this.denseFloor && ++n >= SWARM_CELL_ABSOLUTE) return true;
     return false;
   }
 
@@ -444,7 +474,7 @@ export class Resolver {
   private sharesIdentity(raw: RawObs, node: EventNode): boolean {
     return (
       raw.knownAliasIds.some((a) => node.aliases.includes(a)) ||
-      node.provenance.some((r) => Resolver.authoredCopy(raw, r) || Resolver.authoredCopy(r, raw) || this.iscCopy(raw, r) || this.iscCopy(r, raw))
+      linkingRows(node.provenance).some((r) => Resolver.authoredCopy(raw, r) || Resolver.authoredCopy(r, raw) || this.iscCopy(raw, r) || this.iscCopy(r, raw))
     );
   }
 
@@ -452,9 +482,9 @@ export class Resolver {
    *  catalogue mirror's twin of a row of the other (config CATALOGUE_MIRRORS), or one node holds an authored copy of a
    *  row of the other. */
   private static nodesShareIdentity(a: EventNode, b: EventNode): boolean {
-    const named = (n: EventNode): string[] => n.provenance.flatMap((r) => [...knownAliasIdsOf(r.provider, r.nativeId, r.fields), ...mirrorKeys(r.provider, r.nativeId)]);
+    const named = (n: EventNode): string[] => linkingRows(n.provenance).flatMap((r) => [...knownAliasIdsOf(r.provider, r.nativeId, r.fields), ...mirrorKeys(r.provider, r.nativeId)]);
     if (named(a).some((k) => b.aliases.includes(k)) || named(b).some((k) => a.aliases.includes(k))) return true;
-    return a.provenance.some((ra) => b.provenance.some((rb) => Resolver.authoredCopy(ra, rb) || Resolver.authoredCopy(rb, ra)));
+    return linkingRows(a.provenance).some((ra) => linkingRows(b.provenance).some((rb) => Resolver.authoredCopy(ra, rb) || Resolver.authoredCopy(rb, ra)));
   }
 
   /** `copy` is EMSC's copy of `original`: an EMSC row whose `auth` names the provider `original` is the solution of
@@ -507,8 +537,8 @@ export class Resolver {
   private iscCopyPairs(a: EventNode, b: EventNode): [ProvenanceRow, ProvenanceRow][] {
     if (!this.rules.iscCopies) return [];
     const out: [ProvenanceRow, ProvenanceRow][] = [];
-    for (const ra of a.provenance) {
-      for (const rb of b.provenance) {
+    for (const ra of linkingRows(a.provenance)) {
+      for (const rb of linkingRows(b.provenance)) {
         if (this.iscCopy(ra, rb)) out.push([ra, rb]);
         else if (this.iscCopy(rb, ra)) out.push([rb, ra]);
       }
@@ -575,11 +605,11 @@ export class Resolver {
   private revisedScore(a: EventNode, b: EventNode): number | null {
     let best: number | null = null;
     let dense: boolean | null = null;
-    for (const ra of a.provenance) {
+    for (const ra of linkingRows(a.provenance)) {
       const w = REVISED_ID_WINDOWS.get(ra.provider);
       const reviewed = REVIEWED_ID_WINDOWS.has(ra.provider);
       if (!w && !reviewed) continue;
-      for (const rb of b.provenance) {
+      for (const rb of linkingRows(b.provenance)) {
         let s: number | null = null;
         if (w && Resolver.revisedIdPair(ra, rb) && !(dense ??= this.denseAt(a.lat, a.lon, a, b) || this.denseAt(b.lat, b.lon, a, b))) {
           s = haversineKm(ra.lat, ra.lon, rb.lat, rb.lon) / w.km + Math.abs(ra.eventTimeMs - rb.eventTimeMs) / w.dtMs;
@@ -599,7 +629,7 @@ export class Resolver {
    *  27): one automatic, the other reviewed under a higher numeric id, within the provider's `near` window (score
    *  d/km + |dt|/dtMs), or its `far` window when the reviewed one lies outside the provider's region and the automatic
    *  one's origin time is the later (the same plus MODERATE_SCORE_OFFSET, so a `near` pair always ranks first); else
-   *  null. Whether they are one quake is mutual best (mutualReviewedTwins). */
+   *  null. Whether they are one quake is mutual best (ReviewedTwins). */
   private static reviewedPairScore(a: SourcedSolution, b: SourcedSolution): number | null {
     if (a.provider !== b.provider) return null;
     const w = REVIEWED_ID_WINDOWS.get(a.provider);
@@ -622,59 +652,27 @@ export class Resolver {
     return MODERATE_SCORE_OFFSET + d / far.km + dt / far.dtMs;
   }
 
-  /** The mutual-best pairs among `rows` (reviewedPairScore, lowest first, ties by key), both ways, keyed `provider:id`.
-   *  Each key once: the first row of a key counts. */
-  private static mutualReviewedTwins(rows: readonly SourcedSolution[]): Map<string, string> {
-    const byKey = new Map<string, SourcedSolution>();
-    for (const r of rows) if (!byKey.has(rowKey(r))) byKey.set(rowKey(r), r);
-    const sorted = [...byKey.values()].sort((x, y) => x.eventTimeMs - y.eventTimeMs || (rowKey(x) < rowKey(y) ? -1 : rowKey(x) > rowKey(y) ? 1 : 0));
-    const best = new Map<string, { key: string; score: number }>();
-    for (let i = 0; i < sorted.length; i++) {
-      const a = sorted[i]!;
-      for (let j = i + 1; j < sorted.length && sorted[j]!.eventTimeMs - a.eventTimeMs <= REVIEWED_MAX_DT_MS; j++) {
-        const b = sorted[j]!;
-        const s = Resolver.reviewedPairScore(a, b);
-        if (s == null) continue;
-        for (const [x, y] of [
-          [a, b],
-          [b, a],
-        ] as const) {
-          const cur = best.get(rowKey(x));
-          if (!cur || s < cur.score || (s === cur.score && rowKey(y) < cur.key)) best.set(rowKey(x), { key: rowKey(y), score: s });
-        }
-      }
-    }
-    const out = new Map<string, string>();
-    for (const [k, v] of best) if (best.get(v.key)?.key === k) out.set(k, v.key);
-    return out;
+  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins (reviewedPairScore).
+   *  Empty without the merge pass (the backfill and the deep-history build stay as they are). */
+  private reviewedTwins(): ReviewedTwins {
+    return (this.reviewed ??= new ReviewedTwins(this.mergePass ? this.eventMap.values() : [], {
+      counts: (r) => REVIEWED_ID_WINDOWS.has(r.provider) && !r.stray,
+      score: (a, b) => Resolver.reviewedPairScore(a, b),
+      spanMs: REVIEWED_MAX_DT_MS,
+      placeOf: (id) => this.foldedInto.placeOf(id),
+    }));
   }
 
-  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins. Empty without the
-   *  merge pass (the backfill and the deep-history build stay as they are). */
-  private reviewedTwinIndex(): ReviewedTwinIndex {
-    if (this.reviewedIndex) return this.reviewedIndex;
-    const rows = new Map<string, ProvenanceRow>();
-    const holder = new Map<string, string>();
-    if (this.mergePass && REVIEWED_ID_WINDOWS.size) {
-      for (const n of this.eventMap.values()) {
-        if (n.state !== 'live') continue;
-        for (const r of n.provenance) {
-          if (!REVIEWED_ID_WINDOWS.has(r.provider) || rows.has(rowKey(r))) continue;
-          rows.set(rowKey(r), r);
-          holder.set(rowKey(r), n.feedId);
-        }
-      }
-    }
-    const list = [...rows.values()].sort((x, y) => x.eventTimeMs - y.eventTimeMs || (rowKey(x) < rowKey(y) ? -1 : rowKey(x) > rowKey(y) ? 1 : 0));
-    this.reviewedIndex = { rows: list, times: list.map((r) => r.eventTimeMs), twins: Resolver.mutualReviewedTwins(list), holder, memo: new WeakMap() };
-    return this.reviewedIndex;
+  /** Keeps the reviewed twins, once built, in step with an event whose rows or state changed. */
+  private trackReviewed(node: EventNode): void {
+    if (this.mergePass) this.reviewed?.update(node);
   }
 
   /** Whether two stored rows are REVIEWED_ID_WINDOWS twins: one quake its provider published twice, automatic and
    *  reviewed (reviewedPairScore, mutual best among the live rows). */
   private reviewedTwin(a: SourcedSolution, b: SourcedSolution): boolean {
     if (a.provider !== b.provider || !REVIEWED_ID_WINDOWS.has(a.provider)) return false;
-    return this.reviewedTwinIndex().twins.get(rowKey(a)) === rowKey(b);
+    return this.reviewedTwins().twinOf(rowKey(a)) === rowKey(b);
   }
 
   /** Whether one node holds a REVIEWED_ID_WINDOWS twin of a row of the other. */
@@ -683,27 +681,16 @@ export class Resolver {
   }
 
   /** The key of the live row a report of a REVIEWED_ID_WINDOWS provider is the twin of, counting the report in place of
-   *  its own stored row (a revision), or null. Every row that can be the report's twin, or a rival of that twin, lies
-   *  within twice the widest window of the report. */
+   *  its own stored row (a revision), or null. */
   private reportTwinKey(raw: RawObs): string | null {
-    if (!REVIEWED_ID_WINDOWS.has(raw.provider) || !this.mergePass) return null;
-    const index = this.reviewedTwinIndex();
-    const memo = index.memo.get(raw);
-    if (memo !== undefined) return memo;
-    const key = rowKey(raw);
-    const lo = lowerBound(index.times, raw.eventTimeMs - 2 * REVIEWED_MAX_DT_MS);
-    const hi = lowerBound(index.times, raw.eventTimeMs + 2 * REVIEWED_MAX_DT_MS + 1);
-    const near = index.rows.slice(lo, hi).filter((r) => r.provider === raw.provider && rowKey(r) !== key);
-    const twin = near.length ? (Resolver.mutualReviewedTwins([raw, ...near]).get(key) ?? null) : null;
-    index.memo.set(raw, twin);
-    return twin;
+    return REVIEWED_ID_WINDOWS.has(raw.provider) && this.mergePass ? this.reviewedTwins().twinOfReport(raw) : null;
   }
 
-  /** The live node holding the stored row `key` of a REVIEWED_ID_WINDOWS provider (its alias, else the node that held it
-   *  when reviewedTwinIndex was built, followed through any fold since), or undefined. */
+  /** The live node holding the stored row `key` of a REVIEWED_ID_WINDOWS provider (its alias, else the node that holds
+   *  it among the reviewed twins), or undefined. */
   private liveNodeOfRow(key: string): EventNode | undefined {
     const holds = (n: EventNode | undefined): n is EventNode => n?.state === 'live' && n.provenance.some((r) => rowKey(r) === key);
-    for (const fid of [this.alias.get(key), this.reviewedTwinIndex().holder.get(key)]) {
+    for (const fid of [this.alias.get(key), this.reviewedTwins().holderOf(key)]) {
       const node = fid ? this.resolveLive(fid) : undefined;
       if (holds(node)) return node;
     }
@@ -715,7 +702,7 @@ export class Resolver {
     const out: EventNode[] = [];
     for (const r of node.provenance) {
       if (!REVIEWED_ID_WINDOWS.has(r.provider)) continue;
-      const twin = this.reviewedTwinIndex().twins.get(rowKey(r));
+      const twin = this.reviewedTwins().twinOf(rowKey(r));
       const other = twin ? this.liveNodeOfRow(twin) : undefined;
       if (other && other !== node && !out.includes(other)) out.push(other);
     }
@@ -986,23 +973,21 @@ export class Resolver {
     return w;
   }
 
-  /** Live feed ids within the widest out-of-region window of `node` that may be the other side of one with it (merge
-   *  pass only): for a node that may be a window's provider side (farOwnSide), the nodes of a magnitude a partner side
-   *  may have; for a node of such a magnitude, the nodes that may be a provider side. farWindow decides; this only keeps
-   *  the gather small (the 200 km radius around each of OVSICORI's hundreds of events inside its region had tripled the
-   *  feed-side steps of a run). */
-  private farCandidates(node: EventNode): Set<string> {
+  /** Live feed ids within the widest out-of-region window of `node`, with an origin time in `within`, that may be the
+   *  other side of one with it (merge pass only): for a node that may be a window's provider side (farOwnSide), the nodes
+   *  of a magnitude a partner side may have; for a node of such a magnitude, the nodes that may be a provider side.
+   *  farWindow decides; this only keeps the gather small (the 200 km radius around each of OVSICORI's hundreds of events
+   *  inside its region had tripled the feed-side steps of a run). */
+  private farCandidates(node: EventNode, within: TimeRange): Set<string> {
     const out = new Set<string>();
     if (!this.mergePass || !FAR_WINDOW_MAX_KM || node.mag == null) return out;
     const own = this.farOwnSide(node);
     const partner = node.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE;
     if (!own && !partner) return out;
-    for (const cell of gatherCellKeys(node.lat, node.lon, FAR_WINDOW_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const other = this.eventMap.get(fid);
-        if (!other || other.mag == null) continue;
-        if ((own && other.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE) || (partner && this.farOwnSide(other))) out.add(fid);
-      }
+    for (const fid of this.geo.near(gatherCellKeys(node.lat, node.lon, FAR_WINDOW_MAX_KM, GRID_CELL_DEG), within)) {
+      const other = this.eventMap.get(fid);
+      if (!other || other.mag == null) continue;
+      if ((own && other.mag >= FAR_MIN_PARTNER_MAG - REID_MAG_TOLERANCE) || (partner && this.farOwnSide(other))) out.add(fid);
     }
     return out;
   }
@@ -1086,65 +1071,22 @@ export class Resolver {
       return id != null && rows.some((o) => comcatIdsNamed(o.provider, nativeIdOf(o), o.fields).includes(id));
     };
     const blocks = (rows: readonly SourcedSolution[], others: readonly SourcedSolution[], rep: Solution): boolean =>
-      rows.some((r) => COMCAT_LIFECYCLE_PROVIDERS.has(r.provider) && !others.some((o) => o.provider === r.provider) && !confirmed(r, rows) && far(r, rep));
+      rows.some((r) => COMCAT_LIFECYCLE_PROVIDERS.has(r.provider) && !r.stray && !others.some((o) => o.provider === r.provider) && !confirmed(r, rows) && far(r, rep));
     return blocks(aRows, bRows, b) || blocks(bRows, aRows, a);
   }
 
-  /** Live feed ids in every grid cell the widest window of `s` can reach. */
-  private candidates(s: Solution): Set<string> {
-    const cand = new Set<string>();
-    for (const cell of gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG)) {
-      const set = this.geo.get(cell);
-      if (set) for (const fid of set) cand.add(fid);
-    }
-    return cand;
-  }
-
-  /** candidates(s) without the events whose origin-time range lies more than `gapMs` from `range` (pairPrefilterMs): the
-   *  same set as candidates(s) filtered by timeGapMs, read from the cells' time-sorted index instead of every event of a
-   *  dense cell (a swarm cell holds thousands in a week, and the heal asks every one of them). */
-  private candidatesInTime(s: Solution, range: [number, number], gapMs: number): Set<string> {
-    const cand = new Set<string>();
-    const [alo, ahi] = range;
-    for (const cell of gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG)) {
-      const set = this.geo.get(cell);
-      if (!set || !set.size) continue;
-      let idx = this.cellTimes.get(cell);
-      if (!idx || idx.version !== this.geoVersion) {
-        const entries = [...set].map((fid) => {
-          const n = this.eventMap.get(fid)!;
-          const [lo, hi] = Resolver.timeRange(n);
-          return { fid, lo, hi };
-        });
-        entries.sort((a, b) => a.lo - b.lo);
-        idx = { version: this.geoVersion, lo: entries.map((e) => e.lo), hi: entries.map((e) => e.hi), ids: entries.map((e) => e.fid), maxWidth: entries.reduce((m, e) => Math.max(m, e.hi - e.lo), 0) };
-        this.cellTimes.set(cell, idx);
-      }
-      // An event passes when lo <= ahi + gap and hi >= alo - gap; hi <= lo + maxWidth bounds where to start.
-      const from = alo - gapMs - idx.maxWidth;
-      let a = 0;
-      let b = idx.lo.length;
-      while (a < b) {
-        const mid = (a + b) >> 1;
-        if (idx.lo[mid]! < from) a = mid + 1;
-        else b = mid;
-      }
-      for (let i = a; i < idx.lo.length && idx.lo[i]! <= ahi + gapMs; i++) if (idx.hi[i]! >= alo - gapMs) cand.add(idx.ids[i]!);
-    }
-    return cand;
+  /** Live feed ids with an origin time in `within` (any row's or the representative's) in every grid cell the widest
+   *  window of `s` can reach. */
+  private candidates(s: Solution, within: TimeRange): string[] {
+    return this.geo.near(gatherCellKeys(s.lat, s.lon, Resolver.maxWindowKm(s), GRID_CELL_DEG), within);
   }
 
   /** Live feed ids whose representative is close enough to hold a revisedIdPair of `row` (a REVISED_ID_WINDOWS provider's
    *  row): within the provider's window plus the widest identity window (an event's rows lie within that of its
-   *  representative). Empty for any other provider. */
-  private revisedCandidates(row: SourcedSolution): Set<string> {
-    const out = new Set<string>();
+   *  representative), and with an origin time in `within`. Empty for any other provider. */
+  private revisedCandidates(row: SourcedSolution, within: TimeRange): string[] {
     const w = REVISED_ID_WINDOWS.get(row.provider);
-    if (!w) return out;
-    for (const cell of gatherCellKeys(row.lat, row.lon, w.km + LARGE_EVENT_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) out.add(fid);
-    }
-    return out;
+    return w ? this.geo.near(gatherCellKeys(row.lat, row.lon, w.km + LARGE_EVENT_MAX_KM, GRID_CELL_DEG), within) : [];
   }
 
   /** Resolve to an existing feed_id (alias → cross-alias → spatial), or null. Never mints. */
@@ -1162,7 +1104,7 @@ export class Resolver {
     const accept = (fid: string | undefined): string | null => {
       if (!fid) return null;
       const node = this.resolveLive(fid);
-      return node && this.comcatClaimConflicts(raw, node) ? null : fid;
+      return node && (this.comcatClaimConflicts(raw, node) || !this.claimHolds(raw, node)) ? null : fid;
     };
     const hit = accept(this.alias.get(key));
     if (hit) return hit;
@@ -1176,7 +1118,7 @@ export class Resolver {
     const comcatId = comcatIdOf(raw.provider, raw.providerEventId);
     if (comcatId) {
       const lister = this.comcatListing(comcatId);
-      if (lister) {
+      if (lister && this.claimHolds(raw, lister)) {
         this.alias.set(key, lister.feedId);
         return lister.feedId;
       }
@@ -1199,9 +1141,57 @@ export class Resolver {
     return this.sameProviderDistinct(raw, node);
   }
 
+  /** Whether a COMCAT_ID_PROVIDERS solution and the ComCat solution that names its id are close enough to be one event by
+   *  that id (config COMCAT_CLAIM_KM, COMCAT_CLAIM_DT_MS). Every join and fold by such an id asks it: a report's
+   *  (claimHolds), the alias a report puts on its event (comcatKeyOf) and the exact-id fold (comcatTwin). */
+  private comcatClaimFits(a: Solution, b: Solution): boolean {
+    if (!this.rules.sourceTrust) return true;
+    return Math.abs(a.eventTimeMs - b.eventTimeMs) <= COMCAT_CLAIM_DT_MS && haversineKm(a.lat, a.lon, b.lat, b.lon) <= COMCAT_CLAIM_KM;
+  }
+
+  /** Whether an event the report's ids lead to may take it. False when only a ComCat id links the two, named on one side by
+   *  ComCat and on the other by a COMCAT_ID_PROVIDERS row, and no such row fits (comcatClaimFits). The report's own row,
+   *  and two ComCat rows, need no distance. */
+  private claimHolds(raw: RawObs, node: EventNode): boolean {
+    if (!this.rules.sourceTrust || node.provenance.some((r) => rowKey(r) === rowKey(raw))) return true;
+    let linked: ProvenanceRow[] = [];
+    if (raw.provider === COMCAT_PROVIDER) {
+      const named = new Set(comcatIdsNamed(raw.provider, raw.providerEventId, raw.fields));
+      if (node.provenance.some((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).some((id) => named.has(id)))) return true;
+      linked = node.provenance.filter((r) => named.has(comcatIdOf(r.provider, r.nativeId) ?? ''));
+    } else {
+      const id = comcatIdOf(raw.provider, raw.providerEventId);
+      if (id) linked = node.provenance.filter((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).includes(id));
+    }
+    if (!linked.length || linked.some((r) => this.comcatClaimFits(raw, r))) return true;
+    const r = linked[0]!;
+    this.claimsRefused.add(
+      `${rowKey(raw)} and ${rowKey(r)} of ${node.feedId}: ${haversineKm(raw.lat, raw.lon, r.lat, r.lon).toFixed(0)} km, ${(Math.abs(raw.eventTimeMs - r.eventTimeMs) / 1000).toFixed(0)} s`,
+    );
+    return false;
+  }
+
+  /** The `usgs:` alias a COMCAT_LIFECYCLE_PROVIDERS report puts on its event (applyIngest), or null: another source's
+   *  report, an id that is no ComCat id, or one whose ComCat row stands in another event too far off (comcatClaimFits). */
+  private comcatKeyOf(raw: RawObs, node: EventNode | undefined): string | null {
+    const id = COMCAT_LIFECYCLE_PROVIDERS.has(raw.provider) ? comcatIdOf(raw.provider, raw.providerEventId) : null;
+    if (!id) return null;
+    const lister = this.rules.sourceTrust ? this.comcatListing(id) : undefined;
+    const row = lister && lister !== node ? lister.provenance.find((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).includes(id)) : undefined;
+    return row && !this.comcatClaimFits(raw, row) ? null : `${COMCAT_PROVIDER}:${id}`;
+  }
+
+  /** Whether the feed has this very report's row, or had it in an event since retired: it is then no unknown report. */
+  knows(raw: RawObs): boolean {
+    const fid = this.alias.get(rowKey(raw));
+    const node = fid ? this.resolveLive(fid) : undefined;
+    return node?.provenance.some((r) => rowKey(r) === rowKey(raw)) === true || this.retired.has(rowKey(raw));
+  }
+
   /** The spatial half of findExisting (hot window only): the nearest event within the base / large-event windows,
    *  else an event holding the report's own solution under another provider (findTwinRow), else the moderate-event
-   *  window's mutual best (findNearModerate, FEED-1), else the out-of-region window's (findNearFar, round 26). */
+   *  window's mutual best (findNearModerate, FEED-1), else the out-of-region window's (findNearFar, round 26), else an
+   *  event whose marked row it confirms (findNearStray). */
   private findNear(raw: RawObs): string | null {
     const key = `${raw.provider}:${raw.providerEventId}`;
     if (raw.eventTimeMs >= this.hotFloor) {
@@ -1213,7 +1203,7 @@ export class Resolver {
       const dense = this.isDense(raw.lat, raw.lon);
       let best: string | null = null;
       let bestKm = Infinity;
-      for (const fid of this.candidates(raw)) {
+      for (const fid of this.candidates(raw, around(raw.eventTimeMs, TEMPORAL_MS))) {
         const node = this.eventMap.get(fid);
         if (!node || node.state !== 'live') continue;
         const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
@@ -1226,7 +1216,7 @@ export class Resolver {
           best = fid;
         }
       }
-      if (!best) best = this.findTwinRow(raw) ?? this.findNearModerate(raw) ?? this.findNearFar(raw);
+      if (!best) best = this.findTwinRow(raw) ?? this.findNearModerate(raw) ?? this.findNearFar(raw) ?? this.findNearStray(raw);
       if (best) {
         this.alias.set(key, best);
         return best;
@@ -1253,19 +1243,17 @@ export class Resolver {
     if (this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
-        const twin = node.provenance.find((r) => (r.provider !== raw.provider || !NEW_ID_PER_REVISION_PROVIDERS.has(r.provider)) && Resolver.sameSolution(r, raw));
-        if (!twin) continue;
-        if (this.sameProviderDistinct(raw, node)) continue;
-        if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
-        const km = haversineKm(raw.lat, raw.lon, twin.lat, twin.lon);
-        if (km < bestKm || (km === bestKm && best && node.feedId < best.feedId)) {
-          best = node;
-          bestKm = km;
-        }
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG), around(raw.eventTimeMs, REID_DT_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
+      const twin = linkingRows(node.provenance).find((r) => (r.provider !== raw.provider || !NEW_ID_PER_REVISION_PROVIDERS.has(r.provider)) && Resolver.sameSolution(r, raw));
+      if (!twin) continue;
+      if (this.sameProviderDistinct(raw, node)) continue;
+      if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
+      const km = haversineKm(raw.lat, raw.lon, twin.lat, twin.lon);
+      if (km < bestKm || (km === bestKm && best && node.feedId < best.feedId)) {
+        best = node;
+        bestKm = km;
       }
     }
     return best?.feedId ?? null;
@@ -1278,13 +1266,14 @@ export class Resolver {
    *  solution), and a nearer event of another quake must not take the report. */
   private findRevisedTwin(raw: RawObs): string | null {
     if (REVIEWED_ID_WINDOWS.has(raw.provider)) return this.findReviewedTwin(raw);
-    if (!REVISED_ID_WINDOWS.has(raw.provider) || this.isDense(raw.lat, raw.lon)) return null;
+    const w = REVISED_ID_WINDOWS.get(raw.provider);
+    if (!w || this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const fid of this.revisedCandidates(raw)) {
+    for (const fid of this.revisedCandidates(raw, around(raw.eventTimeMs, w.dtMs))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live' || this.isDense(node.lat, node.lon)) continue;
-      for (const r of node.provenance) {
+      for (const r of linkingRows(node.provenance)) {
         if (!Resolver.revisedIdPair(r, raw)) continue;
         const km = haversineKm(raw.lat, raw.lon, r.lat, r.lon);
         if (km > bestKm || (km === bestKm && best && node.feedId >= best.feedId)) continue;
@@ -1322,7 +1311,7 @@ export class Resolver {
     if (this.isDense(raw.lat, raw.lon)) return null;
     let best: EventNode | null = null;
     let bestScore = Infinity;
-    for (const fid of this.candidates(raw)) {
+    for (const fid of this.candidates(raw, around(raw.eventTimeMs, MODERATE_EVENT_MAX_DT_MS))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live') continue;
       if (this.isDense(node.lat, node.lon)) continue;
@@ -1356,27 +1345,58 @@ export class Resolver {
     if (!w0 || !this.mergePass || raw.mag == null) return null;
     let best: EventNode | null = null;
     let bestScore = Infinity;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, Math.max(w0.maxKm, w0.low?.km ?? 0), GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live') continue;
-        const w = this.farWindow([raw], raw.mag, node.provenance, node.mag);
-        if (!w || !w.providerIsA) continue;
-        const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
-        if (Resolver.rejectFar(raw, node, d, w)) continue;
-        if (this.sameProviderDistinct(raw, node)) continue;
-        if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
-        const score = d / w.km + Math.abs(raw.eventTimeMs - node.eventTimeMs) / w.ms;
-        if (score < bestScore || (score === bestScore && best && node.feedId < best.feedId)) {
-          best = node;
-          bestScore = score;
-        }
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, Math.max(w0.maxKm, w0.low?.km ?? 0), GRID_CELL_DEG), around(raw.eventTimeMs, w0.maxDtMs))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live') continue;
+      const w = this.farWindow([raw], raw.mag, node.provenance, node.mag);
+      if (!w || !w.providerIsA) continue;
+      const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
+      if (Resolver.rejectFar(raw, node, d, w)) continue;
+      if (this.sameProviderDistinct(raw, node)) continue;
+      if (Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
+      const score = d / w.km + Math.abs(raw.eventTimeMs - node.eventTimeMs) / w.ms;
+      if (score < bestScore || (score === bestScore && best && node.feedId < best.feedId)) {
+        best = node;
+        bestScore = score;
       }
     }
     if (!best) return null;
     const rival = this.mergeableNeighbours(best)[0];
     if (rival && rival.score < MODERATE_SCORE_OFFSET + bestScore) return null;
     return best.feedId;
+  }
+
+  /** The stray half of findNear (`sourceTrust`), asked only when nothing else placed the report: the live event (neither
+   *  cell dense) with a row marked as a stray that the report confirms, the nearest such row first. The report is another
+   *  https agency's, lies within the base or large-event window of that row (reject) and matches it, so the join lifts the
+   *  mark, and it lies within STRAY_MAX_KM and TEMPORAL_MS of a row the event had beside it: a source that moves its row
+   *  farther off takes no other quake's reports to the event. Without this the agencies that confirm a better solution
+   *  start a second event beside the one that holds it: GEOFON's first M5.4 of the M6.7 of 2026-10-13 05:44 stood with
+   *  RéNaSS's M5.3, its M6.5 left that 100 km behind, and EMSC's, ComCat's and GA's M6.5 to M6.7 came next. */
+  private findNearStray(raw: RawObs): string | null {
+    if (!this.rules.sourceTrust || this.addsOnly(raw) || this.isDense(raw.lat, raw.lon)) return null;
+    let best: EventNode | null = null;
+    let bestKm = Infinity;
+    for (const fid of this.strayEvents()) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || node.eventTimeMs < this.hotFloor || this.isDense(node.lat, node.lon)) continue;
+      for (const r of node.provenance) {
+        if (!r.stray || !this.otherAgency(raw, r) || !Resolver.matches(raw, r)) continue;
+        const km = haversineKm(raw.lat, raw.lon, r.lat, r.lon);
+        if (km > bestKm || (km === bestKm && best && node.feedId >= best.feedId) || this.reject(raw, r, km, false)) continue;
+        if (!this.witnesses(r, node).some((o) => !o.stray && isNear(raw, o, STRAY_MAX_KM))) continue;
+        if (this.sameProviderDistinct(raw, node) || Resolver.lifecycleLocationBlocks([raw], raw, node.provenance, node)) continue;
+        best = node;
+        bestKm = km;
+      }
+    }
+    return best?.feedId ?? null;
+  }
+
+  /** The events that may hold a stray: those stored with one, and those that got one since. */
+  private strayEvents(): Set<string> {
+    this.strayIds ??= new Set([...this.eventMap.values()].filter((n) => n.provenance.some((r) => r.stray)).map((n) => n.feedId));
+    return this.strayIds;
   }
 
   /** The ComCat index (comcatIndex), built from every live node on first use. */
@@ -1406,7 +1426,8 @@ export class Resolver {
    *  the event back, neither into the tombstoned node nor as a new one beside the other agencies' copies. */
   private retiredComcatNode(raw: RawObs): EventNode | undefined {
     if (!COMCAT_LIFECYCLE_PROVIDERS.has(raw.provider)) return undefined;
-    for (const k of [`${raw.provider}:${raw.providerEventId}`, `${COMCAT_PROVIDER}:${comcatIdOf(raw.provider, raw.providerEventId)}`]) {
+    const id = comcatIdOf(raw.provider, raw.providerEventId);
+    for (const k of [`${raw.provider}:${raw.providerEventId}`, ...(id ? [`${COMCAT_PROVIDER}:${id}`] : [])]) {
       const node = this.eventMap.get(this.retired.get(k) ?? '');
       if (node?.state === 'tombstoned') return node;
     }
@@ -1452,7 +1473,6 @@ export class Resolver {
   }
 
   private makeRow(raw: RawObs): ProvenanceRow {
-    if (REVIEWED_ID_WINDOWS.has(raw.provider)) this.reviewedIndex = null;
     const c = this.cfg.get(raw.provider);
     return {
       provider: raw.provider,
@@ -1469,16 +1489,70 @@ export class Resolver {
       chosen: false,
       ...rowLicense(raw, c),
       fields: raw.fields,
+      ...(this.rules.sourceTrust && CLEARTEXT_PROVIDERS.has(raw.provider) ? { cleartext: true as const } : {}),
     };
   }
 
-  /** A row that only adds to an event (config IdentityRules `cleartextAddsOnly`): of a source asked over plain http. */
-  private addsOnly(r: { provider: string }): boolean {
-    return this.rules.cleartextAddsOnly && CLEARTEXT_PROVIDERS.has(r.provider);
+  /** A report or row read over plain http: of a source asked that way now, or stored when its source was. */
+  private static readOverHttp(r: { provider: string; cleartext?: true }): boolean {
+    return CLEARTEXT_PROVIDERS.has(r.provider) || r.cleartext === true;
   }
 
-  /** An https source's row ahead of a plain http one's (addsOnly), then a partner's own solution ahead of an
-   *  out-of-region row (outrankedRows, round 26 review), then reviewed >
+  /** A row that only adds to an event (config IdentityRules `cleartextAddsOnly`): one read over plain http. */
+  private addsOnly(r: { provider: string; cleartext?: true }): boolean {
+    return this.rules.cleartextAddsOnly && Resolver.readOverHttp(r);
+  }
+
+  /** Whether row `o` of an event is another agency's word on the quake beside `r`: another catalogue's, not read over
+   *  plain http, and not the one of the two that EMSC copied from the other. A plain http source's row has EMSC's copy of
+   *  it as another agency's, since the copy came over https. */
+  private otherAgency(r: SourcedSolution, o: ProvenanceRow): boolean {
+    if (this.addsOnly(o) || catalogueOf(o.provider) === catalogueOf(r.provider)) return false;
+    return this.addsOnly(r) || (!Resolver.copyOfProvider(o, r.provider) && !Resolver.copyOfProvider(r, o.provider));
+  }
+
+  /** The rows of `node` that `r`, a row of it or its revision, is judged against: the other agencies' (otherAgency), but
+   *  for those a region rule ranks behind a partner's solution (outrankedRows: OVSICORI's outside its region). */
+  private witnesses(r: SourcedSolution, node: EventNode): ProvenanceRow[] {
+    const behind = Resolver.outrankedRows(node.provenance);
+    return node.provenance.filter((o) => !behind.has(o) && this.otherAgency(r, o));
+  }
+
+  /** `sourceTrust`: whether `raw`, a revision of the row `stored` of `node`, leaves the other agencies' rows (witnesses)
+   *  behind: it matches none of them (TEMPORAL_MS, LARGE_EVENT_MAX_KM and, both magnitudes known, LARGE_EVENT_MAX_DELTA)
+   *  while the stored row matched one that stands (is no stray itself) or had left them already. A stored row that matched
+   *  none was joined by a wider window or an id, and may move within STRAY_MAX_KM of those that stand. A source whose row
+   *  has no such row beside it moves the event freely: a row another source took away holds nobody back. ComCat's
+   *  revisions always apply. applyIngest keeps the stored row of a plain http source and marks another source's new row
+   *  (ProvenanceRow `stray`): it does not represent the event (outranked) nor link it to another (linkingRows; the heal's
+   *  foldStrayTwins aside), until a revision of either side makes the rows match (settleStrays) or another agency reports
+   *  the quake where the row now lies (findNearStray). */
+  private strays(raw: RawObs, stored: ProvenanceRow, node: EventNode): boolean {
+    if (!this.rules.sourceTrust || raw.provider === COMCAT_PROVIDER) return false;
+    const others = this.witnesses(raw, node);
+    if (others.some((o) => Resolver.matches(raw, o))) return false;
+    const standing = linkingRows(others);
+    if (!standing.length) return false;
+    return stored.stray === true || standing.some((o) => Resolver.matches(stored, o)) || !standing.some((o) => isNear(raw, o, STRAY_MAX_KM));
+  }
+
+  private static matches(a: Solution, b: Solution): boolean {
+    return isNear(a, b, LARGE_EVENT_MAX_KM) && !(a.mag != null && b.mag != null && magsApart(a.mag, b.mag, LARGE_EVENT_MAX_DELTA));
+  }
+
+  /** Lift the mark of the event's strays that match another agency's row again, or that have none beside them that stands:
+   *  of an event's rows at least one always stands (of strays alone, the one stored first). */
+  private settleStrays(node: EventNode): void {
+    for (const r of node.provenance) {
+      if (!r.stray) continue;
+      const others = this.witnesses(r, node);
+      if (others.some((o) => !o.stray) && !others.some((o) => Resolver.matches(r, o))) continue;
+      delete r.stray;
+    }
+  }
+
+  /** An https source's row ahead of a plain http one's (addsOnly), then the rows that may represent the event ahead of
+   *  those that may not (outranked), then reviewed >
    *  provisional > automatic, then richer solution, then newer, then priority, then id (total order).
    *  Two rows of a NEW_ID_PER_REVISION_PROVIDERS provider in one event are two versions of its solution, and the
    *  higher id is the newer one (NRCan: 20260720.0647002, Mw' 4.73, revises 20260720.0647001, Mw' 4.84, and only the
@@ -1486,8 +1560,7 @@ export class Resolver {
    *  are unique, so the order stays total (PF-5h review). */
   private preferred(rows: ProvenanceRow[]): ProvenanceRow {
     const rank = (p: string): number => this.priority.get(p) ?? 9999;
-    const outranked = Resolver.outrankedRows(rows);
-    for (const r of this.supersededAutomaticRows(rows)) outranked.add(r);
+    const outranked = this.outranked(rows);
     return [...rows].sort((a, b) => {
       const ct = (this.addsOnly(a) ? 1 : 0) - (this.addsOnly(b) ? 1 : 0);
       if (ct) return ct;
@@ -1504,6 +1577,33 @@ export class Resolver {
       const id = a.nativeId < b.nativeId ? -1 : a.nativeId > b.nativeId ? 1 : 0;
       return a.provider === b.provider && NEW_ID_PER_REVISION_PROVIDERS.has(a.provider) ? -id : id;
     })[0]!;
+  }
+
+  /** The rows of an event that do not represent it while it holds another: an out-of-region row beside a partner's own
+   *  solution (outrankedRows), an automatic row beside its reviewed twin (supersededAutomaticRows) and, with `sourceTrust`,
+   *  the strays and the rows that disagree with a higher-priority source (disagreeingRows). */
+  private outranked(rows: readonly ProvenanceRow[]): Set<ProvenanceRow> {
+    const out = Resolver.outrankedRows(rows);
+    for (const r of this.supersededAutomaticRows(rows)) out.add(r);
+    if (!this.rules.sourceTrust || rows.length < 2) return out;
+    for (const r of rows) if (r.stray) out.add(r);
+    for (const r of this.disagreeingRows(rows.filter((r) => !out.has(r) && !this.addsOnly(r)))) out.add(r);
+    return out;
+  }
+
+  /** `sourceTrust`: the rows without a magnitude, or more than REPRESENTATIVE_MAX_DM from that of a higher-priority
+   *  source's row (one that does not itself disagree with a source above it). A regional agency's row inside its own
+   *  authoritative region (src/authority.ts) is exempt. Among rows that agree the status still leads (preferred). */
+  private disagreeingRows(rows: readonly ProvenanceRow[]): ProvenanceRow[] {
+    const rank = (r: ProvenanceRow): number => this.priority.get(r.provider) ?? 9999;
+    const trusted: ProvenanceRow[] = [];
+    const out: ProvenanceRow[] = [];
+    for (const r of [...rows].sort((a, b) => rank(a) - rank(b))) {
+      const apart = trusted.some((o) => rank(o) < rank(r) && o.mag != null && (r.mag == null || magsApart(o.mag, r.mag, REPRESENTATIVE_MAX_DM)));
+      const atHome = regionalProvider(r.provider) && !outsideAuthority([r.provider], r.lat, r.lon);
+      (apart && !atHome ? out : trusted).push(r);
+    }
+    return out;
   }
 
   /** The rows of an event that never represent it while it holds a partner's own solution (round 26 review): a
@@ -1526,16 +1626,16 @@ export class Resolver {
 
   /** The automatic rows of a REVIEWED_ID_WINDOWS provider whose reviewed twin (reviewedTwin) is among `rows` (round 27):
    *  the provider's analyst replaced that solution, so it never represents the event, whatever the other rows are (an
-   *  automatic solution inside OVSICORI's box of a quake outside it lies hundreds of km off). Asked only when `rows` hold
-   *  two rows of such a provider. */
+   *  automatic solution inside OVSICORI's box of a quake outside it lies hundreds of km off). The twins are asked for only
+   *  when `rows` hold two rows of such a provider. */
   private supersededAutomaticRows<T extends SourcedSolution>(rows: readonly T[]): T[] {
-    const out: T[] = [];
-    for (const r of rows) {
-      if (r.status !== 'automatic' || !REVIEWED_ID_WINDOWS.has(r.provider)) continue;
-      if (rows.filter((o) => o.provider === r.provider).length < 2) continue;
-      if (rows.some((o) => o !== r && this.reviewedTwin(r, o))) out.push(r);
-    }
-    return out;
+    const own = rows.filter((r) => REVIEWED_ID_WINDOWS.has(r.provider));
+    if (own.length < 2) return [];
+    const keys = new Set(own.map(rowKey));
+    return own.filter((r) => {
+      const twin = r.status === 'automatic' ? this.reviewedTwins().twinOf(rowKey(r)) : undefined;
+      return twin !== undefined && keys.has(twin);
+    });
   }
 
   /** `r` is EMSC's copy of `provider`'s own solution (its `auth` code maps to the provider, EMSC_AUTHORED_COPIES). */
@@ -1565,16 +1665,17 @@ export class Resolver {
 
   /** Re-derive the representative solution and keep the spatial index in step with it. */
   private reposition(node: EventNode): void {
-    // Every change of an event's rows ends here (or in deindexGeo): the time-sorted cell index is stale from now on.
-    this.geoVersion++;
     const beforeHash = node.geohash;
+    // First: which row represents the event depends on its rows' twins (supersededAutomaticRows).
+    this.trackReviewed(node);
     this.applyRepr(node);
     node.geohash = gridKey(node.lat, node.lon, GRID_CELL_DEG);
     if (beforeHash !== node.geohash) {
       this.deindexGeo(beforeHash, node.feedId);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
-    } else if (this.geo.get(node.geohash)?.has(node.feedId)) {
-      this.trackAuthoritySide(node);
+    } else if (this.geo.has(node.geohash, node.feedId)) {
+      // Every change of an event's rows ends here (or in deindexGeo), so its cell holds its times as they are now.
+      this.indexGeo(node);
     }
     this.budget?.update(node);
   }
@@ -1682,7 +1783,7 @@ export class Resolver {
       return node?.state === 'live' ? node : undefined;
     };
     const node = held(this.findById(raw)) ?? held(this.findNear(raw));
-    return node?.provenance.some((r) => !CLEARTEXT_PROVIDERS.has(r.provider)) ? node : undefined;
+    return node?.provenance.some((r) => !Resolver.readOverHttp(r)) ? node : undefined;
   }
 
   /** Whether joinHttpsEvent would find an event for the report as the map is now; changes nothing. */
@@ -1749,7 +1850,9 @@ export class Resolver {
     const row = node.provenance[idx];
     if (!row || Resolver.solutionEqual(row, corrected)) return null;
     if (row.eventTimeMs !== corrected.eventTimeMs || row.lat !== corrected.lat || row.lon !== corrected.lon || row.depth !== corrected.depth) return null;
-    node.provenance[idx] = this.makeRow(corrected);
+    // Our own re-read: the row stays marked, and read over plain http, as it was.
+    node.provenance[idx] = { ...this.makeRow(corrected), ...(row.stray ? { stray: true as const } : {}), ...(row.cleartext ? { cleartext: true as const } : {}) };
+    this.settleStrays(node);
     this.reposition(node);
     node.revision += 1;
     node.lastIngestTime = ingestTime;
@@ -1811,21 +1914,26 @@ export class Resolver {
    *  of the report's own provider (one would be a distinct event by that provider's own ids, like
    *  two small quakes seconds apart in a Southern California swarm) and, when both magnitudes are
    *  known, |ΔM| ≤ LARGE_EVENT_MAX_DELTA (a much smaller or larger event is a different one).
-   *  The nearest in space wins. */
+   *  The nearest in space wins. With `sourceTrust` only an event some agency can speak for counts: without its plain http
+   *  rows and its strays it still holds a row, of a global network or of an agency inside its own region (src/authority.ts
+   *  outsideAuthority); and one without a magnitude withholds no report of LATE_TWIN_MAG or more. */
   private lateTwin(raw: RawObs): { near: EventNode; km: number; dtMs: number } | null {
     let best: { near: EventNode; km: number; dtMs: number } | null = null;
-    for (const cell of gatherCellKeys(raw.lat, raw.lon, LATE_TWIN_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live') continue;
-        const dtMs = node.eventTimeMs - raw.eventTimeMs;
-        if (Math.abs(dtMs) > TEMPORAL_MS) continue;
-        const km = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
-        if (km > LATE_TWIN_KM) continue;
-        if (node.provenance.some((r) => r.provider === raw.provider)) continue;
-        if (raw.mag != null && node.mag != null && magsApart(raw.mag, node.mag, LARGE_EVENT_MAX_DELTA)) continue;
-        if (!best || km < best.km || (km === best.km && node.feedId < best.near.feedId)) best = { near: node, km, dtMs };
+    for (const fid of this.geo.near(gatherCellKeys(raw.lat, raw.lon, LATE_TWIN_KM, GRID_CELL_DEG), around(raw.eventTimeMs, TEMPORAL_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live') continue;
+      const dtMs = node.eventTimeMs - raw.eventTimeMs;
+      if (Math.abs(dtMs) > TEMPORAL_MS) continue;
+      const km = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
+      if (km > LATE_TWIN_KM) continue;
+      if (node.provenance.some((r) => r.provider === raw.provider)) continue;
+      if (raw.mag != null && node.mag != null && magsApart(raw.mag, node.mag, LARGE_EVENT_MAX_DELTA)) continue;
+      if (this.rules.sourceTrust) {
+        if (raw.mag != null && raw.mag >= LATE_TWIN_MAG - REID_MAG_TOLERANCE && node.mag == null) continue;
+        const providers = new Set(linkingRows(node.provenance).filter((r) => !this.addsOnly(r)).map((r) => r.provider));
+        if (!providers.size || outsideAuthority(providers, node.lat, node.lon)) continue;
       }
+      if (!best || km < best.km || (km === best.km && node.feedId < best.near.feedId)) best = { near: node, km, dtMs };
     }
     return best;
   }
@@ -1840,8 +1948,8 @@ export class Resolver {
     // A COMCAT_LIFECYCLE_PROVIDERS report also puts the ComCat id it names on the node (PF-5b), so a later ComCat row
     // of that id, or one whose `ids` carry it under another preferred id, resolves here by alias. (A ComCat report
     // finds any COMCAT_ID_PROVIDERS row by the row's own alias as well: findById, namedKeys.)
-    const comcatKey = COMCAT_LIFECYCLE_PROVIDERS.has(raw.provider) ? `${COMCAT_PROVIDER}:${comcatIdOf(raw.provider, raw.providerEventId)}` : null;
-    if (node && comcatKey && Resolver.withdrawnFrom(node, raw)) return { node, changed: false, revision: node.revision, merges: [] };
+    const comcatKey = this.comcatKeyOf(raw, node);
+    if (node && COMCAT_LIFECYCLE_PROVIDERS.has(raw.provider) && Resolver.withdrawnFrom(node, raw)) return { node, changed: false, revision: node.revision, merges: [] };
     if (node && fold && this.mergePass) {
       const moved = this.rehomeCopy(node, raw, ingestTime) ?? this.rehomeStranded(node, raw, ingestTime);
       if (moved) return moved;
@@ -1878,6 +1986,8 @@ export class Resolver {
         return { node, changed: false, revision: 0, merges: [], overBudget: true };
       }
       this.eventMap.set(fid, node);
+      this.foldedInto.minted(fid);
+      this.trackReviewed(node);
       this.budget?.update(node);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
       if (comcatKey && !this.alias.has(comcatKey)) this.alias.set(comcatKey, fid);
@@ -1895,6 +2005,11 @@ export class Resolver {
       return { node, changed: false, revision: node.revision, merges: [] };
     }
     const same = idx >= 0 && Resolver.solutionEqual(node.provenance[idx]!, raw);
+    const stray = idx >= 0 && !same && this.strays(raw, node.provenance[idx]!, node);
+    if (stray && this.addsOnly(raw)) {
+      this.movesHeld.push(`${key} of ${node.feedId}`);
+      return { node, changed: false, revision: node.revision, merges: [], moveHeld: true };
+    }
     if (!placed && this.budget && (!same || this.namesComcatTwin(raw, node)) && !this.budget.takes(node, raw)) {
       this.budget.refuse(raw);
       return { node, changed: false, revision: node.revision, merges: [], overBudget: true };
@@ -1914,15 +2029,27 @@ export class Resolver {
       } else if (this.namesComcatTwin(raw, node)) {
         // Same solution, but ComCat's `ids` now carry the id of an AEC report that minted its own event: store the
         // row (its `ids` changed) and let foldComcatTwins join the two (PF-5b).
-        node.provenance[idx] = this.makeRow(raw);
+        node.provenance[idx] = { ...this.makeRow(raw), ...(node.provenance[idx]!.stray ? { stray: true as const } : {}) };
         structural = true;
+      } else if (node.provenance[idx]!.cleartext && !CLEARTEXT_PROVIDERS.has(raw.provider)) {
+        // The source is asked over https now and gives the solution stored from plain http: the row counts in full.
+        node.provenance[idx] = { ...this.makeRow(raw), ...(node.provenance[idx]!.stray ? { stray: true as const } : {}) };
+        rowRevised = true;
       } else {
         return { node, changed: false, revision: node.revision, merges: [] };
       }
     } else {
-      node.provenance[idx] = this.makeRow(raw);
+      const before = node.provenance[idx]!;
+      const row = this.makeRow(raw);
+      if (stray) {
+        row.stray = true;
+        this.strayIds?.add(node.feedId);
+        if (!before.stray) this.strayed.push(`${key} of ${node.feedId}: ${haversineKm(before.lat, before.lon, row.lat, row.lon).toFixed(0)} km, ${(Math.abs(before.eventTimeMs - row.eventTimeMs) / 1000).toFixed(0)} s from its last solution, M${before.mag ?? '?'} -> M${row.mag ?? '?'}`);
+      }
+      node.provenance[idx] = row;
       rowRevised = true;
     }
+    this.settleStrays(node);
     if (!hadAlias && !node.aliases.includes(key)) node.aliases.push(key);
     if (comcatKey && needsComcatAlias) {
       node.aliases.push(comcatKey);
@@ -1936,6 +2063,7 @@ export class Resolver {
     const unhidden = node.state !== 'live';
     if (unhidden) {
       node.state = 'live';
+      if (node.supersededBy) this.foldedInto.delete(node.supersededBy, node.feedId);
       delete node.supersededBy;
     }
 
@@ -1948,9 +2076,9 @@ export class Resolver {
       node.revision += 1;
       node.lastIngestTime = ingestTime;
       if (!fold) return { node, changed: true, revision: node.revision, merges: [] };
-      const merges: MergeRecord[] = [];
+      const merges = new Folds();
       const survivor = this.mergeAround(this.foldComcatTwins(node, ingestTime, merges), ingestTime, merges);
-      return { node: survivor, changed: true, revision: survivor.revision, merges };
+      return { node: survivor, changed: true, revision: survivor.revision, merges: merges.list };
     }
     // A revision of a row that represents nothing: the event is unchanged, the row is not (rowOnly).
     return { node, changed: false, revision: node.revision, merges: [], ...(rowRevised ? { rowOnly: true } : {}) };
@@ -2047,7 +2175,7 @@ export class Resolver {
     const dense = this.isDense(raw.lat, raw.lon);
     let best: EventNode | null = null;
     let bestKm = Infinity;
-    for (const fid of this.candidates(raw)) {
+    for (const fid of this.candidates(raw, around(raw.eventTimeMs, TEMPORAL_MS))) {
       const node = this.eventMap.get(fid);
       if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
       const d = haversineKm(raw.lat, raw.lon, node.lat, node.lon);
@@ -2127,17 +2255,15 @@ export class Resolver {
    *  LATE_TWIN_KM of the copy, the widest identity window, among the hot window's events. */
   private copyHome(copy: RawObs, from: EventNode): { node: EventNode; row: ProvenanceRow } | null {
     let best: { node: EventNode; row: ProvenanceRow; km: number } | null = null;
-    for (const cell of gatherCellKeys(copy.lat, copy.lon, LATE_TWIN_KM, GRID_CELL_DEG)) {
-      for (const fid of this.geo.get(cell) ?? []) {
-        const node = this.eventMap.get(fid);
-        if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
-        for (const row of node.provenance) {
-          if (row.provider === EMSC_PROVIDER || !Resolver.authoredCopy(copy, row)) continue;
-          const km = haversineKm(copy.lat, copy.lon, row.lat, row.lon);
-          if (best && (km > best.km || (km === best.km && node.feedId >= best.node.feedId))) continue;
-          if (this.sameProviderDistinct(copy, node)) continue;
-          best = { node, row, km };
-        }
+    for (const fid of this.geo.near(gatherCellKeys(copy.lat, copy.lon, LATE_TWIN_KM, GRID_CELL_DEG), around(copy.eventTimeMs, REID_DT_MS))) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || node === from || this.ctx(node)) continue;
+      for (const row of linkingRows(node.provenance)) {
+        if (row.provider === EMSC_PROVIDER || !Resolver.authoredCopy(copy, row)) continue;
+        const km = haversineKm(copy.lat, copy.lon, row.lat, row.lon);
+        if (best && (km > best.km || (km === best.km && node.feedId >= best.node.feedId))) continue;
+        if (this.sameProviderDistinct(copy, node)) continue;
+        best = { node, row, km };
       }
     }
     return best;
@@ -2154,7 +2280,7 @@ export class Resolver {
         const fid = native ? this.alias.get(`${p}:${native}`) : undefined;
         const other = fid ? this.resolveLive(fid) : undefined;
         if (!other || other === node || other.state !== 'live') continue;
-        if (other.provenance.some((r) => r.provider === p && r.nativeId === native) && !this.nodesDistinct(node, other)) return true;
+        if (other.provenance.some((r) => r.provider === p && r.nativeId === native && this.comcatClaimFits(raw, r)) && !this.nodesDistinct(node, other)) return true;
       }
       if (raw.provider === COMCAT_PROVIDER && id !== raw.providerEventId) {
         const other = this.comcatSibling(node, id);
@@ -2196,7 +2322,7 @@ export class Resolver {
    *  another id of the same ComCat event (comcatSibling: a ComCat row of one lists the other's ComCat id in `ids`), both
    *  inside the hot window. `hotOnly` (the heal): every fold needs both events inside the hot window. Bounded like
    *  mergeAround; off when merge=false. */
-  private foldComcatTwins(node: EventNode, ingestTime: string, merges: MergeRecord[], hotOnly = false): EventNode {
+  private foldComcatTwins(node: EventNode, ingestTime: string, merges: Folds, hotOnly = false): EventNode {
     if (!this.mergePass) return node;
     let cur = node;
     for (let round = 0; round < MERGE_MAX_ROUNDS && cur.state === 'live'; round++) {
@@ -2217,7 +2343,7 @@ export class Resolver {
       if (hotOnly && other.eventTimeMs < this.hotFloor) return null;
       if (this.contextBlocks(node, other)) return null;
       seen.add(other.feedId);
-      const link = Resolver.comcatLink(node, other, id) ?? Resolver.comcatLink(other, node, id);
+      const link = this.comcatLink(node, other, id) ?? this.comcatLink(other, node, id);
       if (!link || this.nodesDistinct(node, other)) return null;
       return { node: other, reason: `exact id: ComCat ${link} names ${id}, the id of the ${Resolver.comcatHolder(node, other, id)} report` };
     };
@@ -2245,10 +2371,11 @@ export class Resolver {
   }
 
   /** The native id of `lister`'s ComCat row that names `id` while `holder` holds a COMCAT_ID_PROVIDERS row of the
-   *  ComCat id `id`, or null. */
-  private static comcatLink(holder: EventNode, lister: EventNode, id: string): string | null {
-    if (!holder.provenance.some((r) => comcatIdOf(r.provider, r.nativeId) === id)) return null;
-    return lister.provenance.find((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).includes(id))?.nativeId ?? null;
+   *  ComCat id `id` that fits it (comcatClaimFits), or null. */
+  private comcatLink(holder: EventNode, lister: EventNode, id: string): string | null {
+    const held = holder.provenance.filter((r) => comcatIdOf(r.provider, r.nativeId) === id);
+    if (!held.length) return null;
+    return lister.provenance.find((r) => comcatIdsNamed(r.provider, r.nativeId, r.fields).includes(id) && held.some((h) => this.comcatClaimFits(h, r)))?.nativeId ?? null;
   }
 
   private static comcatHolder(a: EventNode, b: EventNode, id: string): string {
@@ -2427,9 +2554,7 @@ export class Resolver {
   }
 
   /** The live events of the hot window whose stored representative is a row the current rules never let represent
-   *  them while they hold another (outrankedRows: an out-of-region row of a REGION_RULES provider beside a partner's
-   *  own solution, round 26 review; supersededAutomaticRows: an automatic row beside its reviewed twin, round 27; a row
-   *  that only adds to its event beside an https source's, addsOnly). An
+   *  them while they hold another (outranked, or a row that only adds to its event beside an https source's, addsOnly). An
    *  event keeps its representative until one of its rows changes, so such an event, positioned before the rule, kept
    *  it (efd_01M4W5P9F0ZAGGCN86AH8ZGDTR, 2026-10-14 03:00: OVSICORI's automatic M4.2 174 km from EMSC's own M4.7).
    *  Each is re-derived (preferred) and moves a revision; event-time order, then feed id. Run before the heal (heal.ts
@@ -2445,7 +2570,7 @@ export class Resolver {
     for (const node of nodes) {
       const chosen = node.provenance.find((r) => r.chosen);
       if (!chosen) continue;
-      if (!this.addsOnly(chosen) && !Resolver.outrankedRows(node.provenance).has(chosen) && !this.supersededAutomaticRows(node.provenance).includes(chosen)) continue;
+      if (!this.addsOnly(chosen) && !this.outranked(node.provenance).has(chosen)) continue;
       if (this.preferred(node.provenance) === chosen) continue;
       this.reposition(node);
       node.revision += 1;
@@ -2458,23 +2583,24 @@ export class Resolver {
   /** Drop one provenance row from a live node: tombstone it when none is left, else re-derive
    *  the representative and run the merge pass (the solution may have moved; not when `fold` is false). */
   private withdrawRow(node: EventNode, idx: number, ingestTime: string, fold = true): IngestResult {
-    const [gone] = node.provenance.splice(idx, 1);
-    if (gone && REVIEWED_ID_WINDOWS.has(gone.provider)) this.reviewedIndex = null;
+    node.provenance.splice(idx, 1);
+    this.settleStrays(node);
     node.revision += 1;
     node.lastIngestTime = ingestTime;
     if (node.provenance.length === 0) {
       // Keep the alias so a later re-report can un-hide via the same id.
       node.state = 'tombstoned';
       this.deindexGeo(node.geohash, node.feedId);
+      this.trackReviewed(node);
       this.budget?.update(node);
       for (const a of node.aliases) this.retired.set(a, node.feedId);
       return { node, changed: true, revision: node.revision, merges: [] };
     }
     this.reposition(node);
     if (!fold) return { node, changed: true, revision: node.revision, merges: [] };
-    const merges: MergeRecord[] = [];
+    const merges = new Folds();
     const survivor = this.mergeAround(node, ingestTime, merges);
-    return { node: survivor, changed: true, revision: survivor.revision, merges };
+    return { node: survivor, changed: true, revision: survivor.revision, merges: merges.list };
   }
 
   // --- op:merge — post-revision re-evaluation (design §8.6) ---
@@ -2649,11 +2775,9 @@ export class Resolver {
     const near = (other: EventNode): boolean =>
       Math.abs(other.eventTimeMs - node.eventTimeMs) <= AUTHORITY_WINDOW.maxDtMs && haversineKm(node.lat, node.lon, other.lat, other.lon) <= AUTHORITY_MAX_KM;
     if (this.authoritySide(node)) {
-      for (const cell of gatherCellKeys(node.lat, node.lon, AUTHORITY_MAX_KM, GRID_CELL_DEG)) {
-        for (const fid of this.geo.get(cell) ?? []) {
-          const other = this.eventMap.get(fid);
-          if (other && other.mag != null && other.mag >= AUTHORITY_PARTNER_MIN_MAG - REID_MAG_TOLERANCE && near(other)) out.add(fid);
-        }
+      for (const fid of this.geo.near(gatherCellKeys(node.lat, node.lon, AUTHORITY_MAX_KM, GRID_CELL_DEG), around(node.eventTimeMs, AUTHORITY_WINDOW.maxDtMs))) {
+        const other = this.eventMap.get(fid);
+        if (other && other.mag != null && other.mag >= AUTHORITY_PARTNER_MIN_MAG - REID_MAG_TOLERANCE && near(other)) out.add(fid);
       }
       return out;
     }
@@ -2670,9 +2794,12 @@ export class Resolver {
   private mergeableNeighbours(node: EventNode): { node: EventNode; score: number }[] {
     if (node.eventTimeMs < this.hotFloor) return [];
     const out: { node: EventNode; score: number }[] = [];
-    const cands = this.pairPrefilterMs != null ? this.candidatesInTime(node, Resolver.timeRange(node), this.pairPrefilterMs) : this.candidates(node);
-    for (const r of node.provenance) for (const fid of this.revisedCandidates(r)) cands.add(fid);
-    for (const fid of this.farCandidates(node)) cands.add(fid);
+    const [first, last] = Resolver.timeRange(node);
+    const gapMs = this.pairPrefilterMs ?? Infinity;
+    const within: TimeRange = [first - gapMs, last + gapMs];
+    const cands = new Set(this.candidates(node, within));
+    for (const r of node.provenance) for (const fid of this.revisedCandidates(r, within)) cands.add(fid);
+    for (const fid of this.farCandidates(node, within)) cands.add(fid);
     for (const fid of this.authorityCandidates(node)) cands.add(fid);
     for (const other of this.reviewedTwinNodesOf(node)) cands.add(other.feedId);
     for (const fid of cands) {
@@ -2695,7 +2822,7 @@ export class Resolver {
   }
 
   /** The origin-time range of an event: its representative's and every row's. */
-  private static timeRange(n: EventNode): [number, number] {
+  private static timeRange(n: EventNode): TimeRange {
     let lo = n.eventTimeMs;
     let hi = n.eventTimeMs;
     for (const r of n.provenance) {
@@ -2734,7 +2861,7 @@ export class Resolver {
     const d = haversineKm(a.lat, a.lon, b.lat, b.lon);
     const dense = this.pairDense(a, b);
     if (this.revisedOnly(a, b, d, dense) != null) {
-      const pairs = a.provenance.flatMap((ra) => b.provenance.filter((rb) => Resolver.revisedIdPair(ra, rb) || this.reviewedTwin(ra, rb)).map((rb) => [ra, rb] as const));
+      const pairs = linkingRows(a.provenance).flatMap((ra) => linkingRows(b.provenance).filter((rb) => Resolver.revisedIdPair(ra, rb) || this.reviewedTwin(ra, rb)).map((rb) => [ra, rb] as const));
       const [ra, rb] = pairs.find(([x, y]) => Resolver.revisedIdPair(x, y)) ?? pairs[0]!;
       const rd = haversineKm(ra.lat, ra.lon, rb.lat, rb.lon);
       const rdt = Math.abs(ra.eventTimeMs - rb.eventTimeMs) / 1000;
@@ -2796,7 +2923,7 @@ export class Resolver {
    *  duplicate minted from scattered preliminary solutions is ever healed — and only while
    *  the node is inside the hot window (HOT_WINDOW_DAYS of event time, mergeableNeighbours):
    *  a duplicate whose next revision comes later stays two ids. Off when merge=false. */
-  private mergeAround(node: EventNode, ingestTime: string, merges: MergeRecord[]): EventNode {
+  private mergeAround(node: EventNode, ingestTime: string, merges: Folds): EventNode {
     if (!this.mergePass) return node;
     let cur = node;
     for (let round = 0; round < MERGE_MAX_ROUNDS && cur.state === 'live'; round++) {
@@ -2819,9 +2946,10 @@ export class Resolver {
    *  every run as the regular heal, with `maxFolds` (config HEAL_MAX_FOLDS_PER_RUN): once that many folds are made
    *  no further node is visited (a chain already started may add up to MERGE_MAX_ROUNDS − 1 more) and `capped` is
    *  set; the next run goes on from what is left. With `limit` it also stops before the first event past its time limit
-   *  (`capped`, and `stoppedAt` for the next run's `limit.after`). */
+   *  (`capped`, and `stoppedAt` for the next run's `limit.after`). A pass that came to its end is followed by the folds
+   *  through marked rows (foldStrayTwins). */
   heal(ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
-    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds, limit);
+    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds, limit, true);
   }
 
   /** The heal's pass over the live events behind `feedIds` only (each id followed to its live survivor): the
@@ -2840,24 +2968,25 @@ export class Resolver {
    *  before PF-5d, when nothing linked the two ids and a dense cell (The Geysers) joins only on a shared id. One
    *  `merges` list for the pass, like heal. A no-op when merge=false. */
   foldExactIdTwins(ingestTime: string): { merges: MergeRecord[]; survivors: EventNode[] } {
-    const merges: MergeRecord[] = [];
-    if (!this.mergePass) return { merges, survivors: [] };
+    const merges = new Folds();
+    if (!this.mergePass) return { merges: merges.list, survivors: [] };
     const byTimeThenId = (a: EventNode, b: EventNode): number =>
       a.eventTimeMs - b.eventTimeMs || (a.feedId < b.feedId ? -1 : a.feedId > b.feedId ? 1 : 0);
     const nodes = [...this.eventMap.values()]
       .filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && n.provenance.some((r) => COMCAT_ID_PROVIDERS.has(r.provider)))
       .sort(byTimeThenId);
     for (const node of nodes) if (node.state === 'live') this.foldComcatTwins(node, ingestTime, merges);
-    const survivors = [...new Set(merges.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
-    return { merges, survivors };
+    const survivors = [...new Set(merges.list.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
+    return { merges: merges.list, survivors };
   }
 
   /** mergeAround over the nodes `pick` returns, in event-time order (then feed id), in passes until one folds
    *  nothing: a node visited before its mutual partner formed (that partner was still paired with a better match)
-   *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. */
-  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
-    const merges: MergeRecord[] = [];
-    if (!this.mergePass) return { merges, survivors: [], capped: false, stoppedAt: null };
+   *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. `strays`:
+   *  foldStrayTwins comes last, unless a limit stopped the passes. */
+  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null, strays = false): FoldResult {
+    const merges = new Folds();
+    if (!this.mergePass) return { merges: merges.list, survivors: [], capped: false, stoppedAt: null };
     const deadline = limit ? limit.now() + limit.ms : Infinity;
     const after = limit?.after ? { id: limit.after.feed_id, ms: Date.parse(limit.after.event_time) } : null;
     const byTimeThenId = (a: EventNode, b: EventNode): number =>
@@ -2871,9 +3000,9 @@ export class Resolver {
     let stoppedAt: HealPosition | null = null;
     let last: HealPosition | null = limit?.after ?? null;
     for (let pass = 0; pass < HEAL_MAX_PASSES && !capped; pass++) {
-      const before = merges.length;
+      const before = merges.list.length;
       for (const node of ordered(pick())) {
-        if (merges.length >= maxFolds) {
+        if (merges.list.length >= maxFolds) {
           capped = true;
           break;
         }
@@ -2887,10 +3016,81 @@ export class Resolver {
         }
         if (node.state === 'live') this.mergeAround(this.foldComcatTwins(node, ingestTime, merges, true), ingestTime, merges);
       }
-      if (merges.length === before) break;
+      if (merges.list.length === before) break;
     }
-    const survivors = [...new Set(merges.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
-    return { merges, survivors, capped, stoppedAt };
+    if (strays && !capped) capped = this.foldStrayTwins(ingestTime, merges, maxFolds);
+    const survivors = [...new Set(merges.list.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
+    return { merges: merges.list, survivors, capped, stoppedAt };
+  }
+
+  /** `sourceTrust`, the heal's last step: two events that are one quake by a row marked as a stray (strayLink) fold. Such
+   *  a pair is what is left when a source moves its solution from one agency's to another's: the mark keeps the row from
+   *  taking its event along, and the other agency's event stands beside it. Each event folds with its best partner only,
+   *  when it is that partner's best too, and the pairs are all found before the first fold, so an event folds once a run
+   *  this way and never into a third one. True when `maxFolds` left a pair for the next run. */
+  private foldStrayTwins(ingestTime: string, merges: Folds, maxFolds: number): boolean {
+    if (!this.rules.sourceTrust) return false;
+    const best = new Map<EventNode, StrayLink>();
+    const better = (n: EventNode, l: StrayLink): void => {
+      const o = best.get(n);
+      if (!o || l.score < o.score || (l.score === o.score && l.key < o.key)) best.set(n, l);
+    };
+    for (const fid of this.strayEvents()) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || node.eventTimeMs < this.hotFloor || this.ctx(node)) continue;
+      for (const row of node.provenance) {
+        if (!row.stray) continue;
+        for (const id of this.geo.near(gatherCellKeys(row.lat, row.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG), around(row.eventTimeMs, TEMPORAL_MS))) {
+          const other = this.eventMap.get(id);
+          const link = other && other !== node && other.state === 'live' && !this.ctx(other) ? this.strayLink(node, row, other) : null;
+          if (!link) continue;
+          better(node, link);
+          better(link.other, link);
+        }
+      }
+    }
+    const pairs = [...new Set(best.values())].filter((l) => best.get(l.node) === l && best.get(l.other) === l);
+    pairs.sort((a, b) => a.node.eventTimeMs - b.node.eventTimeMs || (a.key < b.key ? -1 : 1));
+    for (const { node, other, reason } of pairs) {
+      if (merges.list.length >= maxFolds) return true;
+      this.mergeNodes(node, other, reason, ingestTime, merges);
+    }
+    return false;
+  }
+
+  /** Whether `row`, a stray of `node`, makes `other` the same quake, or null. The row is evidence of identity only: its
+   *  source gave both solutions for one quake.
+   *  - The row is one quake with the solution that represents `other`, another https source's, by the windows that put a
+   *    report in an event (sameQuakeRow, matches), and no cell is dense.
+   *  - The row did not go far in time: another agency's row that stands beside it is within STRAY_FOLD_DT_MS. A source
+   *    points its id at another quake now and then.
+   *  - The rows that stand do not contradict each other: all within STRAY_MAX_KM and TEMPORAL_MS, the two
+   *    representatives within LARGE_EVENT_MAX_DELTA and the reviewed-solution guard, and neither of them OVSICORI's or
+   *    NOA's from outside its region (every REGION_RULES provider, with an out-of-region window or without: located from
+   *    outside its network, such a solution may be far off).
+   *  - The limits of every fold: the AEC location join, two ids of one source, the row and day limits (nodesDistinct). */
+  private strayLink(node: EventNode, row: ProvenanceRow, other: EventNode): StrayLink | null {
+    const chosen = [node, other].map((n) => n.provenance.find((r) => r.chosen));
+    const rep = chosen[1];
+    if (!rep || this.addsOnly(rep) || catalogueOf(rep.provider) === catalogueOf(row.provider)) return null;
+    if (!Resolver.matches(row, rep) || !this.sameQuakeRow(rowAsReport(row), rep)) return null;
+    if ([node, other, row].some((s) => this.isDense(s.lat, s.lon))) return null;
+    if (!this.witnesses(row, node).some((o) => !o.stray && Math.abs(o.eventTimeMs - row.eventTimeMs) <= STRAY_FOLD_DT_MS)) return null;
+    const standing = linkingRows(other.provenance);
+    if (!linkingRows(node.provenance).every((a) => standing.every((b) => isNear(a, b, STRAY_MAX_KM)))) return null;
+    if (node.mag != null && other.mag != null && magsApart(node.mag, other.mag, LARGE_EVENT_MAX_DELTA)) return null;
+    if (this.magGuardBlocks(node, other) || chosen.some((r) => r && Resolver.outsideRegion(r))) return null;
+    if (Resolver.lifecycleLocationBlocks(node.provenance, node, other.provenance, other) || this.nodesDistinct(node, other)) return null;
+    const km = haversineKm(row.lat, row.lon, rep.lat, rep.lon);
+    const ms = Math.abs(row.eventTimeMs - rep.eventTimeMs);
+    const apart = `${haversineKm(node.lat, node.lon, other.lat, other.lon).toFixed(1)} km and ${(Math.abs(node.eventTimeMs - other.eventTimeMs) / 1000).toFixed(1)} s`;
+    return {
+      node,
+      other,
+      key: `${node.feedId} ${rowKey(row)} ${other.feedId}`,
+      score: km / LARGE_EVENT_MAX_KM + ms / TEMPORAL_MS,
+      reason: `marked row: ${row.provider} ${row.nativeId} of ${node.feedId} d=${km.toFixed(1)} km dt=${(ms / 1000).toFixed(1)} s from ${rep.provider} ${rep.nativeId} (events ${apart} apart)`,
+    };
   }
 
   /** Survivor = most providers → higher status → richer chosen solution → lower priority
@@ -2899,7 +3099,9 @@ export class Resolver {
   private survivorFirst(x: EventNode, y: EventNode): [EventNode, EventNode] {
     // The re-merge's pinned context never loses a fold (it is published already, or anchored by an older unit).
     if (this.pinned.has(x.feedId) !== this.pinned.has(y.feedId)) return this.pinned.has(x.feedId) ? [x, y] : [y, x];
-    const providers = (n: EventNode): number => new Set(n.provenance.map((r) => r.provider)).size;
+    // With `sourceTrust` a plain http source's row and a stray do not count.
+    const counts = (r: ProvenanceRow): boolean => !this.rules.sourceTrust || (!this.addsOnly(r) && !r.stray);
+    const providers = (n: EventNode): number => new Set(n.provenance.filter(counts).map((r) => r.provider)).size;
     const chosenRichness = (n: EventNode): number => {
       const c = n.provenance.find((r) => r.chosen);
       return c ? richness(c) : 0;
@@ -2921,12 +3123,15 @@ export class Resolver {
    *  state 'superseded', supersededBy, out of the spatial index. Both revisions bump, so a
    *  consumer keyed on (id, revision) sees both changes. The survivor's first-seen facts
    *  become the earlier of the two — the feed learned of this event when it saw either id. */
-  private mergeNodes(x: EventNode, y: EventNode, reason: string, ingestTime: string, merges: MergeRecord[]): EventNode {
+  private mergeNodes(x: EventNode, y: EventNode, reason: string, ingestTime: string, merges: Folds): EventNode {
     const [survivor, loser] = this.survivorFirst(x, y);
     const frozen = loser.provenance.map((r) => ({ ...r }));
     for (const r of loser.provenance) {
       const i = survivor.provenance.findIndex((s) => s.provider === r.provider && s.nativeId === r.nativeId);
-      if (i < 0) survivor.provenance.push(r);
+      if (i < 0) {
+        survivor.provenance.push(r);
+        if (r.stray) this.strayIds?.add(survivor.feedId);
+      }
       // Both hold the row (an anomaly the alias map normally prevents): the copy the provider updated last wins, as in
       // isOlderThanStored; later reports reached only the node its alias resolved to, which can be the loser. A row
       // without a stamp never replaces one (two unstamped rows keep the survivor's). reposition below re-derives `chosen`.
@@ -2934,8 +3139,9 @@ export class Resolver {
         survivor.provenance[i] = r;
       }
     }
+    this.settleStrays(survivor);
     for (const k of loser.aliases) if (!survivor.aliases.includes(k)) survivor.aliases.push(k);
-    for (const [k, v] of this.alias) if (v === loser.feedId) this.alias.set(k, survivor.feedId);
+    this.alias.repoint(loser.feedId, survivor.feedId);
     if (loser.firstIngestTime < survivor.firstIngestTime) survivor.firstIngestTime = loser.firstIngestTime;
     if (loser.firstSeenSeq >= 0 && (survivor.firstSeenSeq < 0 || loser.firstSeenSeq < survivor.firstSeenSeq)) {
       survivor.firstSeenSeq = loser.firstSeenSeq;
@@ -2948,10 +3154,12 @@ export class Resolver {
     loser.provenance = frozen;
     loser.state = 'superseded';
     loser.supersededBy = survivor.feedId;
+    this.foldedInto.add(survivor.feedId, loser.feedId);
     loser.revision += 1;
     loser.lastIngestTime = ingestTime;
+    this.trackReviewed(loser);
     this.budget?.update(loser);
-    merges.push({ survivor, loser, reason });
+    merges.add({ survivor, loser, reason });
     this.repointRetired(loser, survivor, ingestTime, merges);
     return survivor;
   }
@@ -2961,11 +3169,13 @@ export class Resolver {
    *  survivor: one retired in this same ingest just has its pending op:merge re-aimed (no
    *  second revision); one retired in an earlier run moves a revision and gets its own
    *  op:merge line, so its partition line and the change-log say where it went. */
-  private repointRetired(retired: EventNode, survivor: EventNode, ingestTime: string, merges: MergeRecord[]): void {
-    for (const n of this.eventMap.values()) {
-      if (n.state !== 'superseded' || n.supersededBy !== retired.feedId) continue;
+  private repointRetired(retired: EventNode, survivor: EventNode, ingestTime: string, merges: Folds): void {
+    for (const id of this.foldedInto.of(retired.feedId)) {
+      const n = this.eventMap.get(id)!;
+      this.foldedInto.delete(retired.feedId, id);
+      this.foldedInto.add(survivor.feedId, id);
       n.supersededBy = survivor.feedId;
-      const pending = merges.find((m) => m.loser === n);
+      const pending = merges.of(n);
       if (pending) {
         pending.survivor = survivor;
         pending.reason += `; then ${retired.feedId} folded into ${survivor.feedId}`;
@@ -2973,7 +3183,7 @@ export class Resolver {
       }
       n.revision += 1;
       n.lastIngestTime = ingestTime;
-      merges.push({ survivor, loser: n, reason: `re-point: ${retired.feedId} folded into ${survivor.feedId}` });
+      merges.add({ survivor, loser: n, reason: `re-point: ${retired.feedId} folded into ${survivor.feedId}` });
     }
   }
 }

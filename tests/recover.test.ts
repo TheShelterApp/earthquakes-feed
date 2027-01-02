@@ -231,5 +231,7 @@ test('aggregate.yml: the recover input is optional (the heartbeat dispatches wit
   assert.match(input, /required: false/);
   assert.match(input, /default: ''/);
   assert.match(yml, /\n {10}FEED_RECOVER: \$\{\{ inputs\.recover \}\}\n {8}run: npx --no-install tsx src\/aggregate\.ts\n/);
-  assert.equal((yml.match(/inputs\.recover/g) ?? []).length, 1, 'never interpolated into a script');
+  // The hydrate step's pace check reads it too. Both uses are env entries: never interpolated into a script.
+  const uses = yml.split('\n').filter((l) => l.includes('inputs.recover'));
+  assert.deepEqual(uses, Array(2).fill('          FEED_RECOVER: ${{ inputs.recover }}'));
 });

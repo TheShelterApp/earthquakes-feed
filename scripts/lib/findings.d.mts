@@ -49,6 +49,7 @@ export type RuleId =
   | 'feed:state-shadow'
   | 'feed:state-gc'
   | 'feed:state-backup'
+  | 'feed:state-versions'
   | 'feed:state-budget'
   | 'feed:state-quota'
   | 'feed:state-edge-block'

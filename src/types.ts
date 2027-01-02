@@ -42,6 +42,12 @@ export interface ProvenanceRow {
   doi: string | null;
   /** This provider's original field vocabulary for this report, as RawObs `fields`. */
   fields: Extra;
+  /** The report was read over plain http (config CLEARTEXT_PROVIDERS at that time), so the row only adds to its event
+   *  until the source reports it over https. Event map only, like `stray`: no published file has either. */
+  cleartext?: true;
+  /** A revision took this row away from every other agency's row of its event: it does not represent the event and links
+   *  it to no other (Resolver.strays), until the rows match again. */
+  stray?: true;
 }
 
 /** The persisted per-event state (node of the event_map). */
@@ -193,6 +199,10 @@ export interface ProviderStatus {
   /** Rows of the live answer inside the hot window left out over the source's row cap, the oldest origins
    *  (src/row-cap.ts); absent when none was. */
   row_cap?: number;
+  /** Rows of the live answer inside the hot window left out because the answer lists their id more than once
+   *  (src/row-cap.ts oneRowPerId; a plain http source's among the rows an https source's event takes); absent when none
+   *  was. */
+  duplicate_ids?: number;
   /** Reports of a source asked over plain http that no event of an https source takes (src/cleartext.ts); absent when
    *  none was held. */
   cleartext_held?: number;

@@ -3,7 +3,7 @@ import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
+import { CLEARTEXT_PROVIDERS, CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LATE_WITHHELD_MAX, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
 import { HISTORY_FILE_WARN_BYTES, appendObservations, eventDayKey, loadState, saveEventMap, saveMeta } from './bitemporal.js';
 import { liveFloor } from './event-map-store.js';
 import { onboardStep } from './onboard.js';
@@ -21,7 +21,8 @@ import { frozenProviders, loadActivity, saveActivity, silentProviders, soonestLe
 import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
-import { capRows } from './row-cap.js';
+import { capRows, oneRowPerId, placedRowsFirst, type DedupedRows } from './row-cap.js';
+import { loadLateWithheld, retryLateWithheld, saveLateWithheld } from './late-withheld.js';
 import { joinCleartextRows, splitCleartext } from './cleartext.js';
 import { DayBudget, LogLimit, loadLogCounts, saveLogCounts } from './budget.js';
 import type { ProviderStatus, RawObs } from './types.js';
@@ -70,6 +71,12 @@ function sumCounts(a: Readonly<Record<string, number>>, b: Readonly<Record<strin
 }
 
 async function main(): Promise<void> {
+  // The state store's write pace (src/state-pace.ts): a held run loads, fetches and writes nothing, so every cursor and
+  // watermark stays and persist has nothing to upload. A dispatched recovery is not held.
+  if (process.env.FEED_STATE_HOLD === 'true' && !process.env.FEED_RECOVER?.trim()) {
+    logLine("aggregate: waiting for the state store's write pace: nothing fetched or written this run");
+    return;
+  }
   const nowMs = Date.now();
   const ingestTime = process.env.RUN_INGEST_TIME ?? isoFromMs(nowMs);
   const all = loadRegistry();
@@ -151,16 +158,25 @@ async function main(): Promise<void> {
   const recovered = new Set<RawObs>(recovery?.rows ?? []);
   const futureCeil = nowMs + FUTURE_LEEWAY_MS;
   const hot = (r: RawObs): boolean => r.eventTimeMs >= hotFloor && r.eventTimeMs <= futureCeil;
-  const answered = outcomes.flatMap((o) => o.obs);
-  const fetchedRows = answered.length + recovered.size;
+  const fetchedRows = outcomes.reduce((n, o) => n + o.obs.length, 0) + recovered.size;
+  // One row per id in one answer (src/row-cap.ts oneRowPerId), over the rows of the hot window: status `duplicate_ids`.
+  // A plain http source's rows are chosen later, among those an https source's event takes (joinCleartextRows). The
+  // sweeps' answers already hold one row per id (sweep-cursor.ts).
+  const duplicates = { total: 0, byProvider: {} as Record<string, number>, ids: [] as string[] };
+  const count = (d: DedupedRows): RawObs[] => {
+    duplicates.total += d.total;
+    duplicates.byProvider = sumCounts(duplicates.byProvider, d.byProvider);
+    duplicates.ids.push(...d.repeated);
+    return d.rows;
+  };
+  const answeredHot = outcomes.flatMap((o) => count((CLEARTEXT_PROVIDERS.has(o.provider) ? placedRowsFirst : oneRowPerId)(o.obs.filter(hot))));
+  const recoveredHot = count(oneRowPerId([...recovered].filter(hot)));
   // At most the newest FETCH_LIMIT rows (or the registry's `maxRows`) of one source's answer (src/row-cap.ts): status
   // `row_cap`. Recovered rows come from a hand-dispatched run's own short list of ids and do not count.
-  const answeredHot = answered.filter(hot);
   const capped = capRows(answeredHot, configMap(all));
   if (capped.total) console.warn(annotate('warning', `aggregate: left out the oldest ${capped.total} rows of answers over their source's row cap: ${JSON.stringify(capped.byProvider)}`, 'Row cap'));
-  const recoveredHot = [...recovered].filter(hot);
   const inWindow = [...capped.rows, ...recoveredHot];
-  const staleDropped = fetchedRows - answeredHot.length - recoveredHot.length;
+  const staleDropped = fetchedRows - duplicates.total - answeredHot.length - recoveredHot.length;
   // Coordinate backstop across all three ingest paths — never silent: a nonzero
   // bad_coords_dropped in status names the scale so a provider regression is visible.
   // Coordinate-less reports (quality.ts isCoordinateless: 0,0 with M0 or none) never enter as
@@ -242,12 +258,7 @@ async function main(): Promise<void> {
     const id = r.spec.provider.id;
     if ((heldAll[id] ?? 0) > (heldLive[id] ?? 0)) keepCursor(r, cursors[r.key]);
   }
-  const revisions = sweep.revisions;
-  const lateMinted = sweep.lateMinted.length;
   const lateWithheld = sweep.lateWithheld.length;
-  for (const m of sweep.lateMinted) {
-    logLine(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
-  }
   for (const w of sweep.lateWithheld) {
     logLine(`  late withheld ${w.provider}:${w.providerEventId} M${w.mag ?? '?'} ${w.eventTime}: beside ${w.nearFeedId} [${w.nearProviders.join(',')}] ${w.km.toFixed(1)} km ${w.dtS.toFixed(1)} s`);
   }
@@ -278,6 +289,23 @@ async function main(): Promise<void> {
       comcatTwinsWithdrawn++;
     }
   }
+  // The late reports withheld beside another source's event, this run's and the earlier runs', looked at once more now that
+  // the deletes are in (src/late-withheld.ts): status `late_withheld_kept` counts those that stay.
+  const withheldReports = loadLateWithheld(paths.lateWithheld, nowMs);
+  if (withheldReports.unreadable) console.warn(annotate('warning', `left out ${withheldReports.unreadable} unreadable entries of ${relative(DATA_DIR, paths.lateWithheld)}`, 'Late reports'));
+  const retried = retryLateWithheld(resolver, log, withheldReports.reports, {
+    withheld: sweep.lateWithheld.map((w) => w.report),
+    deletes: [...deletes, ...zeroed],
+    watermarks: state.watermarks,
+    ingestTime,
+    nowMs,
+  });
+  if (retried.dropped) console.warn(annotate('warning', `dropped the oldest ${retried.dropped} withheld late reports, over the ${LATE_WITHHELD_MAX} kept`, 'Late reports'));
+  const revisions = sweep.revisions + retried.revisions;
+  const lateMinted = sweep.lateMinted.length + retried.lateMinted.length;
+  for (const m of [...sweep.lateMinted, ...retried.lateMinted]) {
+    logLine(`  late mint ${m.feedId} ${m.provider}:${m.providerEventId} M${m.mag ?? '?'} ${m.eventTime} (${m.lagDays.toFixed(1)} d) ${m.place ?? ''}`);
+  }
   // FEED-5: preliminary rows whose reviewed solution is in the map or in this run's answer leave their events
   // (op:tombstone with a reason), on days the manifest does not call frozen. Before the reports below join: an event that
   // still holds the preliminary row would not take the reviewed report, another id of the same source.
@@ -296,6 +324,11 @@ async function main(): Promise<void> {
     },
     limit: logLimit,
   });
+  count(joins.once);
+  if (duplicates.total) {
+    const ids = duplicates.ids.slice(0, 10).join(', ') + (duplicates.ids.length > 10 ? ', …' : '');
+    console.warn(annotate('warning', `aggregate: left out ${duplicates.total} rows of ids listed more than once in one answer: ${JSON.stringify(duplicates.byProvider)} (${ids})`, 'Repeated ids'));
+  }
   if (joins.heldTotal) logLine(`aggregate: held ${joins.heldTotal} reports of plain http sources, no https source reports their event: ${JSON.stringify(joins.held)}`);
   const budgetDropped = [sweepInBudget.droppedBy, joined.droppedBy, budget.refused, logLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
   const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
@@ -326,6 +359,11 @@ async function main(): Promise<void> {
   for (const c of resolver.rehomedCopies) logLine(`  copy re-homed ${c}`);
   // EMSC rows moved by the re-point guard (Resolver.rehomeStranded, round 14): status `rows_rehomed`.
   for (const c of resolver.rehomedStranded) logLine(`  re-pointed row re-homed ${c}`);
+  // Revisions that left the other sources' rows of their event behind (Resolver.strays; status `rows_strayed`), and joins
+  // by a ComCat id of a report too far from the row that names it (Resolver.claimHolds; status `id_joins_refused`).
+  for (const c of resolver.strayed) logLine(`  row marked as a stray ${c}`);
+  for (const c of resolver.movesHeld) logLine(`  revision of a plain http source held ${c}`);
+  for (const c of resolver.claimsRefused) logLine(`  join by ComCat id refused ${c}`);
 
   if (tally.bad_coords) {
     console.warn(
@@ -363,6 +401,7 @@ async function main(): Promise<void> {
     const open = breakers.index[o.provider] ? breakerStatus(breakers.index[o.provider]!) : undefined;
     if (open && !o.status.breaker) providers[o.provider] = { ...providers[o.provider]!, breaker: open };
     if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
+    if (duplicates.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, duplicate_ids: duplicates.byProvider[o.provider] };
     const left = budgetDropped[o.provider] ?? 0;
     const held = logLimit.held[o.provider] ?? 0;
     if (joins.held[o.provider]) providers[o.provider] = { ...providers[o.provider]!, cleartext_held: joins.held[o.provider] };
@@ -446,6 +485,7 @@ async function main(): Promise<void> {
     rows_rejected: rejected.total,
     fields_dropped: dropped.total,
     row_cap: capped.total,
+    duplicate_ids: duplicates.total,
     rows_held: rowsHeld,
     budget_dropped: budgetDroppedTotal,
     budget_trimmed: budgetTrimmed,
@@ -461,6 +501,7 @@ async function main(): Promise<void> {
     revisions,
     late_minted: lateMinted,
     late_withheld: lateWithheld,
+    late_withheld_kept: withheldReports.reports.size,
     tombstoned,
     comcat_twins_withdrawn: comcatTwinsWithdrawn,
     twin_withheld: twinWithheld.length,
@@ -472,6 +513,8 @@ async function main(): Promise<void> {
     copies_rehomed: resolver.rehomedCopies.length,
     rows_rehomed: resolver.rehomedStranded.length,
     rows_revised: log.rowsRevised,
+    ...(resolver.strayed.length ? { rows_strayed: resolver.strayed.length } : {}),
+    ...(resolver.claimsRefused.size ? { id_joins_refused: resolver.claimsRefused.size } : {}),
     ...(feedSide.regularHeal ? { heal_merged: feedSide.regularHeal.merged, ...(feedSide.regularHeal.capped ? { heal_capped: true } : {}) } : {}),
     ...(heal ? { heal } : {}),
     ...(correction ? { correction } : {}),
@@ -497,6 +540,7 @@ async function main(): Promise<void> {
   saveActivity(paths.providerActivity, activity);
   saveBreakers(paths.providerBreakers, breakers.index);
   saveLogCounts(paths.logCounts, logLimit.counts());
+  saveLateWithheld(paths.lateWithheld, withheldReports.reports);
   saveSweepCursors(DATA_DIR, nextCursors(cursors, sweepRuns));
 
   // Onboard a newly-added source's recent live window [liveDay, now-lookback] into the
@@ -526,6 +570,7 @@ async function main(): Promise<void> {
       (rejected.total ? ` rows_rejected=${rejected.total}` : '') +
       (dropped.total ? ` fields_dropped=${dropped.total}` : '') +
       (capped.total ? ` row_cap=${capped.total}` : '') +
+      (duplicates.total ? ` duplicate_ids=${duplicates.total}` : '') +
       (rowsHeld ? ` rows_held=${rowsHeld}` : '') +
       (budgetDroppedTotal ? ` budget_dropped=${budgetDroppedTotal}` : '') +
       (budgetTrimmed ? ` budget_trimmed=${budgetTrimmed}` : '') +

@@ -312,7 +312,7 @@ test('first solutions: an answer over its cap is asked for once, under the day o
 
 test('source requests go through fetch-body.ts: no other file fetches or reads a whole body', () => {
   // These talk to the project's own services (GitHub, R2, the state store, the published feed), never to a source.
-  const own = new Set(['r2.ts', 'state-store.ts', 'state-gc.ts', 'state-rehearsal.ts', 'live-baseline.ts']);
+  const own = new Set(['r2.ts', 'state-store.ts', 'state-sources.ts', 'state-rehearsal.ts', 'live-baseline.ts']);
   for (const dir of ['../src', '../scripts']) {
     const root = fileURLToPath(new URL(dir, import.meta.url));
     for (const file of readdirSync(root, { recursive: true, encoding: 'utf8' })) {

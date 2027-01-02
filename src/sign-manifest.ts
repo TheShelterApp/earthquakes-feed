@@ -4,6 +4,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { Ed25519Signer, decodePkcs8 } from '@theshelter/signing';
 import { annotate } from './actions-log.js';
+import { readAreaHistory } from './area-history.js';
 import { DATA_DIR, PUBLIC_DIR, SCHEMA_DIR, dataPaths } from './config.js';
 import { DEFAULT_KID, buildManifestV2, envelopeKeyCheck, manifestV2Bytes, sha256Hex, signManifestV2, type ManifestV1, type TilesPointer } from './manifest-v2.js';
 import { activeProviders, loadRegistry } from './providers.js';
@@ -34,6 +35,9 @@ const tilesFile = process.env.TILES_POINTER;
 const tiles: TilesPointer | null = tilesFile && existsSync(tilesFile) ? (JSON.parse(readFileSync(tilesFile, 'utf8')) as TilesPointer) : null;
 if (tilesFile && !tiles) console.warn(annotate('warning', `TILES_POINTER ${tilesFile} not found — tiles: null`));
 
+// The pointer the area-history step keeps in the data checkout; null (no `area_history`) when there is none or it is malformed.
+const areaHistory = readAreaHistory(DATA_DIR).pointer;
+
 // SD-E3: the current UTC day's change-log, if derive wrote one (v1/changes/<day>.ndjson).
 const changesDay = new Date(v1.generated).toISOString().slice(0, 10);
 const changesPath = `v1/changes/${changesDay}.ndjson`;
@@ -53,6 +57,7 @@ const manifest = buildManifestV2({
   dataCommit,
   tiles,
   providerCount: activeProviders(loadRegistry()).length,
+  areaHistory,
   ...(changes ? { changes } : {}),
   // When R2 is the data origin (SD-E2) the manifest advertises it first; absent → Pages/mirrors only.
   ...(process.env.R2_PUBLIC_BASE ? { r2PublicBase: process.env.R2_PUBLIC_BASE } : {}),
@@ -88,5 +93,5 @@ writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(envelope) + '\n');
 
 const bytes = manifestV2Bytes(manifest);
 console.log(
-  `sign-manifest: v2/manifest.json kid=${kid} key=${check} payload=${bytes.byteLength}B sha256=${sha256Hex(bytes).slice(0, 16)}… data_commit=${dataCommit.slice(0, 8)} partitions=${manifest.partitions.length} summaries=${Object.keys(manifest.summaries).length} tiles=${tiles ? tiles.version : 'none'} stats=${manifest.stats ? manifest.stats.sha256.slice(0, 8) : 'none'}`,
+  `sign-manifest: v2/manifest.json kid=${kid} key=${check} payload=${bytes.byteLength}B sha256=${sha256Hex(bytes).slice(0, 16)}… data_commit=${dataCommit.slice(0, 8)} partitions=${manifest.partitions.length} summaries=${Object.keys(manifest.summaries).length} tiles=${tiles ? tiles.version : 'none'} area_history=${areaHistory ? areaHistory.commit.slice(0, 8) : 'none'} stats=${manifest.stats ? manifest.stats.sha256.slice(0, 8) : 'none'}`,
 );

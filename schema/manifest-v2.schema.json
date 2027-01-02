@@ -229,6 +229,30 @@
         }
       ]
     },
+    "area_history": {
+      "description": "The pointer to the area-history index, stats/index.json of TheShelterApp/region-tiles (APIs.md, Area history): the full sha of the commit it was read at (never a branch), and the sha256 and size of its exact bytes. Its `files` names the sha256 and size of every country file of the same commit. Absent when no good index has been read.",
+      "type": "object",
+      "required": [
+        "commit",
+        "index_sha256",
+        "index_bytes"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "index_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "index_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        }
+      }
+    },
     "stats": {
       "description": "The statistics index (APIs.md, Statistics): its path, URL, bytes and sha256; the index lists every stats file with its sha256. null when the run published none.",
       "oneOf": [

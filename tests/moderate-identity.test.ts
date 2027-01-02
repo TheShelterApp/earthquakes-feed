@@ -215,7 +215,8 @@ test('a re-id joins the event holding its twin, not another event through the mo
     assert.equal(r.ingest(obs('ingv', '46000001', twin), '2026-10-02T04:36:00Z').node, usgs, 'the first id joins through the moderate-event window');
     const geonet = r.ingest(obs('geonet', '2026p741999', { mag: 5.7, lat: north(-24.8, 75), eventTimeMs: T0 - 1_000 }), '2026-10-02T04:36:00Z').node;
     assert.notEqual(geonet, usgs, 'GeoNet’s event is 75 km from USGS’s: its own at first sight');
-    const reid = r.ingest(obs('ingv', '46000002', twin), '2026-10-02T04:41:00Z');
+    // 1.5 s from its twin's origin time, inside the 2 s a re-id may differ by.
+    const reid = r.ingest(obs('ingv', '46000002', { ...twin, eventTimeMs: twin.eventTimeMs + 1_500 }), '2026-10-02T04:41:00Z');
     return { map, usgs, geonet, reid };
   };
   const e1 = run(liveIdentityRules(1));

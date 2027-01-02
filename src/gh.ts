@@ -31,9 +31,10 @@ const NOT_FOUND = /HTTP 404|Not Found|could not find|no assets? to download/i;
  */
 export const isTransientNetGhError = (msg: string): boolean => isTransientGhError(msg) && !NOT_FOUND.test(msg);
 
-function ghRetryWith(args: string[], attempts: number, transient: (msg: string) => boolean): string {
+function ghRetryWith(args: string[], attempts: number, transient: (msg: string) => boolean, beforeAttempt?: () => void): string {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
+    beforeAttempt?.();
     try {
       return gh(args);
     } catch (e) {
@@ -53,10 +54,10 @@ function ghRetryWith(args: string[], attempts: number, transient: (msg: string) 
  * upload/download endpoints 404 (or 5xx/429) for a short window right after a release is
  * created — GitHub eventual consistency. A bare call then aborts the entire archive run
  * mid-way (2026-01 upload: `HTTP 404 .../releases/<id>/assets`). Non-transient errors
- * still fail loudly on the first try.
+ * still fail loudly on the first try. `beforeAttempt` runs before each try (a download removes what the last one left).
  */
-export function ghRetry(args: string[], attempts = 5): string {
-  return ghRetryWith(args, attempts, isTransientGhError);
+export function ghRetry(args: string[], attempts = 5, beforeAttempt?: () => void): string {
+  return ghRetryWith(args, attempts, isTransientGhError, beforeAttempt);
 }
 
 /** As `ghRetry`, but a not-found answer is final (see `isTransientNetGhError`). */

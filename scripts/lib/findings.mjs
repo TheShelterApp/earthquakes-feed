@@ -506,12 +506,14 @@ export const RULES = Object.freeze({
     limits: { artifact: 'state-shadow', workflows: ['aggregate.yml', 'derive.yml'], runs: 3, holdMs: 2 * HOUR },
   }),
   'feed:state-gc': rule('feed:state-gc', {
-    title: 'state store GC not running',
+    title: 'state store GC not deleting',
     // No successful state-gc.yml run (its artifact state-gc, uploaded only by a run that completed, dry or not) in
     // maxAgeMs, or none on record (state-gc.yml keeps the artifact for retentionMs): the bucket grows by about 0.1 GB a
-    // day without it, toward the free tier's 10 GB.
+    // day without it, toward the free tier's 10 GB. Also when the newest run was held (its marker's `hold`: a doubt
+    // about the keep set or the copies, src/state-gc.ts) or more than maxUnverified old blobs have no verified copy in
+    // a published Release: those are kept, so the bucket grows as if GC did not run.
     board: 'feed', class: 'capacity', severity: 'P2', key: 'feed:state-gc', check: 'gh-capacity',
-    limits: { artifact: 'state-gc', workflows: ['state-gc.yml'], retentionMs: 7 * DAY, maxAgeMs: 3 * DAY },
+    limits: { artifact: 'state-gc', workflows: ['state-gc.yml'], retentionMs: 7 * DAY, maxAgeMs: 3 * DAY, maxUnverified: 500 },
   }),
   'feed:state-backup': rule('feed:state-backup', {
     title: 'state store backup behind',
@@ -524,6 +526,17 @@ export const RULES = Object.freeze({
     board: 'feed', class: 'redundancy', severity: 'P2', key: 'feed:state-backup', check: 'gh-redundancy',
     limits: { artifact: 'state-backup', workflows: ['state-backup.yml'], retentionMs: 90 * DAY, p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY },
   }),
+  'feed:state-versions': rule('feed:state-versions', {
+    title: 'state store versions not copied',
+    // The versions of the state between the midnights, which state-backup.yml's second step copies to Releases
+    // (src/state-versions.ts; its marker names `through`, the newest UTC day copied). The end of that day older than
+    // p2AfterMs: P2, than p1AfterMs: P1, unless a marker younger than catchUpMs sealed days in its run (the step works
+    // through a backlog 12 days at a time). P1 when the newest restore check failed: a state could not be put together
+    // from the Releases. P2 for versions the store no longer had when their day was copied. No marker on record: P2.
+    // Only markers of scheduled or dispatched runs of `workflows` on main count.
+    board: 'feed', class: 'redundancy', severity: 'P2', key: 'feed:state-versions', check: 'gh-redundancy',
+    limits: { artifact: 'state-versions', workflows: ['state-backup.yml'], retentionMs: 90 * DAY, p2AfterMs: 36 * HOUR, p1AfterMs: 7 * DAY, catchUpMs: 24 * HOUR },
+  }),
   'feed:state-budget': rule('feed:state-budget', {
     title: 'state store near a free-tier ceiling',
     // The state Worker's GET /v1/budget (an OIDC token of the health workflow): today's Class A or Class B operations,
@@ -531,12 +544,17 @@ export const RULES = Object.freeze({
     // free tier (owner decision: never pay). Since storage phase 4.0 the Worker refuses background work (GC, backup,
     // history, first-solutions, stats, health) above 60 % of a ceiling and the feed (aggregate, derive, restore) only
     // above 95 %, so `share` is the background line: the row opens when background jobs start being refused. P1 when
-    // the critical lane was refused today (used.refused_critical: the feed itself), and a member `requests` when this
-    // Worker served more than requestsPerDay (the account's 100,000 Workers requests a day are shared with the platform).
+    // the stored bytes pass storedP1Share (only GC lowers them, and about 0.1 GB a day is written) or the critical lane
+    // was refused today (used.refused_critical: the feed itself), and a member `requests` when this Worker served more
+    // than requestsPerDay (the account's 100,000 Workers requests a day are shared with the platform).
     // The same snapshot carries used.reflog_collisions (protocol 2: a ref swapped onto a taken reflog slot, an
     // integrity alarm the Worker's log alone would not raise): member `reflog`, P1, until 4.3 gives the refs their own rows.
     board: 'feed', class: 'capacity', severity: 'P2', key: 'feed:state-budget', check: 'gh-capacity',
-    limits: { url: 'https://feed-state.theshelter.app/v1/budget', audience: 'earthquakes-feed-state', share: 0.6, requestsPerDay: 10_000 },
+    // Also P2, member `pace`: over writtenBytes written today, three quarters of the feed's write pace for a day
+    // (dayBytes; src/config.ts STATE_WRITE_DAY_BYTES), where its runs start to wait or soon will; and, at any count,
+    // when the newest aggregate run waited (its hydrate marker's `pace`, the artifact state-shadow). The next run that
+    // ingests clears that.
+    limits: { url: 'https://feed-state.theshelter.app/v1/budget', audience: 'earthquakes-feed-state', share: 0.6, storedP1Share: 0.8, requestsPerDay: 10_000, writtenBytes: 192 * 1024 * 1024, dayBytes: 256 * 1024 * 1024 },
   }),
   'feed:state-quota': rule('feed:state-quota', {
     title: 'state store refused by the Cloudflare platform',

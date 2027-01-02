@@ -114,6 +114,18 @@ runs:
         DATA_DIR: .data
         PUBLIC_DIR: public
       run: npx --no-install tsx src/validate.ts
+    - name: Area history pointer
+      # The commit, sha256 and size of region-tiles' stats/index.json, for the signed manifest (src/area-history.ts;
+      # APIs.md "Area history"). Kept in knowledge/index/area_history.json, which the commit below stages, and asked again
+      # only every 6 h (an hour after a failed attempt): 4 API requests a day and at most 4 raw ones, 24 of each while
+      # every attempt fails; the other runs make none. At most 20 s of requests; any failure keeps the last good pointer
+      # and never the run. The token only raises the API's rate limit (the repository is public); the raw host gets none.
+      shell: bash
+      env:
+        DATA_DIR: .data
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        npx --no-install tsx src/area-history.ts || echo '::warning::area-history: the step failed; the kept pointer stays'
     - name: Commit & push derived views
       shell: bash
       working-directory: .data
@@ -150,7 +162,8 @@ runs:
     - name: Sign v2 manifest (Ed25519 envelope pinned to the data commit)
       # Skips with a warning until FEED_SIGNING_KEY exists — v1 keeps publishing either way.
       # The tiles pointer is fetched so the manifest can vouch for the offline bundle; if the
-      # fetch fails the manifest says tiles: null rather than failing the run.
+      # fetch fails the manifest says tiles: null rather than failing the run. The area-history pointer comes from the
+      # data checkout (the step above the commit).
       # The envelope is checked against the published key of its kid (envelopeKeyCheck): on a mismatch no v2 manifest
       # is written, `v2_failed` is set, and the job fails in the last step, after the Pages deploy (as for R2).
       id: sign

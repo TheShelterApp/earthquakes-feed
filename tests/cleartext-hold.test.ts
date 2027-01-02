@@ -139,10 +139,25 @@ test('a joined row that changes its magnitude and place changes its own row and 
   const [event] = live(feed.map);
   const of = (n: EventNode): unknown[] => [n.feedId, n.eventTimeMs, n.lat, n.lon, n.depth, n.mag, n.magType, n.status, n.place, n.chosenProvider, n.revision, n.geohash];
   const before = of(event!);
-  const { lines } = feed.run([obs('emsc', 'e1'), koeri('koeri-1', { mag: 9, lat: 41, lon: 29, place: 'ISTANBUL' })]);
+  const { lines } = feed.run([obs('emsc', 'e1'), koeri('koeri-1', { mag: 4, lat: 39.6, lon: 29, place: 'ISTANBUL' })]);
   assert.deepEqual(of(live(feed.map)[0]!), before);
   assert.deepEqual(lines.map((l) => [l.op, l.provider, l.revision]), [['observe', 'koeri', event!.revision]], 'the row’s own line');
   assert.equal(feed.map.size, 1);
+});
+
+test('a revision that leaves every https row of its event behind is held: the stored row stays, run after run', () => {
+  for (const auth of ['KOERI', 'AFAD']) {
+    const feed = new Feed();
+    const emsc = obs('emsc', 'e1', { fields: { auth } });
+    feed.run([emsc, koeri('koeri-1')]);
+    const before = JSON.stringify([...feed.map]);
+    for (const over of [{ lat: 41 }, { mag: 9 }, { eventTimeMs: AT + 90_000 }]) {
+      const { lines, held } = feed.run([emsc, koeri('koeri-1', over)]);
+      assert.deepEqual([lines.length, held], [0, 1], JSON.stringify(over));
+      assert.equal(JSON.stringify([...feed.map]), before);
+    }
+    assert.equal(feed.run([emsc, koeri('koeri-1', { lat: 39.4 })]).lines.length, 1, 'a revision that stays with them is stored');
+  }
 });
 
 test('a plain http report beside a late ComCat event or an AEC report does not withhold it', () => {

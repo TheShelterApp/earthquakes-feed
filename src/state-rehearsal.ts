@@ -7,7 +7,7 @@ import { annotate, logLine } from './actions-log.js';
 import { saveEventMap } from './bitemporal.js';
 import { dataPaths } from './config.js';
 import { blobSizes, dayFileName, eventMapFiles, hydrate, persist, readCanonicalDay, readGeneration } from './event-map-store.js';
-import { collect, gcCounts, GC_MIN_AGE_DAYS } from './state-gc.js';
+import { GC_LIST_AGE_DAYS, GC_LIST_MAX, GC_MIN_AGE_DAYS, gcCounts, runGc, type GcArchive, type GcResult } from './state-gc.js';
 import { backupMembers, compressBackup, decompressBackup, readTar, verifyBackup, writeTar } from './state-backup.js';
 import { gzipSync } from 'node:zlib';
 import {
@@ -30,6 +30,7 @@ import {
   type StateBackend,
   type StateRef,
 } from './state-store.js';
+import { blobOfMember, packPart, parseVersionsMarker, readVersions, verifyPart, versionsOf, versionsTag, type VersionRow, type VersionsManifest } from './state-versions.js';
 import type { EventNode } from './types.js';
 
 /**
@@ -39,8 +40,10 @@ import type { EventNode } from './types.js';
  * reads production's state. A temporary data root with a synthetic event map of REHEARSAL_DAYS days (feed ids unique
  * to the run, so every blob is new) is persisted, shadow-hydrated (no mismatch), changed and persisted again (one
  * upload), hydrated authoritatively into a second root (the same bytes), restored from a backup archive of its
- * generation (scripts/state-restore.ts's path), then GC runs as a dry run with the current generation as its keep set,
- * and the budget is read. Any failure exits 1.
+ * generation (scripts/state-restore.ts's path) and from an archive of its versions (src/state-versions.ts). Then GC
+ * runs with the current generation as its keep set: a dry run, and, on two blobs that rehearsals of at least
+ * GC_MIN_AGE_DAYS ago left behind, a run that deletes (rehearseGc). R2 sets a blob's age itself, so only such a blob is
+ * old; without two of them the step says that nothing was deleted. At the end the budget is read. Any failure exits 1.
  *
  * Then protocol 2 (storage phase 4.0, rehearseRefs): the lane refs on fresh `rehearsal-<run>-*` lanes, each property
  * the design's 4.0 gate names, observed and written to the job summary as a table (check, expected, observed,
@@ -144,10 +147,18 @@ export async function rehearse(backend: StateBackend, opts: { nowMs?: number; lo
     const restored = verifyBackup(archive);
     for (const e of Object.values(restored.generation.days)) await backend.put(e.blob, archive.get(casKey(e.blob))!);
     step(`restore: a backup archive of the generation verified and its ${Object.keys(restored.generation.days).length} blob(s) PUT again`);
+    // The versions between the midnights (src/state-versions.ts) on the same state: every blob the generation names, read
+    // from the store, packed, checked from the compressed bytes, and PUT again from its member.
+    const { rows } = versionsOf([{ oid: '0'.repeat(40), at: new Date(nowMs).toISOString(), text: genText }], null);
+    const read = await readVersions(backend, new Map(rows.map((r) => [r.blob, r.blob_bytes])));
+    if (read.missing.size) throw new Error(`versions: ${read.missing.size} blob(s) missing from the store`);
+    const pack = packPart(1, rows, (r) => rows.indexOf(r), read.blobs);
+    verifyPart(pack, rows);
+    const packed = readTar(decompressBackup(pack));
+    for (const r of rows) await backend.put(r.blob, blobOfMember(r, packed.get(r.member!)!, process.version));
+    step(`versions: ${rows.length} version(s) packed from the store, verified, and PUT again under their own addresses`);
     const current = Object.values(readGeneration(a)!.generation.days).map((e) => e.blob).sort();
-    const gc = await collect(backend, { keep: current, current, windowFrom: '', boundaries: [], holdReason: null }, { dryRun: true });
-    if (gc.skipped || gc.deleted !== 0) throw new Error(`GC dry run: ${gc.skipped ?? `deleted ${gc.deleted}`}`);
-    step(`GC dry run (keep = the current generation, min age ${GC_MIN_AGE_DAYS} days): ${gc.pages} page(s), ${gcCounts(gc)}`);
+    await rehearseGc(backend, current, nowMs, step);
     const budget = await backend.budget();
     step(`budget: ${budget ? budgetLine(budget) : `none (${backend.label} keeps no budget)`}`);
     return steps;
@@ -155,6 +166,66 @@ export async function rehearse(backend: StateBackend, opts: { nowMs?: number; lo
     rmSync(a, { recursive: true, force: true });
     rmSync(b, { recursive: true, force: true });
   }
+}
+
+/** A published Release in memory with an archive and a manifest of `blobs`, and the marker that names it: what the copies
+ *  of src/state-versions.ts are to GC. */
+function archiveInMemory(blobs: ReadonlyMap<string, Buffer>, nowMs: number): GcArchive {
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  const tag = versionsTag(day);
+  const rows = [...blobs.keys()].map((blob): VersionRow => ({ blob, blob_bytes: null, sha256: null, bytes: null, nodes: null, event_day: null, commit: null, at: null, head_seq: null }));
+  const assets = new Map<string, Buffer>();
+  const part = packPart(1, rows, (r) => rows.indexOf(r), blobs);
+  verifyPart(part, rows);
+  assets.set(`strays-${day}.p1.tar.zst`, part);
+  const manifest: VersionsManifest = {
+    format: 1,
+    kind: 'state-versions-strays',
+    day,
+    repo: 'rehearsal',
+    built: { run_id: null, at: new Date(nowMs).toISOString(), node: process.version, zlib: process.versions.zlib, zstd_level: 19, window_log: 27 },
+    parts: [{ name: `strays-${day}.p1.tar.zst`, bytes: part.length, sha256: sha256Hex(part), members: rows.length }],
+    blobs: rows,
+  };
+  const bytes = Buffer.from(`${JSON.stringify(manifest)}\n`);
+  const name = `strays-${day}.manifest.json`;
+  assets.set(name, bytes);
+  const marker = parseVersionsMarker({ first_day: day, through: null, index: { [`strays-${day}`]: { tag, name, sha256: sha256Hex(bytes), bytes: bytes.length } } });
+  return {
+    versionsMarker: async () => ({ status: 'found', marker, runId: 0 }),
+    publishedAssets: async (t) => (t === tag ? [...assets].map(([n, b]) => ({ name: n, size: b.length, state: 'uploaded', digest: `sha256:${sha256Hex(b)}` })) : null),
+    download: (_t, n) => assets.get(n)!,
+  };
+}
+
+/** GC on the store as it is (src/state-gc.ts runGc): the candidates named, one old blob with a copy deleted, one without
+ *  a copy kept, and none deleted before its age. */
+async function rehearseGc(backend: StateBackend, current: string[], nowMs: number, step: (s: string) => void): Promise<void> {
+  const plan = { keep: current, current, holdReason: null };
+  const probe = await backend.gc({ keep: current, current, cursor: null, minAgeDays: GC_MIN_AGE_DAYS, maxDeletes: GC_LIST_MAX, dryRun: true, list: true });
+  if (!probe.shas) throw new Error('GC: the store does not name what it selects: deploy the state Worker with the `list` option first (GC holds until then)');
+  const [copied, uncopied] = probe.shas;
+  const blobs = copied && uncopied ? await getBlobs(backend, [copied]) : new Map<string, Buffer>();
+  const archive = archiveInMemory(blobs, nowMs);
+  const run = async (what: string, want: { deleted: number; selected: number }, opts: { dryRun: boolean; minAgeDays?: number }): Promise<GcResult> => {
+    const r = await runGc(backend, plan, archive, { ...opts, now: () => nowMs });
+    const got = { deleted: r.deleting?.deleted ?? 0, selected: r.deleting?.wouldDelete ?? 0 };
+    if (r.hold || r.verified !== blobs.size || got.deleted !== want.deleted || got.selected !== want.selected) {
+      throw new Error(`GC ${what}: ${r.hold ?? `${r.verified} verified, ${got.selected} selected, ${got.deleted} deleted`}, expected ${blobs.size} verified, ${want.selected} selected, ${want.deleted} deleted`);
+    }
+    return r;
+  };
+  const dry = await run('dry run', { deleted: 0, selected: blobs.size }, { dryRun: true });
+  step(`GC dry run (keep = the current generation, candidates from ${GC_LIST_AGE_DAYS} days): ${dry.candidates} candidate(s), ${dry.verified} with a copy, ${dry.unverified} without; ${gcCounts(dry.listing!)}`);
+  if (!copied || !uncopied) {
+    step(`GC delete NOT REHEARSED: the store holds ${probe.shas.length} blob(s) older than ${GC_MIN_AGE_DAYS} days on its first page, 2 are needed (an earlier rehearsal's)`);
+    return;
+  }
+  await run('before its age', { deleted: 0, selected: 0 }, { dryRun: false, minAgeDays: 36_500 });
+  await run('delete', { deleted: 1, selected: 1 }, { dryRun: false });
+  const { missing } = await readVersions(backend, new Map([[copied, null], [uncopied, null]]));
+  if (!missing.has(copied) || missing.has(uncopied)) throw new Error(`GC delete: the copied blob is ${missing.has(copied) ? 'gone' : 'still there'}, the one without a copy ${missing.has(uncopied) ? 'GONE' : 'still there'}`);
+  step(`GC delete: of ${dry.candidates} old blob(s) the one with a verified copy is gone (kept while the age asked for was higher), the ones without a copy stay`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -575,6 +646,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     return 3;
   }
   const steps = await rehearse(backend, { log: logLine });
+  for (const s of steps) if (s.includes('NOT REHEARSED')) console.log(annotate('warning', s, 'State rehearsal'));
   if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `### State store rehearsal (staging)\n\n${steps.map((s) => `- ${s}`).join('\n')}\n`, { flag: 'a' });
   if (!(backend instanceof WorkerBackend)) return 0;
   const obs = await rehearseRefs({

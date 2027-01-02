@@ -70,6 +70,7 @@ forward with the same names, plus:
 | `summaries` | v1 entries plus `bytes` and `sha256` of the file |
 | `partitions[]` | v1 entries plus `sha256`; `frozen: true` means the bytes never change again (a day is frozen once it is older than the 10 days the 5-minute run can still revise, delete or add to — see *Late publications*) |
 | `tiles` | the offline region bundle `{version, url, sizeBytes, sha256}` (from `region-tiles/regions-db.json`), or `null` |
+| `area_history` | the index of the per-country earthquake history `{commit, index_sha256, index_bytes}` (`stats/index.json` of `TheShelterApp/region-tiles` at `commit`; see *Area history*); absent when no good index has been read (since 2027-01) |
 | `changes` | the day's change log `{path, sha256, size, firstSeq, lastSeq, urls[]}`, or `null` when the day has none yet; `truncated: true` when the published copy ends before the log does (see *Run logs*) |
 | `stats` | the statistics index `{path, url, bytes, sha256, format}`, or `null` when the run published none (see *Statistics*); the index lists every statistics file's `sha256`, so this one signature covers all of them |
 | `providers` | `{count}`: the networks the feed reads, the active entries of [`providers/registry.json`](providers/registry.json), so a client can say how many sources were checked without a constant of its own. Absent from manifests signed before schema 1.1: then name no number |
@@ -92,6 +93,32 @@ try the next origin. Signing is done by the `derive` workflow after the data com
 helpers: [`@theshelter/signing`](https://www.npmjs.com/package/@theshelter/signing)
 (`openBytes` + `decodeJsonPayload`), or CryptoKit `Curve25519.Signing.PublicKey` on Apple
 platforms. Schema: `schema/manifest-v2.schema.json`.
+
+#### Area history
+
+[`TheShelterApp/region-tiles`](https://github.com/TheShelterApp/region-tiles#readme) publishes an earthquake history per
+country, `stats/adm0/<ISO3>.json`, and a `stats/index.json` whose `files` is `{"<ISO3>": {"sha256", "bytes"}}` for every
+one of them. `area_history` signs that index, so a country file from any mirror can be checked:
+
+1. Take `area_history` from a verified v2 manifest. When it is absent there is nothing to check a file against.
+2. Get `stats/index.json` at `commit`, for example
+   `https://cdn.jsdelivr.net/gh/TheShelterApp/region-tiles@<commit>/stats/index.json`. Its bytes must have the length
+   `index_bytes` and the sha256 `index_sha256`.
+3. Get `stats/adm0/<ISO3>.json` at the same `commit` and check it against `files.<ISO3>`. A country without an entry has
+   no file.
+
+`commit` is always the full sha of the commit `main` was at when its index was read, never a branch: a mirror may serve a
+branch's files from different months. `commit` can change while `index_sha256` does not (another part of region-tiles
+changed): files already checked against that index stay good.
+
+The pointer is kept on the `data` branch (`knowledge/index/area_history.json`: `{asked_at, ok, pointer}`;
+`src/area-history.ts`). Of the runs every 5 minutes only the first one 6 hours after the last answer asks region-tiles
+again, or an hour after an attempt that failed: one GitHub API request for the commit of `main`, and one
+raw.githubusercontent.com request for the index (33 kB) when that commit is new. That is 4 API requests and at most 4 raw
+requests a day, and at most 24 of each while every attempt fails. So a new index reaches the manifest within about 6 hours.
+Each request has 10 seconds. An attempt that fails, or an index that is over 256 KiB, does not parse, has no `files` map
+or has a malformed entry in it, leaves a warning in the run and the last good pointer in the manifest; it never stops the
+run.
 
 ### `GET /v1/{threshold}_{window}.geojson` — rolling summaries
 
@@ -651,18 +678,21 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
 `fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
 source's `providers.<id>` entry or sweep outcome when they are not zero), `row_cap` (rows of live answers left out over
-their source's row cap; also on the source's `providers.<id>` entry when it is not zero) and `rows_held` (rows not stored
+their source's row cap; also on the source's `providers.<id>` entry when it is not zero), `duplicate_ids` (rows of live
+answers left out because the answer lists their id more than once, the same way, 0 on a usual day) and `rows_held` (rows not stored
 because their event holds the most rows of one source), both 0 on a usual day (see *What a source may answer*), a custom
 source's `providers.<id>.parse_ms`
 (the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
 warning), `coordinateless_dropped`
 (coordinate-less reports refused at ingest), `coordinateless_withdrawn` (those among them that withdrew a known id,
-see below), `coordinateless_retracted`, `late_minted` and `late_withheld` (see *Late publications*),
+see below), `coordinateless_retracted`, `late_minted`, `late_withheld` and `late_withheld_kept` (see *Late publications*),
 `held_retracted` when a run withdrew held solutions, counted in rows (since round 26, see *Regional agencies outside their
 own region*), `rederived` when a run re-derived an event's representative (since round 27, same section);
-`cleartext_held` (reports of a plain http source that no event of an https source takes; also on the source's
+`cleartext_held` (reports of a plain http source that no event of an https source takes, or that would leave it; also on the source's
 `providers.<id>` entry when it is not zero; usually not 0, and no fault of the source) and, when a run withdrew any,
 `cleartext_retracted` (rows of events only such sources report), see *Sources asked over plain http*;
+when not zero, `rows_strayed` (revisions that left the other agencies' rows of their event behind) and `id_joins_refused`
+(reports too far from the event their ComCat id names), see *What one source decides in an event*;
 `budget_dropped` (rows left out over their source's budget for an event day, or over its limit for the day's log),
 `budget_trimmed` (new rows stored without their `fields`, their source being near its budget for an event day),
 `revisions_held` (revisions left out over their source's limit) and `log_lines_shortened` (log lines written without
@@ -1046,6 +1076,9 @@ their rows only add to events an https source reports (`CLEARTEXT_PROVIDERS` in 
 - **They represent no event** that holds an https source's row, whatever status they give: the event's time, place and
   magnitude are another agency's. Their solution stays in `feed.provenance[]`. Auxiliary fields and the place name still
   fill from them when no other row has one.
+- **They stay with the event.** A revision that would take their row away from every https row of its event (by more than
+  60 s, 50 km or one magnitude unit; 60 s or 300 km for a row that lay beside none before) is held as well, and the stored
+  row stays.
 - **They keep no event alive.** When the last https row of an event is withdrawn, the rows of these sources leave with it
   (`op:tombstone` with `reason` "held: only a source asked over plain http …", `cleartext_retracted`). Beside a held
   solution of a regional agency (*Regional agencies outside their own region*) their row does not count either: the event
@@ -1067,6 +1100,70 @@ events a cell some groups changed: 30 events came apart (one M5 near Crete on 12
 
 The registry loader refuses a `base` or `fallbackBase` that is not https for every other source, so a new plain http
 source is added to `CLEARTEXT_PROVIDERS` first.
+
+## What one source decides in an event
+
+An event several agencies report shows one agency's solution, and each of them can revise its own at any time. Since
+2027-01 these rules limit what a single source changes in an event others report too (`IdentityRules.sourceTrust` in
+[`src/config.ts`](src/config.ts); aggregate's alone, so offline rebuilds keep the former order):
+
+- **A solution that disagrees does not represent the event.** A reviewed solution leads an automatic one, whichever
+  source it is from. A row without a magnitude, or more than one magnitude unit from the magnitude of a higher-priority
+  source's row (`priority` in the registry), no longer does. A regional agency's row inside its own region
+  (*Regional agencies outside their own region*) is exempt.
+- **A revision that leaves the others behind moves nothing.** When a source revises a solution that lay beside another
+  agency's row of the event (within 60 s, 50 km and one magnitude unit) to one that lies beside none of them, the new
+  solution is stored in `feed.provenance[]` and logged, but it does not represent the event, and neither a report nor
+  the usual fold joins another event to it by that row (`rows_strayed`). It counts in full again once the rows match, by
+  a revision of either side or because another agency reports the quake where the row now lies: that report joins the
+  event when it also lies within 60 s and 300 km of the rows left behind and no other event takes it. An OVSICORI
+  solution outside its region holds no other agency's row back, as it never represents the event beside one, and neither
+  does a row that is itself marked: the agency whose row stands revises it as usual. At least one row of an event is
+  always unmarked: when the last such row leaves, the marked row stored first counts in full again. A row joined from
+  farther off (by an id, or by a wider window) may move within 300 km of the others. ComCat's revisions always apply, a
+  source alone in its event moves it freely, and EMSC's copy of a source's own solution is no second agency.
+- **A row left behind still says that two events are one quake.** When it lies where another event stands, its source has
+  given both places for one quake, so the merge pass of a run (*Retired events*) folds the two as its last step. The row
+  must be one quake with the solution that represents the other event, another https source's, by the windows a report
+  joins an event by and within one magnitude unit, and its origin time within 10 s of another agency's unmarked row of
+  its own event. All the unmarked rows of the two events must lie within 300 km and 60 s of each other, and the events'
+  magnitudes within one unit (0.8 when both solutions are reviewed). No dense cell, no two ids of one source,
+  and neither event represented by an OVSICORI or NOA solution outside that agency's region; AEC's location rule holds.
+  Each event folds with its best match only, once a run. The row decides that the events are one, never where the quake
+  is: a marked row represents the event only after it matches another agency's. The `op:merge` line's `reason` starts
+  with `marked row:`.
+- **An id joins within limits.** An AEC, NCEDC or SCEDC report and the ComCat event of its id are one event within 500 km
+  and 60 s. Farther apart they stay two events, in later runs and heals too (`id_joins_refused`), and the id belongs to
+  ComCat's. An AEC id is read as a ComCat id only when it starts with `ak`.
+- **When two events fold**, a plain http source's row and a row left behind do not count for which feed id stays.
+- **A late report is withheld only beside an event an https source speaks for** (*Late publications*).
+
+Measured by replaying the observation log of 2026-09-01 to 2027-01-01 in half-hour steps with and without the rules
+(`scripts/replay-dedup.ts --source-trust`), over the events since 2026-09-09 (114 days, about 125,000 live events):
+
+- 42 events have another representative, 21 events are two, and 4 that were two are one. Two of the 21 are ComCat ids on
+  another quake: the M6.7 of 2026-11-28 off Kamchatka (`us6000ue3p`) had joined AEC's automatic M3.7 in the Aleutians,
+  1,413 km and 170 s away, as an M5.0 off Japan had another, 3,063 km away, on 12-11. A third such join was refused
+  (1,689 km). In the other 19 (15 of them M4 to M4.9) one source, mostly EMSC, revised its solution away from the rest
+  to where another agency's event of the quake stood, and the usual fold leaves the two apart.
+- The fold by a marked row, replayed over the same days in the same steps, joins 14 of those 19 and 10 other pairs, 3 of
+  which the usual fold joined up to 19 hours later. The events were 19 to 165 km and 1 to 11 s apart, the marked row 0 to
+  42 km and 0 to 9 s from the other event's solution. What else lies within 400 km of them is the same quake again (6 s
+  or less away) or another one (57 s or more). One pair keeps the other of its two feed ids; no other event changed.
+  Of the five left, two no longer hold the marked row, one is 61 s apart and one 382 km, and in one the other event is a
+  different quake.
+- With 60 s instead of 10 between the marked row and the row it left, one more pair would fold: ComCat's M4.4 and
+  KAGSR's M4.8 of 2026-11-21, 189 km and 24 s apart. They may be one quake, but nothing tells them from two.
+- An event of two agencies shows the solution that stands, also when the marked one is the better. With the fold 57 such
+  events are left (76 without it), EMSC's row the marked one in 36 and the higher-priority source's in 33, half of them
+  more than 61 km from the solution shown. Ten have another agency's event within 300 km and 60 s: 6 times it lies nearer
+  the marked row, each beyond one of the limits above, 4 times not. For the others no third report says which of the two
+  is right, so nothing changes for them.
+- 374 revisions were marked, about three a day (231 EMSC's, 42 AEC's, 38 SCEDC's), and two of KOERI's held.
+- Ranking the stored rows of the 126,183 live events published for 2026-09-01 to 12-21 anew changes the representative
+  of one: Geosphere Austria's M3.8 gives way to KAGSR's M4.9 in Kamchatka (`efd_01M4EBMFEGA5816NWPRKX4CEST`).
+
+An event keeps its stored representative until the first run with the rules re-derives it (`rederived`).
 
 ## Regional agencies outside their own region
 
@@ -1148,7 +1245,8 @@ no other agency's event within 60 s and 300 km).
 
 An event's representative is re-derived from its rows whenever one of them changes. Since round 27 every run also
 re-derives, in the hot window, an event whose stored representative is a row these rules rank behind another of its rows
-(an OVSICORI row outside its region beside another agency's own solution, or an automatic row beside its review), so an
+(an OVSICORI row outside its region beside another agency's own solution, an automatic row beside its review, or a row
+*What one source decides in an event* rules out), so an
 event positioned before a rule does not keep that row until one of its rows happens to change: an `op:correction` line
 with `reason` "representative re-derived: …", status `rederived` when it is not zero (on 2026-10-14, 13 events of the
 Panama sequence, e.g. `efd_01M4W5P9F0ZAGGCN86AH8ZGDTR`, OVSICORI's automatic M4.2 174 km from EMSC's own M4.7, which
@@ -1225,7 +1323,8 @@ only for events within 7 days of their origin time (the hot window). Since FEED-
 every aggregate run also runs that merge pass over every live event of the hot window, at most
 100 folds and 45 seconds a run (the rest fold in the next runs; status `heal_merged`, and
 `heal_capped` when a run stopped at either limit; a run stopped by the time limit records the event it
-stopped at in `knowledge/index/heal-position.json`, and the next one goes on after it): its folds are ordinary `op:merge` lines, and each survivor gets one
+stopped at in `knowledge/index/heal-position.json`, and the next one goes on after it): its folds are ordinary `op:merge` lines,
+the last of them by a row its source moved away from its event (*What one source decides in an event*), and each survivor gets one
 `op:correction` line carrying its new revision, `reason` "heal: absorbed …". So events the feed
 split before a rule change, or that no later report touched, fold within a run or two while
 inside those 7 days, and stay split once older; a run with nothing to fold writes nothing, and
@@ -1454,7 +1553,13 @@ rolling summary only while its origin is inside that summary's window. Its log l
 `status.json` counts the run's additions as `late_minted`. A late event whose origin is older
 than 7 days is not added. A late ComCat report within ±60 s, 50 km and one magnitude unit of
 another source's live event is withheld (`late_withheld`) rather than added as a second event:
-it is most likely that quake, which the feed already shows. A consumer that alerts on new events
+it is most likely that quake, which the feed already shows. Since 2027-01 only an event that an https
+source reports counts, a global network or an agency inside its own region (*Regional agencies outside
+their own region*), and an event without a magnitude withholds no report of M5.5 or more. A withheld
+report is kept in `knowledge/index/late-withheld.json` (at most 200, the newest origins;
+`late_withheld_kept`) and looked at again every run: it is added once no such event stands beside it,
+joins one that takes it by the usual rules, gives way to a newer version of itself, and leaves the list
+when ComCat deletes it or its origin is past the 7 days. A consumer that alerts on new events
 must gate on `properties.time`, not on arrival; the feed never presents a late event as a recent
 one. Because a late event (like a revision or an upstream delete) can still change a day up to
 10 days old, `manifest.partitions[].frozen` turns true only after that (it was 3 days until
@@ -1508,6 +1613,9 @@ request like any other error; the other sources go on.
 | Any request that starts over plain http (`mexico`, `koeri`) | 1 MiB |
 | CWA's zip bundles | 4 MiB as downloaded; 64 entries, 1 MiB each, 8 MiB unpacked and 2 MiB packed in all |
 
+- **Zip headers.** A bundle in which any entry's compressed bytes do not lie inside the archive, or a deflated entry
+  declares more than 1032 times its compressed size, fails as `zip: invalid zip data`. ZIP64 sizes are read. A deflated
+  entry that holds more than it declares is cut at the declared size; a stored one counts at the larger of its two sizes.
 - **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
   history (its largest page is 20,000). A text row is read up to 64 columns.
 - **RSS feeds and HTML pages** ([`src/custom.ts`](src/custom.ts)) are read with scans that only go forward
@@ -1520,6 +1628,15 @@ request like any other error; the other sources go on.
   without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
   data rows fail the request. What their rows may do in the feed is narrower too: *Sources asked over plain http*.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
+- **One row per id** ([`src/row-cap.ts`](src/row-cap.ts)): when one answer lists an id more than once inside the hot
+  window, one of those rows is ingested: a row with a place before one without, then the one with the newest update
+  stamp, or, with equal stamps or none, the last in ingest order (origin time, then the answer's order). The others
+  count in `duplicate_ids` and a warning names the source and ids. A sweep's answer holds one row per id already, over
+  all its pages. A plain http source's row is chosen among those that an event of an https source takes (*Sources asked
+  over plain http*): a row of the id that no such event takes counts in `cleartext_held`; of the others, the first one
+  in the order above is applied, and when its event holds it (the revision would leave the https rows behind) the next
+  one is tried. A row held this way counts in `cleartext_held` too, and a row not tried because another of its id came
+  first counts in `duplicate_ids`.
 - **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
   time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
   has one (30 for SSN, whose RSS lists its last 15 items). The rest count in `row_cap`: they withdraw nothing and do not
@@ -2000,13 +2117,14 @@ to the ref.
   - `POST /v1/cas:batchGet` `{"shas": [...]}` (1–40): a framed 200 stream. Each blob is `BLOB <hex> <length>\n`, its
     bytes and `\n`; a missing one is `MISSING <hex>\n`; the stream ends with `END <count>\n`. The client fails closed
     on a `MISSING`, a missing trailer, or any length or sha256 mismatch.
-  - `POST /v1/gc` `{keep, current, cursor, minAgeDays, maxDeletes, dryRun}`: one listing page; `keep` 1–10,000 blobs,
+  - `POST /v1/gc` `{keep, current, cursor, minAgeDays, maxDeletes, dryRun, list?}`: one listing page; `keep` 1–10,000 blobs,
     `current` 1–40 on the first page and none later (400 otherwise: the client checks before sending, and `state-gc`
     skips a run whose current generation names no blob, as a hold); 409 unless `current` ⊆ `keep` and every `current`
     blob exists. A generation of more than 40 blobs (about 46) goes in chunks of 40 sorted by sha256: each chunk but
     the last in a dry-run first page of its own (one more listing, its counts unused), the last with the real pass's
     first page. The answer counts every listed key once (`kept` in keep, `young`, `capped`, `foreign`,
     `wouldDelete` with `bytesWouldDelete`); `deleted` / `bytesDeleted` are what the call removed, 0 in a dry run.
+    With `list` it also names the `wouldDelete` blobs (`shas`).
   - `GET /v1/budget`: `{day, used: {class_a, class_b, bytes_written, requests, refused}, stored_bytes,
     stored_seeded_at, gc_pass_open, ceilings: {class_a, class_b, bytes_written, stored_bytes}}`.
   - The other statuses are 400 (`checksum mismatch` on a PUT is an integrity failure; any other 400 a client bug),
@@ -2104,7 +2222,7 @@ production jobs read the store's switch as `${{ vars.FEED_STATE_BACKEND || 'work
 `FEED_STATE_BACKEND=off` is phase 3a's kill switch (no commit needed). Off (as in #155 itself, where the jobs read the
 variable alone), every state step reports `off` and touches nothing,
 GC and the backup complete with an `off` marker, and health judges none of `feed:state-shadow`, `feed:state-gc`,
-`feed:state-backup` and `feed:state-budget` (a note). The Worker deploys only from `main` (`state/deploy.sh`), and
+`feed:state-backup`, `feed:state-versions` and `feed:state-budget` (a note). The Worker deploys only from `main` (`state/deploy.sh`), and
 `state-rehearsal.yml` can be dispatched only once its file is on the default branch, so, in order:
 1. Merge #155 (the store off: the jobs read the unset variable).
 2. The owner setup of state/README.md (bucket, zone rules); deploy staging (`state/deploy.sh --env staging`),
@@ -2123,7 +2241,7 @@ Switching the store off in phase 3a was `gh variable set FEED_STATE_BACKEND --bo
 workflow reads that variable: every production job sets `FEED_STATE_BACKEND: worker` itself (tests/state-jobs.test.ts),
 the feed's state steps fail closed without a store, and the variable, if set, changes nothing (delete it:
 `gh variable delete FEED_STATE_BACKEND`). From phase 3b the store holds the only copy of the event map, so "off" would
-mean a feed without its dedup state; GC's brake is `STATE_GC_SCHEDULED=dry-run`.
+mean a feed without its dedup state; GC has its own brakes (*Stopping GC*, below).
 
 Rehearsed on the event map of `origin/data` 1f12e4461c8 (2026-11-16 05:53 UTC; `git archive` of the directory, a
 directory store):
@@ -2147,12 +2265,54 @@ re-track (`--retrack`) (below, *Rehearsed*).
     `commits?sha=data&until=` and `contents?ref=`);
   - every daily generation since the first day the backup has not copied.
 
-  It deletes only blobs older than 30 days, at most 600 per listing page, and nothing at all without a backup marker:
-  that there is none and that it could not be read are two answers in the log, and both hold GC.
-  A dispatch defaults to `dry_run`; the scheduled run follows `STATE_GC_SCHEDULED` (`dry-run` until the first
-  dry runs' counts are reviewed, then `delete` by a commit). The scheduled run is the heartbeat Worker's daily dispatch
-  at 03:33 UTC with `tick=1` (which counts as scheduled), or the 03:23 cron when GitHub delivers it. `feed:state-gc` (P2) fires after 3 days without a
-  completed run.
+  Of the rest it deletes only what has a verified copy in a published Release, in two passes:
+  - *The listing* is a dry run that names every blob older than 14 days outside the keep set: the candidates.
+  - *The copies.* Each candidate is looked up in the manifests of the copies between the midnights (below), newest first
+    over the last 120 days. The index in the newest `state-versions` marker names a manifest by Release, sha256 and size.
+    It counts only when its Release is published, its bytes have that sha256, and every archive it names is in the
+    Release, complete, with the digest and size the manifest says. A blob the manifest records as missing has no copy.
+  - A candidate in no such manifest is kept, and the marker names it (`unverified_shas`, at most 2,000): the next
+    `state-backup.yml` run archives it as a stray, and it can go once that archive's Release is published.
+  - *The deleting pass* takes blobs older than 15 days, at most 600 a listing page and at most 6 hours after the listing
+    began. So whatever it can select was a candidate, and is verified or kept. The names it returns are compared with
+    the verified ones all the same, page by page: one that is not among them fails the run.
+
+  The age is the bucket's `uploaded`: a PUT of the same bytes starts it again, and so does a copy of the whole bucket.
+
+  *When GC is held.* Each of these deletes nothing; the run completes, and `hold` in its marker says which it was:
+
+  | `hold` | What to do |
+  |---|---|
+  | no state-backup marker, one that cannot be read or names no day, or a backup over 120 days behind | `feed:state-backup` |
+  | a UTC midnight of the window without a `generation.json` (a fresh or reset data branch, or GitHub did not show it) | the next run; on a fresh branch, until the window is full |
+  | no state-versions marker, one that cannot be read, or a day whose restore check has not passed | `feed:state-versions` |
+  | a manifest or an archive in a published Release is missing, unfinished, or not the one on record, or could not be read | the text names the asset. When GitHub did not answer, the next run; otherwise find out who changed the Release before anything else |
+  | the store does not name what it would delete | deploy the state Worker (`bash state/deploy.sh`, state/README.md) |
+  | the listing left blobs out, or the kept blobs are over the store's 10,000 a call | copies that fall behind (`feed:state-versions`), or a period's Release that is not published |
+  | more than 6 h since the listing (the pages before it stay deleted) | the next run |
+
+  A generation that is there and cannot be parsed fails the run. A draft Release is no reason to hold: what only it
+  holds is kept until it is published. A period's Release is published within 12 days of its first day, so an ordinary
+  version has its published copy before it is 14 days old; a stray's comes up to 11 days after it is archived.
+
+  *Reading a GC run*: the log's first line names the keep set (`the generations at N of N UTC midnight(s)`: both numbers
+  equal) and ends in `DRY RUN` when a dry run was asked for. That is the requested mode only: a run that is held deletes
+  nothing whatever the first line says, and shows `HELD:` and the reason at the end of its summary. Between them come one
+  line a page of each pass, and the summary has the candidates, how many have a copy and what was deleted. `capped` blobs
+  wait for the next run. The marker (artifact `state-gc`) has the
+  same counts, and the artifact `state-gc-candidates` every candidate with its verdict and its archive; both are kept 7
+  days. `npx tsx scripts/state-restore.ts --blob <sha256>` reads one back from its Release.
+
+  *Stopping GC*: `gh workflow disable state-gc.yml -R TheShelterApp/earthquakes-feed` stops the next runs (the
+  heartbeat's dispatches are refused, and `feed:state-gc` fires after 3 days); `gh run cancel <id>` stops one under way
+  (the pages it finished stay deleted, the rest stays). To keep the daily listing without deletions, set
+  `STATE_GC_SCHEDULED` in `src/state-gc.ts` to `'dry-run'` by a commit. Without GC the store grows until its PUTs are
+  refused (*Cost and budgets*).
+
+  The scheduled run deletes (`STATE_GC_SCHEDULED` is `delete`); a dispatch defaults to `dry_run`. The scheduled run is
+  the heartbeat Worker's daily dispatch at 03:33 UTC with `tick=1` (which counts as scheduled), or the 03:23 cron when
+  GitHub delivers it. `feed:state-gc` (P2) fires after 3 days without a completed run, when the newest run was held, and
+  when over 500 old blobs have no verified copy.
 - `state-backup.yml` copies each day's state to a draft Release `state-YYYY-MM`, published once the month is over and
   complete. The state of day D is the generation at the last data commit before 00:00 UTC of D, that commit's
   cursors and every blob the generation names. It is one deterministic ustar (sorted members, mtime 0, uid/gid 0)
@@ -2172,12 +2332,50 @@ re-track (`--retrack`) (below, *Rehearsed*).
   00:41 cron is the fallback, and a later run of the day finds every day done. 00:31 leaves the 23:55 aggregate run,
   if it queued behind the writer group, time to push midnight's last commit before the day's archive, which is never
   replaced.
+- `state-backup.yml`'s second step (`src/state-versions.ts`) copies every version between the midnights: each blob that
+  a data commit's generation newly named, whether a daily backup holds it too or not.
+  - *A day's versions* are the blobs its generations newly name, each once, with the commit and the time that named it.
+    The generations come from GitHub's GraphQL history of `knowledge/index/generation.json` (50 commits a page, smaller
+    pages when GitHub does not answer one; each document is checked against its git object id). A day goes from the
+    commit the previous day's manifest ended at to the last commit before the next 00:00 UTC, so a commit pushed late
+    is in the next day and none is in no day. The first day is 2026-11-16, the store's first.
+  - *Where*: the draft Releases `state-versions-YYYY-MM-a`, `-b` and `-c` (days 1–10, 11–20 and the rest), published
+    once the period is over and copied. A day is `versions-D.p1.tar.zst` (more parts past 1 GiB of NDJSON) and, last,
+    `versions-D.manifest.json`, which names every version with its event day, hashes, sizes, commit, time and archive
+    member. Nothing is ever replaced: a repeated upload is `.g2`, and only a manifest that the step's index names counts.
+  - *The archive* holds the days' NDJSON, the versions of one event day next to each other, in one zstd of level 19
+    with a 128 MiB window (`zstd -d` reads it without an option). Each member is checked, from the compressed bytes, to
+    gzip back to its address; a blob that does not is stored as its gzip bytes.
+  - *A run* goes from the oldest day not copied, at most 12 days or 30 minutes, and begins no day once 40 % of one of the
+    store's daily ceilings or 7,000 Worker requests of the day are used. Its marker (artifact `state-versions`, kept 90
+    days, with the index of every manifest) is written after every day, so a run that is cut short loses at most the
+    day it was at. A blob the store no longer has is recorded in the manifest and the day is copied; any other failure
+    stops at that day and the next run begins with it.
+  - *The check*: a run that copied a day then puts the state of one of its minutes together from the Releases alone, and
+    verifies every blob. A day whose check fails stays in the marker (`restore_failed`) until its check passes, and each
+    run checks one of those days again beside the newest it copied, so a newer day that passes clears nothing.
+    `restore_check` shows a failed day for as long as there is one: `feed:state-versions` stays P1 and GC is held. The
+    restore, the check's and `state-restore.ts --at`'s alike, reads the day's daily backup first, then the versions of
+    the day after it (a commit pushed late), that day and the 60 before it; a backup that cannot be read is passed over
+    for the versions.
+  - *The marker* counts only from a scheduled or dispatched run on `main`, like the backup's. One that cannot be read
+    stops the step before it copies anything (the daily backup is not affected). If GitHub could not be read, the next
+    run goes on; if the newest marker itself is damaged, delete that artifact (`gh api -X DELETE
+    repos/TheShelterApp/earthquakes-feed/actions/artifacts/<id>`) and the one before it counts. With no marker left (the
+    job off for 90 days) the copying starts again at the first day, as `.g2`: what the store no longer has is then
+    recorded as missing there, and stays in the first copies.
+  - `feed:state-versions` is P2 past 36 h and P1 past 7 days, P1 when the check failed.
+  GC deletes a version only when it finds it here, in a published Release (above).
 - `state-rehearsal.yml` (dispatch, any branch, staging only, synthetic data only) runs the client's whole path:
-  persist, a shadow and an authoritative hydrate, a restore from a backup archive, a GC dry run and the budget.
+  persist, a shadow and an authoritative hydrate, a restore from a backup archive and from an archive of versions, GC
+  and the budget. GC runs dry, then deletes one blob that an earlier rehearsal left over 15 days ago and that has a copy,
+  and the old ones without a copy stay; with no two such blobs on staging the run says so in a warning.
 
-**Retention.** Every intra-day version of a day stays restorable for 30 days (GC's minimum age), and one state a day
-for ever (the Releases). Until phase 3, git kept every 5-minute version for ever; the owner's design decision of
-2026-11-16 traded that for the daily copies.
+**Retention.** In the store every version stays for at least 15 days, and for as long as it has no verified copy in a
+published Release; one whole state a day stays for 31 days. In Releases every version and one whole state a day stay for ever: a
+version is there from the night after its day on. Until phase 3, git kept every 5-minute version for ever; the owner's
+design decision of 2026-11-16 traded that for the daily copies, and since January 2027 the copies between the midnights
+give it back.
 
 **Cost and budgets (never pay: Workers Free and R2's free tier, enforced in the Worker).**
 - Requests (state/README.md has the breakdown): in phase 3a a run makes about 2.4 Worker requests (one batchGet of
@@ -2187,12 +2385,38 @@ for ever (the Releases). Until phase 3, git kept every 5-minute version for ever
   requests a day, which the platform's API shares.
 - Operations: about 1,200 Class B a day in phase 3a (4 sampled blob reads a run), about 14,400 in phase 3b (46 a run;
   batching does not change it, a blob is one GET), and 400 Class A.
-- Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
-  platform shares (about 0.4 GB).
+- The copies between the midnights read each version once: about 550 Class B and 45–60 Worker requests a day. Working
+  through the backlog (24,000 versions, 4.3 GB, on 2027-01-01) takes 4 to 6 runs of at most about 7,700 Class B and
+  450–600 requests. The Releases are free, as is the runner: the repository is public.
+- GitHub's API: every workflow's token draws on the same 1,000 REST requests an hour of the repository, and on 1,000
+  GraphQL points an hour. A day copied between the midnights is 11 REST requests (1 for its last commit; for the archive
+  and for the manifest the assets before, `gh release upload`'s 3, the assets after), 5 more for each further part, and
+  about 8 GraphQL points (6 pages of history, 1 an upload). The list of all Releases, where a draft is found, is 5 more
+  (424 Releases, about 20 s, in January 2027): a run reads it once, and twice more for each Release it creates. With the
+  markers, the restore check and the publishing, the step's ordinary run is about 40 REST requests and 12 points, and
+  one of 12 days of the backlog about 180 and 110. While an earlier day's restore check has not passed, a run makes
+  that check's downloads as well. The daily backup before it is about 25 REST requests. So two backlog
+  runs in one hour (the 00:31 dispatch and the 00:41 cron) take about 400 of the 1,000 and leave the rest to health and
+  the writers' gates, which fail closed without an answer.
+- GC: a pass is one Class A a listing page and one more for the first 40 current blobs, one Class B a current blob; the
+  deletes are free. Two passes over the 24,165 blobs of 2027-01-01 are about 60 Class A and 100 Class B, whether they
+  delete or not. At GitHub a run reads about 70 documents for the keep set, one asset list a Release and one manifest a
+  day copied, at most 120; that number does not count the manifests of the stray archives that an unverified candidate
+  may need. GC stores nothing, so a store at its storage ceiling, which refuses PUTs, still admits it.
+- Storage: about 0.1 GB written a day, against the account's 10 GB, which the platform shares (about 0.4 GB). The store
+  held 4.36 GB on 2027-01-01, 68 % of its 6 GiB ceiling; after the first deletions about 1.5 GB is expected. The lines:
+  3.87 GB (60 %: the PUTs of background work are refused, `feed:state-budget` P2), 5.15 GB (80 %: P1; without deletions about
+  2027-01-11) and 6.12 GB (95 %: the feed's own PUTs are refused and the feed stops; without deletions about 2027-01-20
+  to 23).
+- **Write pace** (state/README.md): a scheduled aggregate run that starts when the day's bytes written are at or above a
+  line rising from 64 MiB at 00:00 UTC to 256 MiB at 24:00 ingests nothing and leaves the state as it was; the next one
+  compares again. A run dispatched to recover is not held, and neither is one when the ledger cannot be read or counts
+  another UTC day than the runner's. `feed:state-budget` is P2 over 192 MiB, and while the newest aggregate run waits.
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
   6 GiB stored. Since phase 4.0 the ceilings have priority lanes: background work (GC, backup, history,
   first-solutions, stats, health) is refused above 60 % of any of them, the feed (aggregate, derive, the restore)
-  only above 95 %. `feed:state-budget` fires at 60 % (P2) and on any refusal of the feed's own lane (P1).
+  only above 95 %. `feed:state-budget` fires at 60 % (P2), at 80 % of the stored bytes (P1) and on any refusal of the
+  feed's own lane (P1).
 - The coupling to the shared request cap: when the account reaches 100,000 requests a day (Error 1027 until 00:00
   UTC), the store refuses with it. In phase 3a that is a `feed:state-shadow` row. From phase 3b the feed stops until
   then; the 30-minute freshness contract is broken, and `feed:freshness` fires. `feed:state-quota` (P1) names the
@@ -2214,13 +2438,23 @@ no day file written by the failed hydrate and the store untouched, and the next 
 1. `gh release download state-YYYY-MM -p state-D.tar.zst`.
 2. `npx tsx scripts/state-restore.ts state-D.tar.zst --out restored/` verifies every blob the generation names and
    unpacks the archive.
-3. Refill the bucket: the owner runs `rclone copy restored/cas r2:earthquakes-feed-state/cas` with their own
-   credentials. That is the only production path: the Worker's production write allow-list is `aggregate.yml` alone,
+3. Refill the bucket: the owner runs `rclone copy --ignore-times restored/cas r2:earthquakes-feed-state/cas` with their
+   own credentials. `--ignore-times` uploads also the blobs the bucket still holds, which renews their `uploaded`: GC
+   takes none of them before step 5 names them. That is the only production path: the Worker's production write allow-list is `aggregate.yml` alone,
    which never runs the restore, so `--put` through the Worker would need a workflow of its own on that list and a
    Worker redeploy. `--put` through the Worker is the staging path, which `state-rehearsal.yml` rehearses.
 4. Bump `SWEEP_EPOCH` on main first: a restored generation is older than the cursors git holds, and the 7-day catch-up
    re-asks the sources for what changed since.
 5. Commit the generation under the writer lock: `--data-dir` writes it into a fresh checkout of `data`.
+
+*A given minute* of a day that is over, in place of steps 1 and 2:
+`npx tsx scripts/state-restore.ts --at 2026-11-20T14:35Z --out restored/` takes the last data commit at or before that
+minute (`--commit <sha>`: that commit), its generation and cursors from git, and each blob from the day's daily backup
+`state-D.tar.zst` first, then from the versions of the day after it (a commit pushed late), that day and the 60 before
+it; a backup that cannot be read is passed over for the versions. The output is the same as an archive's, and steps 3–5
+follow unchanged. `--blob <sha256>` gives back one version. It needs a token that may read drafts (`gh auth token` of
+someone who may write) while the minute's period is not published yet. If the gzip of the Node in use no longer
+reproduces an address, it names the Node version to use (the manifest's `built.node`).
 
 Exit path: the bucket is plain S3 keys; `rclone` it to any S3 store and add an S3 backend beside `FsBackend`.
 
@@ -2978,7 +3212,8 @@ after that review, so before this source 40 % of AEC's M ≥ 2.5 events never re
 An automatic solution nobody has confirmed can be a false event: a consumer that alerts should
 not act on a feature whose only provenance row is an `aec` row with status `automatic`.
 AEC's `event_name` is the event's ComCat id (`aka2026…`), so the feed joins it to the `usgs` row
-of the same id exactly, whatever the distance between the two solutions: the AEC row carries the
+of the same id exactly when the two solutions lie within 500 km and 60 s (*What one source decides in
+an event*), and only ids that start with `ak` are read so: the AEC row carries the
 alias `usgs:<id>` and a ComCat event that lists the id in its `ids` (under another preferred id,
 such as `us7000…`) is the same event. The reviewed ComCat solution leads when both exist. An AEC
 report that matches no event by id or by the usual time-and-place rules is not added when another
@@ -3002,7 +3237,7 @@ forward-only: no backfill before its first run beyond the 7-day window that run 
 The `ncedc` and `scedc` sources read the Northern and Southern California networks' own catalogues.
 Their event ids are the ids ComCat gives the same events with the network's prefix (NCEDC
 `75438707` is ComCat `nc75438707`, SCEDC `41341119` is `ci41341119`), so since 2026-10-01 the feed
-joins such a row to ComCat's row of that id exactly, in either arrival order and also when ComCat
+joins such a row to ComCat's row of that id exactly (since 2027-01 within 500 km and 60 s), in either arrival order and also when ComCat
 prefers another id and lists the network's id in `ids`. Before that nothing linked the two ids, and
 where many small quakes fall into one cell (The Geysers) the feed joins two reports only on a shared
 id, so the regional row and ComCat's row of the same event were published as two events (286 NCEDC

@@ -488,13 +488,13 @@ test('the mark goes when its event folds with one that holds another agency’s 
   assert.deepEqual([idsOf(feed.event), straysOf(feed.event)], ['ga:g1 geofon:f1 ingv:i1 usgs:us1', '']);
 });
 
-/** GFZ's and INGV's rows of one quake; `beside`, another agency's event of it, 111 km north; then INGV's row moves to
+/** GFZ's (or `left`'s) and INGV's rows of one quake; `beside`, another agency's event of it, 111 km north; then INGV's row moves to
  *  `moved`, by default 2 km from that event. No heal has run yet. */
 const PAIR = { lat: 39, lon: 15 };
-function splitPair(o: { first?: Partial<RawObs>; beside?: RawObs[]; moved?: Partial<RawObs>; more?: RawObs[] } = {}): Feed {
+function splitPair(o: { left?: string; first?: Partial<RawObs>; beside?: RawObs[]; moved?: Partial<RawObs>; more?: RawObs[] } = {}): Feed {
   const feed = new Feed();
   const own = obs('ingv', 'i1', { mag: 3.9, ...o.first });
-  feed.run([obs('geofon', 'f1', o.first), own]);
+  feed.run([obs(o.left ?? 'geofon', 'f1', o.first), own]);
   for (const raw of o.beside ?? [obs('usgs', 'us1', PAIR)]) feed.run([raw]);
   if (o.more) feed.run(o.more);
   feed.run([{ ...own, lat: PAIR.lat + 2 / KM_PER_DEG, ...o.moved }]);
@@ -565,6 +565,10 @@ test('a marked row folds no events the other limits keep apart', () => {
     ['an OVSICORI solution outside its region',
       { beside: [obs('geonet', 'g1', PAIR)] },
       { beside: [obs('ovsicori', '1450001', PAIR)] }],
+    ['a NOA solution outside its region',
+      { beside: [obs('geonet', 'g1', PAIR)] },
+      { beside: [obs('noa', 'a1', PAIR)] }],
+    ['a NOA solution outside its region beside the place the marked row left', { left: 'geonet' }, { left: 'noa' }],
     ['a source read over plain http',
       { first: { ...turkey, lat: 38.3 }, beside: [obs('geonet', 'g1', turkey)], moved: { lat: 39.3 } },
       { first: { ...turkey, lat: 38.3 }, beside: [obs('koeri', 'k1', turkey)], moved: { lat: 39.3 } }],
@@ -581,6 +585,31 @@ test('the rows that stand decide, not the representatives alone', () => {
   const feed = splitPair({ beside: other, moved: { lat: 38 + 296 / KM_PER_DEG } });
   assert.deepEqual(live(feed.map).map(idsOf).sort(), ['emsc:e1 usgs:us1', 'geofon:f1 ingv:i1']);
   assert.deepEqual(healed(feed).folds, []);
+
+  // The marked row's own event: USGS's event lies 290 km from GFZ's row, which represents it, and GA's row stands south of that.
+  for (const [south, folds] of [[5, 1], [45, 0]] as const) {
+    const own = new Feed();
+    own.run([obs('geofon', 'f1', { status: 'reviewed' }), obs('ingv', 'i1', { mag: 3.9 }), obs('ga', 'g1')]);
+    own.run([obs('usgs', 'us1', { lat: 38 + 290 / KM_PER_DEG })]);
+    own.run([obs('ga', 'g1', { lat: 38 - south / KM_PER_DEG })]);
+    own.run([obs('ingv', 'i1', { mag: 3.9, lat: 38 + 290 / KM_PER_DEG })]);
+    assert.deepEqual(live(own.map).map((n) => [idsOf(n), straysOf(n), n.chosenProvider]).sort(), [['ga:g1 geofon:f1 ingv:i1', 'ingv', 'geofon'], ['usgs:us1', '', 'usgs']]);
+    assert.equal(healed(own).folds.length, folds, `${south} km south`);
+  }
+});
+
+test('only a marked row links the two events, not a row that stands in an event that holds one', () => {
+  // GA's row stands 5 km from USGS's event and 40 km from GFZ's, which represents its own; INGV's moved to where nothing stands.
+  const feed = new Feed();
+  feed.run([obs('geofon', 'f1', { mag: 3, status: 'reviewed' }), obs('ingv', 'i1', { mag: 3 }), obs('ga', 'g1', { mag: 3 })]);
+  feed.run([obs('usgs', 'us1', { mag: 3, lat: 38 + 45 / KM_PER_DEG })]);
+  feed.run([obs('ga', 'g1', { mag: 3, lat: 38 + 40 / KM_PER_DEG })]);
+  feed.run([obs('ingv', 'i1', { mag: 3, lon: 15 + 200 / (KM_PER_DEG * Math.cos((38 * Math.PI) / 180)) })]);
+  assert.deepEqual(live(feed.map).map((n) => [idsOf(n), straysOf(n)]).sort(), [['ga:g1 geofon:f1 ingv:i1', 'ingv'], ['usgs:us1', '']]);
+  assert.deepEqual(healed(feed).folds, []);
+  // The mark is all that keeps GA's row from it.
+  rowOf(live(feed.map).find((n) => idsOf(n) !== 'usgs:us1')!, 'ga').stray = true;
+  assert.equal(healed(feed).folds.length, 1);
 });
 
 test('a second marked row does not hold the first one: a row that stands must be within 10 s of it', () => {

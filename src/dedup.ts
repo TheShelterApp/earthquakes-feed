@@ -3065,8 +3065,9 @@ export class Resolver {
    *  - The row did not go far in time: another agency's row that stands beside it is within STRAY_FOLD_DT_MS. A source
    *    points its id at another quake now and then.
    *  - The rows that stand do not contradict each other: all within STRAY_MAX_KM and TEMPORAL_MS, the two
-   *    representatives within LARGE_EVENT_MAX_DELTA and the reviewed-solution guard, and neither of them from outside its
-   *    source's region (REGION_RULES have their own window).
+   *    representatives within LARGE_EVENT_MAX_DELTA and the reviewed-solution guard, and neither of them OVSICORI's or
+   *    NOA's from outside its region (every REGION_RULES provider, with an out-of-region window or without: located from
+   *    outside its network, such a solution may be far off).
    *  - The limits of every fold: the AEC location join, two ids of one source, the row and day limits (nodesDistinct). */
   private strayLink(node: EventNode, row: ProvenanceRow, other: EventNode): StrayLink | null {
     const chosen = [node, other].map((n) => n.provenance.find((r) => r.chosen));

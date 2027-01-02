@@ -1082,22 +1082,23 @@ An event several agencies report shows one agency's solution, and each of them c
   agency's row of the event (within 60 s, 50 km and one magnitude unit) to one that lies beside none of them, the new
   solution is stored in `feed.provenance[]` and logged, but it does not represent the event, and neither a report nor
   the usual fold joins another event to it by that row (`rows_strayed`). It counts in full again once the rows match, by
-  a revision of either side or because another agency reports the quake where the row now lies: that report joins the event when it also lies within 60 s and 300 km
-  of the rows left behind and no other event takes it. An OVSICORI solution outside its region holds no other agency's
-  row back, as it never represents the event beside one, and neither does a row that is itself marked: the agency whose
-  row stands revises it as usual. At least one row of an event is always unmarked: when the last such row leaves, the
-  marked row stored first counts in full again. A row joined from farther off (by an id, or by a wider window) may move
-  within 300 km of the others. ComCat's revisions always apply, a source alone in its event moves it freely,
-  and EMSC's copy of a source's own solution is no second agency.
+  a revision of either side or because another agency reports the quake where the row now lies: that report joins the
+  event when it also lies within 60 s and 300 km of the rows left behind and no other event takes it. An OVSICORI
+  solution outside its region holds no other agency's row back, as it never represents the event beside one, and neither
+  does a row that is itself marked: the agency whose row stands revises it as usual. At least one row of an event is
+  always unmarked: when the last such row leaves, the marked row stored first counts in full again. A row joined from
+  farther off (by an id, or by a wider window) may move within 300 km of the others. ComCat's revisions always apply, a
+  source alone in its event moves it freely, and EMSC's copy of a source's own solution is no second agency.
 - **A row left behind still says that two events are one quake.** When it lies where another event stands, its source has
   given both places for one quake, so the merge pass of a run (*Retired events*) folds the two as its last step. The row
   must be one quake with the solution that represents the other event, another https source's, by the windows a report
   joins an event by and within one magnitude unit, and its origin time within 10 s of another agency's unmarked row of
   its own event. All the unmarked rows of the two events must lie within 300 km and 60 s of each other, and the events'
-  magnitudes within one unit (0.8 when both solutions are reviewed). No dense cell, no two ids of one source, no
-  OVSICORI solution outside its region; AEC's location rule holds. Each event folds with its best match only, once a
-  run. The row decides that the events are one, never where the quake is: a marked row represents the event only after
-  it matches another agency's. The `op:merge` line's `reason` starts with `marked row:`.
+  magnitudes within one unit (0.8 when both solutions are reviewed). No dense cell, no two ids of one source,
+  and neither event represented by an OVSICORI or NOA solution outside that agency's region; AEC's location rule holds.
+  Each event folds with its best match only, once a run. The row decides that the events are one, never where the quake
+  is: a marked row represents the event only after it matches another agency's. The `op:merge` line's `reason` starts
+  with `marked row:`.
 - **An id joins within limits.** An AEC, NCEDC or SCEDC report and the ComCat event of its id are one event within 500 km
   and 60 s. Farther apart they stay two events, in later runs and heals too (`id_joins_refused`), and the id belongs to
   ComCat's. An AEC id is read as a ComCat id only when it starts with `ak`.
@@ -1115,7 +1116,7 @@ Measured by replaying the observation log of 2026-09-01 to 2027-01-01 in half-ho
 - The fold by a marked row, replayed over the same days in the same steps, joins 14 of those 19 and 10 other pairs, 3 of
   which the usual fold joined up to 19 hours later. The events were 19 to 165 km and 1 to 11 s apart, the marked row 0 to
   42 km and 0 to 9 s from the other event's solution. What else lies within 400 km of them is the same quake again (6 s
-  or less away) or another one (a minute or more). One pair keeps the other of its two feed ids; no other event changed.
+  or less away) or another one (57 s or more). One pair keeps the other of its two feed ids; no other event changed.
   Of the five left, two no longer hold the marked row, one is 61 s apart and one 382 km, and in one the other event is a
   different quake.
 - With 60 s instead of 10 between the marked row and the row it left, one more pair would fold: ComCat's M4.4 and

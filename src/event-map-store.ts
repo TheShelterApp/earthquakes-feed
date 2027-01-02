@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
 import { DATA_DIR, EVENT_MAP_HORIZON_DAYS, dataPaths } from './config.js';
+import { checkPace } from './state-pace.js';
 import { StateStoreError, backendFromEnv, getBlobs, isSha256Hex, sha256Hex, type GetBlobsStats, type RetryPolicy, type StateBackend } from './state-store.js';
 
 /**
@@ -50,6 +51,9 @@ import { StateStoreError, backendFromEnv, getBlobs, isSha256Hex, sha256Hex, type
  * knowledge/index/event_map/, skipped by every reader here and fatal to code from before phase 3 (they are not JSON).
  *
  *   DATA_DIR=.data FEED_STATE_BACKEND=worker npx --no-install tsx src/event-map-store.ts hydrate|persist|layout|stage|assert-staged|retrack|floor
+ *
+ * `hydrate --pace` (aggregate.yml's first hydrate) also asks whether the run waits for the store's write pace
+ * (src/state-pace.ts).
  */
 
 export const GENERATION_FORMAT = 1;
@@ -978,7 +982,7 @@ export async function main(argv: string[] = process.argv.slice(2), env: NodeJS.P
     return 0;
   }
   if (cmd !== 'hydrate' && cmd !== 'persist') {
-    console.error('usage: event-map-store.ts hydrate [--mode shadow|authoritative] | persist | layout | floor | stage | assert-staged | retrack');
+    console.error('usage: event-map-store.ts hydrate [--mode shadow|authoritative] [--pace] | persist | layout | floor | stage | assert-staged | retrack');
     return 3;
   }
   markStarted(cmd, common, env);
@@ -1020,8 +1024,10 @@ export async function main(argv: string[] = process.argv.slice(2), env: NodeJS.P
             ? `git still tracks ${r.tracked} event-map file(s) in the checkout (the phase-3b transition run, or a run after a rollback's re-track): the checkout is the truth for this run and was kept, nothing fetched; ` +
               `${r.days} generation day(s), ${r.mismatches.length ? `${r.mismatches.length} differing from the checkout (persist uploads them; a day the checkout lacks stops persist)` : 'every one identical to the checkout'} (generation at seq ${r.headSeq})`
             : `${r.written.length} day(s) written, ${r.fetched.length} fetched (${mb}) from ${backend.label} (the rest already identical on disk) in ${ms} ms (${r.localMs} ms of it local; generation at seq ${r.headSeq})`;
+      // `--pace` (aggregate.yml's first hydrate only): does this run ingest, or wait for the store's write pace?
+      const pace = argv.includes('--pace') ? `; ${await checkPace(env)}` : '';
       // The transition run's differences are git's truth moving ahead of a lagging generation, not a store fault: ok.
-      report({ step: 'hydrate', ok: r.tracked > 0 || r.mismatches.length === 0, mode, ...common, summary, mismatches: r.mismatches }, env);
+      report({ step: 'hydrate', ok: r.tracked > 0 || r.mismatches.length === 0, mode, ...common, summary: `${summary}${pace}`, mismatches: r.mismatches }, env);
       return 0;
     } catch (e) {
       report({ step: 'hydrate', ok: false, mode, ...common, summary: `failed: ${errText(e)}`, error: errText(e), error_kind: e instanceof StateStoreError ? e.kind : 'error' }, env);

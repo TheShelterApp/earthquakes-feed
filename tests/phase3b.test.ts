@@ -455,7 +455,7 @@ test('wiring: every reader of the event map hydrates first, fail closed; the sna
     assert.match(s, /\n {10}FEED_STATE_BACKEND: worker\n/);
     assert.match(s, /\n {10}FEED_STATE_MARKER_DIR: \$\{\{ runner\.temp \}\}\/state-shadow\n/);
   }
-  assert.match(stepOf(agg, 'State hydrate'), /\n {8}run: npx --no-install tsx src\/event-map-store\.ts hydrate$/);
+  assert.match(stepOf(agg, 'State hydrate'), /\n {8}run: npx --no-install tsx src\/event-map-store\.ts hydrate --pace$/);
   // Last, so derive-publish's re-hydrate marker is in it; always(), so the markers of a failed run are too.
   for (const [f, yml] of [['aggregate.yml', agg], ['derive.yml', read('.github/workflows/derive.yml')]] as const) {
     const up = stepOf(yml, 'Upload the state report');

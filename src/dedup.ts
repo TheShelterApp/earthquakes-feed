@@ -67,7 +67,7 @@ import { ISC_PROVIDER } from './fdsn.js';
 import { gatherCellKeys, gridKey, haversineKm } from './geo.js';
 import { finalsIndex, isPreliminary, supersedingFinal } from './preliminary.js';
 import { isCoordinateless } from './quality.js';
-import { AliasMap, CellIndex, FoldedInto, type TimeRange } from './resolver-index.js';
+import { AliasMap, CellIndex, FoldedInto, ReviewedTwins, type TimeRange } from './resolver-index.js';
 import { rowLicense } from './row-license.js';
 import type { DayBudget } from './budget.js';
 import type { EventNode, Extra, Op, ProvenanceRow, ProviderConfig, RawObs } from './types.js';
@@ -216,30 +216,8 @@ const isNear = (a: Solution, b: Solution, km: number): boolean => Math.abs(a.eve
 const around = (at: number, ms: number): TimeRange => [at - ms, at + ms];
 const inBoxes = (boxes: readonly RegionBox[], lat: number, lon: number): boolean =>
   boxes.some(([latMin, latMax, lonMin, lonMax]) => lat >= latMin && lat <= latMax && lon >= lonMin && lon <= lonMax);
-/** The first index of the ascending `xs` whose value is at least `x`. */
-function lowerBound(xs: readonly number[], x: number): number {
-  let lo = 0;
-  let hi = xs.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (xs[mid]! < x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
 /** The widest time window of any REVIEWED_ID_WINDOWS provider: how far apart in time two twins can be. */
 const REVIEWED_MAX_DT_MS = Math.max(0, ...[...REVIEWED_ID_WINDOWS.values()].map((w) => Math.max(w.near.dtMs, w.far.dtMs)));
-
-/** The live rows of the REVIEWED_ID_WINDOWS providers (by event time, then key) and their mutual-best twins, both ways
- *  (Resolver.reviewedTwinIndex). `memo` caches a report's twin (Resolver.reportTwinKey) while the index holds. */
-interface ReviewedTwinIndex {
-  rows: ProvenanceRow[];
-  times: number[];
-  twins: Map<string, string>;
-  /** The feed id of the live node that held each row when the index was built (a fold since then is followed). */
-  holder: Map<string, string>;
-  memo: WeakMap<RawObs, string | null>;
-}
 
 /** Where a heal stopped at its time limit: the last event it looked at, by the pass's order (event time, then feed id), so
  *  the next heal finds its place even when that event has folded, moved or left the window since. */
@@ -345,9 +323,9 @@ export class Resolver {
   readonly rehomedCopies: string[] = [];
   /** Round 14 (rehomeStranded), in order: the EMSC rows this resolver moved after EMSC re-pointed their id. */
   readonly rehomedStranded: string[] = [];
-  /** REVIEWED_ID_WINDOWS (round 27), built on first use (reviewedTwinIndex) and cleared whenever a row of such a provider
-   *  is stored or withdrawn (makeRow, withdrawRow). */
-  private reviewedIndex: ReviewedTwinIndex | null = null;
+  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins, built on first use
+   *  (reviewedTwins) and then kept in step with every event whose rows or state changed. */
+  private reviewed: ReviewedTwins | null = null;
   /** The offline re-merge's context (src/remerge.ts; live passes neither): `pinned` events (the newer neighbour, an older
    *  unit's anchored survivors) may survive a fold but never lose one; `frozen` events (the older neighbour) count for
    *  density only and never fold. Neither is ever a heal's starting node, a rehome's source or a rehome's home. */
@@ -640,7 +618,7 @@ export class Resolver {
    *  27): one automatic, the other reviewed under a higher numeric id, within the provider's `near` window (score
    *  d/km + |dt|/dtMs), or its `far` window when the reviewed one lies outside the provider's region and the automatic
    *  one's origin time is the later (the same plus MODERATE_SCORE_OFFSET, so a `near` pair always ranks first); else
-   *  null. Whether they are one quake is mutual best (mutualReviewedTwins). */
+   *  null. Whether they are one quake is mutual best (ReviewedTwins). */
   private static reviewedPairScore(a: SourcedSolution, b: SourcedSolution): number | null {
     if (a.provider !== b.provider) return null;
     const w = REVIEWED_ID_WINDOWS.get(a.provider);
@@ -663,59 +641,27 @@ export class Resolver {
     return MODERATE_SCORE_OFFSET + d / far.km + dt / far.dtMs;
   }
 
-  /** The mutual-best pairs among `rows` (reviewedPairScore, lowest first, ties by key), both ways, keyed `provider:id`.
-   *  Each key once: the first row of a key counts. */
-  private static mutualReviewedTwins(rows: readonly SourcedSolution[]): Map<string, string> {
-    const byKey = new Map<string, SourcedSolution>();
-    for (const r of rows) if (!byKey.has(rowKey(r))) byKey.set(rowKey(r), r);
-    const sorted = [...byKey.values()].sort((x, y) => x.eventTimeMs - y.eventTimeMs || (rowKey(x) < rowKey(y) ? -1 : rowKey(x) > rowKey(y) ? 1 : 0));
-    const best = new Map<string, { key: string; score: number }>();
-    for (let i = 0; i < sorted.length; i++) {
-      const a = sorted[i]!;
-      for (let j = i + 1; j < sorted.length && sorted[j]!.eventTimeMs - a.eventTimeMs <= REVIEWED_MAX_DT_MS; j++) {
-        const b = sorted[j]!;
-        const s = Resolver.reviewedPairScore(a, b);
-        if (s == null) continue;
-        for (const [x, y] of [
-          [a, b],
-          [b, a],
-        ] as const) {
-          const cur = best.get(rowKey(x));
-          if (!cur || s < cur.score || (s === cur.score && rowKey(y) < cur.key)) best.set(rowKey(x), { key: rowKey(y), score: s });
-        }
-      }
-    }
-    const out = new Map<string, string>();
-    for (const [k, v] of best) if (best.get(v.key)?.key === k) out.set(k, v.key);
-    return out;
+  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins (reviewedPairScore).
+   *  Empty without the merge pass (the backfill and the deep-history build stay as they are). */
+  private reviewedTwins(): ReviewedTwins {
+    return (this.reviewed ??= new ReviewedTwins(this.mergePass ? this.eventMap.values() : [], {
+      counts: (r) => REVIEWED_ID_WINDOWS.has(r.provider) && !r.stray,
+      score: (a, b) => Resolver.reviewedPairScore(a, b),
+      spanMs: REVIEWED_MAX_DT_MS,
+      placeOf: (id) => this.foldedInto.placeOf(id),
+    }));
   }
 
-  /** REVIEWED_ID_WINDOWS (round 27): the live rows of such providers and their mutual-best twins. Empty without the
-   *  merge pass (the backfill and the deep-history build stay as they are). */
-  private reviewedTwinIndex(): ReviewedTwinIndex {
-    if (this.reviewedIndex) return this.reviewedIndex;
-    const rows = new Map<string, ProvenanceRow>();
-    const holder = new Map<string, string>();
-    if (this.mergePass && REVIEWED_ID_WINDOWS.size) {
-      for (const n of this.eventMap.values()) {
-        if (n.state !== 'live') continue;
-        for (const r of n.provenance) {
-          if (!REVIEWED_ID_WINDOWS.has(r.provider) || r.stray || rows.has(rowKey(r))) continue;
-          rows.set(rowKey(r), r);
-          holder.set(rowKey(r), n.feedId);
-        }
-      }
-    }
-    const list = [...rows.values()].sort((x, y) => x.eventTimeMs - y.eventTimeMs || (rowKey(x) < rowKey(y) ? -1 : rowKey(x) > rowKey(y) ? 1 : 0));
-    this.reviewedIndex = { rows: list, times: list.map((r) => r.eventTimeMs), twins: Resolver.mutualReviewedTwins(list), holder, memo: new WeakMap() };
-    return this.reviewedIndex;
+  /** Keeps the reviewed twins, once built, in step with an event whose rows or state changed. */
+  private trackReviewed(node: EventNode): void {
+    if (this.mergePass) this.reviewed?.update(node);
   }
 
   /** Whether two stored rows are REVIEWED_ID_WINDOWS twins: one quake its provider published twice, automatic and
    *  reviewed (reviewedPairScore, mutual best among the live rows). */
   private reviewedTwin(a: SourcedSolution, b: SourcedSolution): boolean {
     if (a.provider !== b.provider || !REVIEWED_ID_WINDOWS.has(a.provider)) return false;
-    return this.reviewedTwinIndex().twins.get(rowKey(a)) === rowKey(b);
+    return this.reviewedTwins().twinOf(rowKey(a)) === rowKey(b);
   }
 
   /** Whether one node holds a REVIEWED_ID_WINDOWS twin of a row of the other. */
@@ -724,27 +670,16 @@ export class Resolver {
   }
 
   /** The key of the live row a report of a REVIEWED_ID_WINDOWS provider is the twin of, counting the report in place of
-   *  its own stored row (a revision), or null. Every row that can be the report's twin, or a rival of that twin, lies
-   *  within twice the widest window of the report. */
+   *  its own stored row (a revision), or null. */
   private reportTwinKey(raw: RawObs): string | null {
-    if (!REVIEWED_ID_WINDOWS.has(raw.provider) || !this.mergePass) return null;
-    const index = this.reviewedTwinIndex();
-    const memo = index.memo.get(raw);
-    if (memo !== undefined) return memo;
-    const key = rowKey(raw);
-    const lo = lowerBound(index.times, raw.eventTimeMs - 2 * REVIEWED_MAX_DT_MS);
-    const hi = lowerBound(index.times, raw.eventTimeMs + 2 * REVIEWED_MAX_DT_MS + 1);
-    const near = index.rows.slice(lo, hi).filter((r) => r.provider === raw.provider && rowKey(r) !== key);
-    const twin = near.length ? (Resolver.mutualReviewedTwins([raw, ...near]).get(key) ?? null) : null;
-    index.memo.set(raw, twin);
-    return twin;
+    return REVIEWED_ID_WINDOWS.has(raw.provider) && this.mergePass ? this.reviewedTwins().twinOfReport(raw) : null;
   }
 
-  /** The live node holding the stored row `key` of a REVIEWED_ID_WINDOWS provider (its alias, else the node that held it
-   *  when reviewedTwinIndex was built, followed through any fold since), or undefined. */
+  /** The live node holding the stored row `key` of a REVIEWED_ID_WINDOWS provider (its alias, else the node that holds
+   *  it among the reviewed twins), or undefined. */
   private liveNodeOfRow(key: string): EventNode | undefined {
     const holds = (n: EventNode | undefined): n is EventNode => n?.state === 'live' && n.provenance.some((r) => rowKey(r) === key);
-    for (const fid of [this.alias.get(key), this.reviewedTwinIndex().holder.get(key)]) {
+    for (const fid of [this.alias.get(key), this.reviewedTwins().holderOf(key)]) {
       const node = fid ? this.resolveLive(fid) : undefined;
       if (holds(node)) return node;
     }
@@ -756,7 +691,7 @@ export class Resolver {
     const out: EventNode[] = [];
     for (const r of node.provenance) {
       if (!REVIEWED_ID_WINDOWS.has(r.provider)) continue;
-      const twin = this.reviewedTwinIndex().twins.get(rowKey(r));
+      const twin = this.reviewedTwins().twinOf(rowKey(r));
       const other = twin ? this.liveNodeOfRow(twin) : undefined;
       if (other && other !== node && !out.includes(other)) out.push(other);
     }
@@ -1527,7 +1462,6 @@ export class Resolver {
   }
 
   private makeRow(raw: RawObs): ProvenanceRow {
-    if (REVIEWED_ID_WINDOWS.has(raw.provider)) this.reviewedIndex = null;
     const c = this.cfg.get(raw.provider);
     return {
       provider: raw.provider,
@@ -1603,7 +1537,6 @@ export class Resolver {
       const others = this.witnesses(r, node);
       if (others.some((o) => !o.stray) && !others.some((o) => Resolver.matches(r, o))) continue;
       delete r.stray;
-      if (REVIEWED_ID_WINDOWS.has(r.provider)) this.reviewedIndex = null;
     }
   }
 
@@ -1682,16 +1615,16 @@ export class Resolver {
 
   /** The automatic rows of a REVIEWED_ID_WINDOWS provider whose reviewed twin (reviewedTwin) is among `rows` (round 27):
    *  the provider's analyst replaced that solution, so it never represents the event, whatever the other rows are (an
-   *  automatic solution inside OVSICORI's box of a quake outside it lies hundreds of km off). Asked only when `rows` hold
-   *  two rows of such a provider. */
+   *  automatic solution inside OVSICORI's box of a quake outside it lies hundreds of km off). The twins are asked for only
+   *  when `rows` hold two rows of such a provider. */
   private supersededAutomaticRows<T extends SourcedSolution>(rows: readonly T[]): T[] {
-    const out: T[] = [];
-    for (const r of rows) {
-      if (r.status !== 'automatic' || !REVIEWED_ID_WINDOWS.has(r.provider)) continue;
-      if (rows.filter((o) => o.provider === r.provider).length < 2) continue;
-      if (rows.some((o) => o !== r && this.reviewedTwin(r, o))) out.push(r);
-    }
-    return out;
+    const own = rows.filter((r) => REVIEWED_ID_WINDOWS.has(r.provider));
+    if (own.length < 2) return [];
+    const keys = new Set(own.map(rowKey));
+    return own.filter((r) => {
+      const twin = r.status === 'automatic' ? this.reviewedTwins().twinOf(rowKey(r)) : undefined;
+      return twin !== undefined && keys.has(twin);
+    });
   }
 
   /** `r` is EMSC's copy of `provider`'s own solution (its `auth` code maps to the provider, EMSC_AUTHORED_COPIES). */
@@ -1722,6 +1655,8 @@ export class Resolver {
   /** Re-derive the representative solution and keep the spatial index in step with it. */
   private reposition(node: EventNode): void {
     const beforeHash = node.geohash;
+    // First: which row represents the event depends on its rows' twins (supersededAutomaticRows).
+    this.trackReviewed(node);
     this.applyRepr(node);
     node.geohash = gridKey(node.lat, node.lon, GRID_CELL_DEG);
     if (beforeHash !== node.geohash) {
@@ -2041,6 +1976,7 @@ export class Resolver {
       }
       this.eventMap.set(fid, node);
       this.foldedInto.minted(fid);
+      this.trackReviewed(node);
       this.budget?.update(node);
       if (node.eventTimeMs >= this.hotFloor) this.indexGeo(node);
       if (comcatKey && !this.alias.has(comcatKey)) this.alias.set(comcatKey, fid);
@@ -2636,8 +2572,7 @@ export class Resolver {
   /** Drop one provenance row from a live node: tombstone it when none is left, else re-derive
    *  the representative and run the merge pass (the solution may have moved; not when `fold` is false). */
   private withdrawRow(node: EventNode, idx: number, ingestTime: string, fold = true): IngestResult {
-    const [gone] = node.provenance.splice(idx, 1);
-    if (gone && REVIEWED_ID_WINDOWS.has(gone.provider)) this.reviewedIndex = null;
+    node.provenance.splice(idx, 1);
     this.settleStrays(node);
     node.revision += 1;
     node.lastIngestTime = ingestTime;
@@ -2645,6 +2580,7 @@ export class Resolver {
       // Keep the alias so a later re-report can un-hide via the same id.
       node.state = 'tombstoned';
       this.deindexGeo(node.geohash, node.feedId);
+      this.trackReviewed(node);
       this.budget?.update(node);
       for (const a of node.aliases) this.retired.set(a, node.feedId);
       return { node, changed: true, revision: node.revision, merges: [] };
@@ -3137,6 +3073,7 @@ export class Resolver {
     this.foldedInto.add(survivor.feedId, loser.feedId);
     loser.revision += 1;
     loser.lastIngestTime = ingestTime;
+    this.trackReviewed(loser);
     this.budget?.update(loser);
     merges.add({ survivor, loser, reason });
     this.repointRetired(loser, survivor, ingestTime, merges);

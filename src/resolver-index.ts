@@ -1,4 +1,4 @@
-import type { EventNode } from './types.js';
+import type { EventNode, ProvenanceRow, RawObs } from './types.js';
 
 /**
  * The reverse indexes of the Resolver (src/dedup.ts): what it would otherwise look for by a scan of the whole alias map
@@ -87,9 +87,12 @@ export class FoldedInto {
     if (!own?.size) this.losers.delete(survivor);
   }
 
+  placeOf(feedId: string): number {
+    return this.place.get(feedId) ?? Infinity;
+  }
+
   of(survivor: string): string[] {
-    const at = (id: string): number => this.place.get(id) ?? Infinity;
-    return [...(this.losers.get(survivor) ?? [])].sort((a, b) => at(a) - at(b));
+    return [...(this.losers.get(survivor) ?? [])].sort((a, b) => this.placeOf(a) - this.placeOf(b));
   }
 
   entries(): [string, string[]][] {
@@ -228,5 +231,173 @@ export class CellIndex {
       bucket?.delete(e);
       if (!bucket?.size) times.buckets.delete(b);
     }
+  }
+}
+
+type Solution = ProvenanceRow | RawObs;
+
+/** A row that may be one of a pair, with the best partner it has among the rows. */
+interface TwinRow {
+  key: string;
+  row: ProvenanceRow;
+  /** The event that holds it. */
+  feedId: string;
+  best: { key: string; score: number } | null;
+}
+
+/** What ReviewedTwins asks about the rows and the events. */
+export interface TwinRules {
+  /** Whether a row takes part. */
+  counts: (row: ProvenanceRow) => boolean;
+  /** How well two solutions match, lower first, the same either way round; null: not one quake. */
+  score: (a: Solution, b: Solution) => number | null;
+  /** How far apart in time two solutions that match can be. */
+  spanMs: number;
+  /** An event's place in the event map: of a row that two live events hold, the first one's counts. */
+  placeOf: (feedId: string) => number;
+}
+
+/** The mutual-best pairs among the rows of the live events that `counts` takes: each row's best partner is the one with the
+ *  lowest score, then the smaller key (`provider:id`), and a pair is two rows that are each other's. A changed event
+ *  costs its own rows and those within `spanMs` of them. */
+export class ReviewedTwins {
+  private readonly rows = new Map<string, TwinRow>();
+  /** The rows by origin time. */
+  private readonly sorted: TwinRow[] = [];
+  /** The rows of each event, by key, and the events that hold each key. */
+  private readonly held = new Map<string, Map<string, ProvenanceRow>>();
+  private readonly holders = new Map<string, Set<string>>();
+  private reports = new WeakMap<RawObs, string | null>();
+
+  constructor(
+    nodes: Iterable<EventNode>,
+    private readonly rules: TwinRules,
+  ) {
+    for (const n of nodes) this.update(n);
+  }
+
+  /** Takes an event as it is now. */
+  update(node: EventNode): void {
+    const before = this.held.get(node.feedId);
+    const now = new Map<string, ProvenanceRow>();
+    if (node.state === 'live') {
+      for (const r of node.provenance) {
+        if (!this.rules.counts(r)) continue;
+        const key = `${r.provider}:${r.nativeId}`;
+        if (!now.has(key)) now.set(key, r);
+      }
+    }
+    if (!before && !now.size) return;
+    if (now.size) this.held.set(node.feedId, now);
+    else this.held.delete(node.feedId);
+    for (const key of before?.keys() ?? []) {
+      if (now.has(key)) continue;
+      const own = this.holders.get(key);
+      own?.delete(node.feedId);
+      if (!own?.size) this.holders.delete(key);
+      this.settle(key);
+    }
+    for (const [key, row] of now) {
+      if (before?.get(key) === row) continue;
+      const own = this.holders.get(key);
+      if (own) own.add(node.feedId);
+      else this.holders.set(key, new Set([node.feedId]));
+      this.settle(key);
+    }
+  }
+
+  /** The key of the row `key` is a pair with. */
+  twinOf(key: string): string | undefined {
+    const best = this.rows.get(key)?.best;
+    return best && this.rows.get(best.key)?.best?.key === key ? best.key : undefined;
+  }
+
+  /** The event that holds the row `key`. */
+  holderOf(key: string): string | undefined {
+    return this.rows.get(key)?.feedId;
+  }
+
+  /** The key of the row that `raw` is a pair with, counting the report in place of its own stored row; or null. */
+  twinOfReport(raw: RawObs): string | null {
+    const known = this.reports.get(raw);
+    if (known !== undefined) return known;
+    const own = `${raw.provider}:${raw.providerEventId}`;
+    const best = this.bestOf(raw, own, own);
+    const twin = best && this.bestOf(this.rows.get(best.key)!.row, best.key, own, raw)?.key === own ? best.key : null;
+    this.reports.set(raw, twin);
+    return twin;
+  }
+
+  /** Every pair, both ways. */
+  pairs(): [string, string][] {
+    return [...this.rows.keys()].flatMap((key) => {
+      const twin = this.twinOf(key);
+      return twin === undefined ? [] : [[key, twin] as [string, string]];
+    });
+  }
+
+  /** The row `key` stands for is the one the first of its events holds, if any. */
+  private settle(key: string): void {
+    let first: string | undefined;
+    for (const id of this.holders.get(key) ?? []) if (first === undefined || this.rules.placeOf(id) < this.rules.placeOf(first)) first = id;
+    const row = first === undefined ? undefined : this.held.get(first)!.get(key)!;
+    const before = this.rows.get(key);
+    if (before && before.row === row) {
+      before.feedId = first!;
+      return;
+    }
+    this.reports = new WeakMap();
+    if (before) this.remove(before);
+    if (row) this.insert({ key, row, feedId: first!, best: null });
+  }
+
+  private insert(r: TwinRow): void {
+    this.rows.set(r.key, r);
+    this.sorted.splice(this.from(r.row.eventTimeMs), 0, r);
+    for (const o of this.around(r.row)) {
+      if (o === r) continue;
+      const score = this.rules.score(r.row, o.row);
+      if (score == null) continue;
+      r.best = ReviewedTwins.better(r.best, { key: o.key, score });
+      o.best = ReviewedTwins.better(o.best, { key: r.key, score });
+    }
+  }
+
+  private remove(r: TwinRow): void {
+    this.rows.delete(r.key);
+    this.sorted.splice(this.sorted.indexOf(r, this.from(r.row.eventTimeMs)), 1);
+    for (const o of this.around(r.row)) if (o.best?.key === r.key) o.best = this.bestOf(o.row, o.key, o.key);
+  }
+
+  /** The best partner of `a` (its key `key`) among the rows but `without`, and `also`, a report with the key `without`. */
+  private bestOf(a: Solution, key: string, without: string, also?: RawObs): TwinRow['best'] {
+    let best: TwinRow['best'] = null;
+    const look = (o: Solution, k: string): void => {
+      const score = this.rules.score(a, o);
+      if (score != null) best = ReviewedTwins.better(best, { key: k, score });
+    };
+    for (const o of this.around(a)) if (o.key !== key && o.key !== without) look(o.row, o.key);
+    if (also && Math.abs(also.eventTimeMs - a.eventTimeMs) <= this.rules.spanMs) look(also, without);
+    return best;
+  }
+
+  private static better(a: TwinRow['best'], b: NonNullable<TwinRow['best']>): NonNullable<TwinRow['best']> {
+    return !a || b.score < a.score || (b.score === a.score && b.key < a.key) ? b : a;
+  }
+
+  private around(a: Solution): TwinRow[] {
+    return this.sorted.slice(this.from(a.eventTimeMs - this.rules.spanMs), this.from(a.eventTimeMs + this.rules.spanMs + 1));
+  }
+
+  /** The place of the first row at or after `ms`. */
+  private from(ms: number): number {
+    let lo = 0;
+    let hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.sorted[mid]!.row.eventTimeMs < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 }

@@ -5,8 +5,8 @@ import { LIVE_RESOLVER_OPTIONS } from '../src/config.js';
 import { Resolver } from '../src/dedup.js';
 import { LogBuffer } from '../src/oplog.js';
 import { configMap, loadRegistry, priorityMap } from '../src/providers.js';
-import { type AliasMap, CellIndex, type FoldedInto, type TimeRange } from '../src/resolver-index.js';
-import type { EventNode, RawObs } from '../src/types.js';
+import { type AliasMap, CellIndex, type FoldedInto, ReviewedTwins, type TimeRange } from '../src/resolver-index.js';
+import type { EventNode, ProvenanceRow, RawObs } from '../src/types.js';
 
 // The Resolver's reverse indexes (src/resolver-index.ts): after any run of changes they equal what a scan of the maps
 // gives, and a change costs what it touches.
@@ -27,8 +27,13 @@ interface Indexes {
   alias: AliasMap;
   foldedInto: FoldedInto;
   geo: CellIndex;
+  reviewedTwins(): ReviewedTwins;
+  supersededAutomaticRows(rows: readonly ProvenanceRow[]): ProvenanceRow[];
+  preferred(rows: readonly ProvenanceRow[]): ProvenanceRow;
 }
 const inner = (r: Resolver): Indexes => r as unknown as Indexes;
+const pairScore = (Resolver as unknown as { reviewedPairScore(a: ProvenanceRow | RawObs, b: ProvenanceRow | RawObs): number | null }).reviewedPairScore;
+const keyOf = (r: ProvenanceRow): string => `${r.provider}:${r.nativeId}`;
 const rangeOf = (n: EventNode): TimeRange => {
   const times = [n.eventTimeMs, ...n.provenance.map((row) => row.eventTimeMs)];
   return [Math.min(...times), Math.max(...times)];
@@ -43,6 +48,27 @@ function random(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
   };
+}
+
+/** The mutual-best pairs among `rows`, by a look at every pair. */
+function twinsOf(rows: ReadonlyMap<string, ProvenanceRow | RawObs>): Map<string, string> {
+  const best = new Map<string, string>();
+  for (const [k, a] of rows) {
+    const partners = [...rows].filter(([o]) => o !== k).map(([o, b]) => ({ o, s: pairScore(a, b) })).filter((x): x is { o: string; s: number } => x.s != null);
+    partners.sort((x, y) => x.s - y.s || (x.o < y.o ? -1 : 1));
+    if (partners[0]) best.set(k, partners[0].o);
+  }
+  return new Map([...best].filter(([k, o]) => best.get(o) === k));
+}
+
+/** The live rows a pair may be of: of a row two events hold, the first event's. */
+function reviewedRows(map: Map<string, EventNode>): Map<string, ProvenanceRow> {
+  const rows = new Map<string, ProvenanceRow>();
+  for (const n of map.values()) {
+    if (n.state !== 'live') continue;
+    for (const row of n.provenance) if (row.provider === 'ovsicori' && !row.stray && !rows.has(keyOf(row))) rows.set(keyOf(row), row);
+  }
+  return rows;
 }
 
 /** What a scan of the maps gives for each index of `r`. */
@@ -60,15 +86,26 @@ function assertIndexes(r: Resolver, label: string): void {
   const placed = [...r.eventMap.values()].filter((n) => n.state === 'live').map((n) => ({ cell: n.geohash, feedId: n.feedId, range: rangeOf(n) }));
   const byId = (a: { feedId: string }, b: { feedId: string }): number => (a.feedId < b.feedId ? -1 : 1);
   assert.deepEqual(geo.entries().sort(byId), placed.sort(byId), `${label}: the live events by cell, with their times`);
+
+  const rows = reviewedRows(r.eventMap);
+  const twins = inner(r).reviewedTwins();
+  assert.deepEqual(new Map(twins.pairs()), twinsOf(rows), `${label}: the reviewed twins`);
+  const some = [...rows.values()][0];
+  if (some) {
+    // A revision of a stored row counts in its place.
+    const report = obs('ovsicori', some.nativeId, { eventTimeMs: some.eventTimeMs + 1000, lat: some.lat, lon: some.lon, mag: some.mag ?? 2.4, status: 'reviewed' });
+    assert.equal(twins.twinOfReport(report), twinsOf(new Map<string, ProvenanceRow | RawObs>(rows).set(keyOf(some), report)).get(keyOf(some)) ?? null, `${label}: the twin of a report`);
+  }
 }
+
+const SOURCES: readonly string[] = ['usgs', 'emsc', 'geofon', 'afad', 'ovsicori', 'csn', 'aec'];
 
 /** One run of made-up reports over `map`: new and revised ones, some on top of another event, ids that name others, a
  *  copy whose agency's row stands elsewhere, withdrawals and reports of withdrawn ids, then the every-run passes. */
-function randomRun(map: Map<string, EventNode>, next: () => number, at: string, steps: number, check: (r: Resolver, label: string) => void): string[] {
+function randomRun(map: Map<string, EventNode>, next: () => number, at: string, steps: number, check: (r: Resolver, label: string) => void, ids = SOURCES): string[] {
   const r = live(map);
   const log = new LogBuffer(0, at);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)]!;
-  const ids = ['usgs', 'emsc', 'geofon', 'afad', 'ovsicori', 'csn', 'aec'];
   for (let i = 0; i < steps; i++) {
     const provider = pick(ids);
     const n = Math.floor(next() * 40);
@@ -102,14 +139,18 @@ function randomRun(map: Map<string, EventNode>, next: () => number, at: string, 
 }
 
 test('after random reports, folds, withdrawals, moves and returns every index equals a scan of the maps', () => {
-  const seen = { superseded: 0, tombstoned: 0, lines: 0 };
+  const seen = { superseded: 0, tombstoned: 0, lines: 0, twins: 0 };
   for (let seed = 1; seed <= 12; seed++) {
     const next = random(seed);
     const map = new Map<string, EventNode>();
-    for (let run = 0; run < 3; run++) seen.lines += randomRun(map, next, iso(NOW + run * 300_000), 60, (r, l) => assertIndexes(r, `seed ${seed}, run ${run}, ${l}`)).length;
+    for (let run = 0; run < 3; run++) seen.lines += randomRun(map, next, iso(NOW + run * 300_000), 60, (r, l) => {
+        assertIndexes(r, `seed ${seed}, run ${run}, ${l}`);
+        seen.twins += inner(r).reviewedTwins().pairs().length;
+        // Every other seed mostly has the source whose reviewed solutions come under a new id.
+      }, seed % 2 ? SOURCES : ['ovsicori', 'ovsicori', 'emsc', 'usgs']).length;
     for (const n of map.values()) if (n.state !== 'live') seen[n.state as 'superseded' | 'tombstoned']++;
   }
-  assert.ok(seen.superseded > 50 && seen.tombstoned > 5 && seen.lines > 500, JSON.stringify(seen));
+  assert.ok(seen.superseded > 50 && seen.tombstoned > 5 && seen.lines > 500 && seen.twins > 300, JSON.stringify(seen));
 });
 
 /** Without the source trust rules a source may take its event to another quake's time, which is how the chain below folds. */
@@ -309,4 +350,49 @@ test('a report in or beside a cell of 3,000 events looks at the events of its mi
     r.ingest(later(obs('emsc', 'e3', { ...beside, fields }), { eventTimeMs: row.eventTimeMs }), iso(NOW));
     assert.ok(own.looks > 0 && own.looks <= 100, `${name}: ${own.looks} looks at the event map`);
   }
+});
+
+test('the reports of a source with reviewed twins read its own rows, not the whole map for each', () => {
+  const map = new CountingMap();
+  const r = live(map);
+  let joined = 0;
+  for (let i = 0; i < 600; i++) {
+    const quake = Math.floor(i / 2);
+    const { node } = r.ingest(
+      obs('ovsicori', String(1_450_000 + i), { eventTimeMs: T0 - quake * 300_000 + (i % 2) * 1000, lat: 9 + (quake % 20) / 10, lon: -84, mag: 2.5, status: i % 2 ? 'reviewed' : 'automatic' }),
+      iso(NOW),
+    );
+    if (node.provenance.length === 2) joined++;
+  }
+  assert.equal(joined, 300, 'every reviewed solution joins the event of its automatic one');
+  assert.ok(map.scans <= 5, `${map.scans} scans of the event map for 600 reports`);
+  assertIndexes(r, 'after the reports');
+});
+
+test('an event of 500 automatic and reviewed rows of one source asks for the twin of each row once, and keeps its representative', (t) => {
+  const map = new Map<string, EventNode>();
+  const r = new Resolver(map, prio, cfg, NOW, { rules: LIVE_RESOLVER_OPTIONS.rules });
+  const { node } = r.ingest(obs('ovsicori', '1450000', { lat: 9, lon: -84, mag: 3 }), iso(NOW));
+  const first = node.provenance[0]!;
+  for (let i = 1; i < 500; i++) {
+    node.provenance.push({
+      ...first, nativeId: String(1_450_000 + i), chosen: false, eventTimeMs: T0 + Math.floor(i / 2) * 9_000 + (i % 2) * 700, status: i % 2 && i % 5 ? 'reviewed' : 'automatic', magType: i % 3 ? 'mw' : null,
+    });
+  }
+  r.rederive(node);
+  const look = inner(r);
+  const twins = look.reviewedTwins();
+  const pairs = twins.pairs().length / 2;
+  assert.ok(pairs > 150, `setup: ${pairs} pairs`);
+
+  // By a look at every pair of rows, as the rule reads: an automatic row whose reviewed twin stands beside it.
+  const behind = node.provenance.filter((a) => a.status === 'automatic' && node.provenance.some((o) => o !== a && twins.twinOf(keyOf(a)) === keyOf(o)));
+  assert.deepEqual(look.supersededAutomaticRows(node.provenance), behind);
+  assert.equal(behind.length, pairs);
+  const chosen = node.provenance.find((x) => x.chosen)!;
+  assert.equal(chosen.status, 'reviewed');
+
+  const asked = t.mock.method(ReviewedTwins.prototype, 'twinOf');
+  assert.equal(look.preferred(node.provenance), chosen);
+  assert.ok(asked.mock.callCount() <= 500, `${asked.mock.callCount()} looks for a twin`);
 });

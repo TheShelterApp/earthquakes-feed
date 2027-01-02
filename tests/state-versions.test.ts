@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { emptyGeneration, gzipDay, parseGeneration, serializeGeneration, type Generation } from '../src/event-map-store.js';
 import { backupMembers, compressBackup, decompressBackup, githubBackupIo, readTar, verifyBackup, writeTar, type GhRunner, type ReleaseAsset } from '../src/state-backup.js';
-import { GENERATION_PATH, readMarkerWithGh, type MarkerRead } from '../src/state-gc.js';
+import { GENERATION_PATH, readMarkerWithGh, type MarkerRead } from '../src/state-sources.js';
 import { FsBackend, StateStoreError, casKey, sha256Hex, type StateBackend, type StateBudget } from '../src/state-store.js';
 import {
   HISTORY_PAGE_SIZES,

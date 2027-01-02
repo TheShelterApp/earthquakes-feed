@@ -1,19 +1,21 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { findTrustedArtifacts } from '../scripts/lib/trusted-runs.mjs';
 import { annotate, logLine } from './actions-log.js';
 import { REPO } from './config.js';
 import { parseGeneration, type Generation } from './event-map-store.js';
-import { ghApiJson, ghRetryNet } from './gh.js';
+import { completeAsset, type ReleaseAsset } from './state-backup.js';
+import { GC_MAX_WINDOW_DAYS, GENERATION_PATH, ghGet, githubSources, readMarkerWithGh, type FetchImpl, type GcSources, type MarkerRead } from './state-sources.js';
 import { BATCH_MAX, GC_MAX_KEEP, backendFromEnv, type GcPage, type StateBackend } from './state-store.js';
+import { VERSIONS_LOOKBACK_DAYS, VERSIONS_MARKER, githubVersionsIo, indexedManifests, parseVersionsMarker, recentKeys, type IndexEntry, type VersionsMarker } from './state-versions.js';
 
 /**
  * The state store's garbage collection (state-gc.yml; storage phase 3, APIs.md "Repository size"). Every aggregate run
- * that changes an event-map day uploads a new blob (about 1.4 days a run, 0.3 MB each); nothing in the store is ever
- * overwritten, so GC deletes the blobs no generation that must stay restorable names any more. What stays (`keep`):
+ * that changes an event-map day uploads a new blob (about 1.4 days a run, 0.3 MB each) and nothing in the store is ever
+ * overwritten, so GC deletes the old blobs. It deletes a blob only when the copy of it is known to be in a published
+ * Release (src/state-versions.ts makes the copies), and whatever it is not sure of it keeps.
  *
+ * The keep set (planKeep), which no copy makes deletable:
  * - the current generation of `data` (read under the writer lock, which this job holds: no persist runs meanwhile, so
  *   no blob can be re-referenced between the read and the delete);
  * - the generation at the last data commit before each of the last GC_DAILY_DAYS UTC midnights (one restorable state
@@ -21,16 +23,37 @@ import { BATCH_MAX, GC_MAX_KEEP, backendFromEnv, type GcPage, type StateBackend 
  * - every daily generation since the first day state-backup has not yet copied (its marker, the artifact state-backup):
  *   a stalled backup never loses its sources. Without a marker, with one that could not be read (BackupMarkerRead keeps
  *   the two apart), or with one that names no backed-up day (no generation yet, or the store off at its run), nothing is
- *   deleted (a dry run). Only a marker of a scheduled or dispatched state-backup.yml run on this repository's main
- *   counts (scripts/lib/trusted-runs.mjs).
+ *   deleted. Only a marker of a scheduled or dispatched state-backup.yml run on this repository's main counts
+ *   (scripts/lib/trusted-runs.mjs). A midnight of the window without a generation holds GC too: GitHub answers 404
+ *   both for one that is not there and for one it does not show.
  *
- * The Worker deletes only blobs older than minAgeDays (GC_MIN_AGE_DAYS: 30 days of intra-day versions stay
- * restorable), at most maxDeletes a listing page, and refuses (409) unless the current generation's blobs are in `keep`
- * and exist. The generations come from GitHub's API (commits?sha=data&until=, contents?ref=), not from a checkout: 31
- * days are about 9,000 commits. A generation that cannot be parsed stops the run: `keep` is never computed from less
- * than every generation it needs.
+ * Then, for every other blob (runGc):
+ * 1. The store names its candidates: a dry run that lists the blobs older than GC_LIST_AGE_DAYS outside the keep set.
+ * 2. Each is looked up in the manifests of the versions' copies (findCopies), which the newest trusted state-versions
+ *    marker names by Release, sha256 and size. A manifest counts only from a published Release, when its bytes have that
+ *    sha256 and every archive it names is in the Release, complete, with the digest and size the manifest says.
+ * 3. A candidate in no such manifest joins the keep set and is named in this run's marker (`unverified_shas`); the next
+ *    state-backup.yml run archives it, and it can go once that archive's Release is published.
+ * 4. The deleting pass takes what is older than GC_MIN_AGE_DAYS, a day more than the listing's age and at most
+ *    GC_LIST_TO_DELETE_MAX_MS after it: so everything it can select was a candidate, and is verified or kept. The names
+ *    it returns are checked against the verified ones all the same.
  *
- * Dry run: a dispatch's `dry_run` input (default true); the scheduled run follows STATE_GC_SCHEDULED.
+ * Nothing is deleted (a hold; the run completes and its marker says why) without a state-versions marker or with one
+ * that cannot be read; while the copies' own restore check fails; when a manifest or an archive of a published Release is
+ * not the one on record, or cannot be read;
+ * when the store does not name its candidates (a Worker from before the `list` option) or leaves some out (`capped`); and
+ * when the kept blobs are more than the store takes a call (GC_MAX_KEEP). A draft Release is no doubt but no copy
+ * either: what only it holds is kept.
+ *
+ * The age is the bucket's `uploaded`: a PUT of the same bytes makes a blob young again (persist always PUTs a day whose
+ * content changed, also back to an earlier one), and so does a copy of the whole bucket. The Worker deletes at most
+ * GC_MAX_DELETES a listing page, and refuses (409) unless the current generation's blobs are in `keep` and exist. The
+ * generations come from GitHub's API (commits?sha=data&until=, contents?ref=), not from a checkout: 31 days are about
+ * 9,000 commits. A generation that cannot be parsed stops the run: `keep` is never computed from less than every
+ * generation it needs. A run that stops between two pages leaves a consistent store; the next one starts again.
+ *
+ * Dry run: a dispatch's `dry_run` input (default true) goes through all of it and deletes nothing; the scheduled run
+ * follows STATE_GC_SCHEDULED.
  *
  * Skipped (no call to the store, a hold): no generation on `data` yet or one that names no blob (before the first
  * persist, or an empty map), or a keep set outside the Worker's 1..10,000: the Worker would refuse the call (400), and
@@ -38,47 +61,34 @@ import { BATCH_MAX, GC_MAX_KEEP, backendFromEnv, type GcPage, type StateBackend 
  *
  * The store off (FEED_STATE_BACKEND off or unset: a local run; state-gc.yml sets `worker` itself since storage phase 3b,
  * which removed phase 3a's kill switch): nothing is read or called; the run completes and writes its marker with
- * `off: true`. GC's production brake is STATE_GC_SCHEDULED=dry-run (nothing deleted).
+ * `off: true`. GC's brakes are STATE_GC_SCHEDULED and a disabled workflow (APIs.md, "Stopping GC").
  *
  *   GH_TOKEN=… FEED_STATE_BACKEND=worker STATE_GC_DRY_RUN=1 npx --no-install tsx src/state-gc.ts
  */
 
-/** The scheduled run's mode: 'dry-run' for the first weeks of phase 3a (every page listed, nothing deleted), then
- *  'delete' by a reviewed commit, once the dry runs' counts look right (APIs.md "Repository size", runbook). */
-export const STATE_GC_SCHEDULED: 'dry-run' | 'delete' = 'dry-run';
-export const GC_MIN_AGE_DAYS = 30;
+/** The scheduled run's mode: 'delete', or 'dry-run' (everything listed and looked up, nothing deleted). Setting it back
+ *  to 'dry-run' is GC's brake by commit; `gh workflow disable state-gc.yml` is the one that works at once. */
+export const STATE_GC_SCHEDULED: 'dry-run' | 'delete' = 'delete';
+/** A blob older than this is named and looked up in the copies (the Worker's lowest age). */
+export const GC_LIST_AGE_DAYS = 14;
+/** A blob older than this is deleted, once verified: the days every version stays in the store. */
+export const GC_MIN_AGE_DAYS = 15;
+/** Blobs the listing names a page: a page's keys, so that it leaves none out. */
+export const GC_LIST_MAX = 1_000;
 export const GC_MAX_DELETES = 600;
+/** No page is deleted later than this after the listing began. It has to stay below the day between the two ages. */
+export const GC_LIST_TO_DELETE_MAX_MS = 6 * 3_600_000;
+/** Unverified blobs the marker names (the next copy run archives as many at most, STRAYS_MAX_PER_RUN). */
+export const GC_MARKER_MAX_UNVERIFIED = 2_000;
 export const GC_DAILY_DAYS = 31;
-/** A backup stalled further back than this stops deletion (and the GitHub reads it would take) until it catches up. */
-export const GC_MAX_WINDOW_DAYS = 120;
-/** At most this many listing pages a run (1,000 keys each): far above the bucket's expected ~15,000 objects. */
+/** At most this many listing pages a run (1,000 keys each): the bucket held 24,165 objects on 2027-01-01, before the
+ *  first deletions, and about 8,000 are expected at GC's age. */
 export const GC_MAX_PAGES = 100;
-export const GENERATION_PATH = 'knowledge/index/generation.json';
 
 const DAY_MS = 86_400_000;
 const dayKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 const addDays = (day: string, n: number): string => dayKey(Date.parse(`${day}T00:00:00Z`) + n * DAY_MS);
-
-/** state-backup.yml's marker as GC reads it. */
-export interface BackupMarker {
-  /** The newest day whose state (the generation at its 00:00 UTC) is in a Release, or null. */
-  newest: string | null;
-  /** The oldest day of the backup's window whose state is not in a Release yet, or null when none is missing. */
-  first_missing: string | null;
-}
-
-/** What a look for that marker came to: found; settled that there is none; or not known (a failed read, or a search cut
- *  short by its bounds). `unreadable` is never taken for `none`, nor for a marker without a missing day. */
-export type BackupMarkerRead = { status: 'found'; marker: BackupMarker } | { status: 'none' } | { status: 'unreadable'; message: string };
-
-export interface GcSources {
-  /** The last `data` commit before `iso` (exclusive), or null when there is none. */
-  commitBefore(iso: string): Promise<string | null>;
-  /** generation.json at a ref, or null when the ref has none. */
-  generationAt(ref: string): Promise<string | null>;
-  /** state-backup's newest marker. */
-  backupMarker(): Promise<BackupMarkerRead>;
-}
+const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export interface KeepPlan {
   keep: string[];
@@ -120,12 +130,17 @@ export async function planKeep(src: GcSources, nowMs: number): Promise<KeepPlan>
   }
   const keep = new Set(current);
   const boundaries: KeepPlan['boundaries'] = [];
+  const without: string[] = [];
   for (let day = windowFrom; day <= today; day = addDays(day, 1)) {
     const commit = await src.commitBefore(`${day}T00:00:00Z`);
     const text = commit ? await src.generationAt(commit) : null;
+    if (text == null) without.push(day);
     const blobs = text == null ? [] : blobsOf(parseGeneration(text));
     for (const b of blobs) keep.add(b);
     boundaries.push({ day, commit, blobs: blobs.length });
+  }
+  if (without.length) {
+    holdReason ??= `${without.length} of ${boundaries.length} UTC midnight(s) from ${windowFrom} have no ${GENERATION_PATH} (the first: ${without[0]}): nothing is deleted until every midnight has one`;
   }
   const sorted = [...keep].sort();
   const skip = gcSkipReason({ keep: sorted, current });
@@ -133,26 +148,121 @@ export async function planKeep(src: GcSources, nowMs: number): Promise<KeepPlan>
   return { keep: sorted, current, windowFrom, boundaries, holdReason };
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// One pass over the bucket
+
+const COUNTS = ['listed', 'deleted', 'bytesDeleted', 'wouldDelete', 'bytesWouldDelete', 'kept', 'young', 'capped', 'foreign'] as const;
+
+/** The counts of a pass (GcPage has what each is). */
+export type GcPass = { dryRun: boolean; minAgeDays: number; pages: number } & Record<(typeof COUNTS)[number], number>;
+
+/** One line of counts (a page's or a pass's). */
+export function gcCounts(r: Pick<GcPage, 'dryRun' | (typeof COUNTS)[number]>): string {
+  const mb = (b: number): string => (b / 1e6).toFixed(1);
+  const action = r.dryRun ? `selected ${r.wouldDelete} (${mb(r.bytesWouldDelete)} MB)` : `deleted ${r.deleted} (${mb(r.bytesDeleted)} MB)`;
+  return `listed ${r.listed}, ${action}, kept ${r.kept} (in keep), ${r.young} young, ${r.capped} capped, ${r.foreign} foreign`;
+}
+
+/**
+ * Page through the bucket. The Worker checks at most BATCH_MAX `current` blobs a call, so the current generation goes
+ * out in chunks: every chunk but the last in a dry-run call (it lists a page and deletes nothing), the last with the
+ * first real page; later pages send none (cursor set). `onPage` sees each page before the next is asked for, `stop` is
+ * asked before each and ends the pass by naming a reason.
+ */
+async function pass(
+  backend: StateBackend,
+  set: { keep: string[]; current: string[] },
+  req: { dryRun: boolean; minAgeDays: number; maxDeletes: number },
+  on: { onPage: (p: GcPage) => void; stop?: () => string | null; log: (l: string) => void },
+): Promise<{ counts: GcPass; stopped: string | null }> {
+  const counts: GcPass = { dryRun: req.dryRun, minAgeDays: req.minAgeDays, pages: 0, listed: 0, deleted: 0, bytesDeleted: 0, wouldDelete: 0, bytesWouldDelete: 0, kept: 0, young: 0, capped: 0, foreign: 0 };
+  const chunks: string[][] = [];
+  for (let i = 0; i < set.current.length; i += BATCH_MAX) chunks.push(set.current.slice(i, i + BATCH_MAX));
+  const base = { keep: set.keep, minAgeDays: req.minAgeDays, maxDeletes: req.maxDeletes, list: true };
+  for (const chunk of chunks.slice(0, -1)) await backend.gc({ ...base, current: chunk, cursor: null, dryRun: true });
+  let cursor: string | null = null;
+  do {
+    if (counts.pages >= GC_MAX_PAGES) throw new Error(`state GC: more than ${GC_MAX_PAGES} listing pages: stopping (is the bucket growing unbounded?)`);
+    const stopped = on.stop?.() ?? null;
+    if (stopped) return { counts, stopped };
+    const page: GcPage = await backend.gc({ ...base, current: counts.pages === 0 ? (chunks.at(-1) ?? []) : [], cursor, dryRun: req.dryRun });
+    counts.pages++;
+    for (const k of COUNTS) counts[k] += page[k];
+    on.log(`state GC ${req.minAgeDays} days, page ${counts.pages}: ${gcCounts(page)}`);
+    on.onPage(page);
+    cursor = page.cursor;
+  } while (cursor);
+  return { counts, stopped: null };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The copies
+
+/** The Releases that hold the versions' copies, as GC reads them. */
+export interface GcArchive {
+  /** state-versions' newest marker. */
+  versionsMarker(): Promise<MarkerRead<VersionsMarker>>;
+  /** The assets of the published Release `tag`; null when there is none or it is a draft. */
+  publishedAssets(tag: string): Promise<ReleaseAsset[] | null>;
+  download(tag: string, name: string): Buffer;
+}
+
+/** Throws unless `name` is among the Release's assets, complete, with this sha256 and size. */
+function checkAsset(tag: string, assets: readonly ReleaseAsset[], want: { name: string; sha256: string; bytes: number }): void {
+  const a = assets.find((x) => x.name === want.name);
+  if (!a) throw new Error(`the published Release ${tag} has no ${want.name}`);
+  if (!completeAsset(a) || a.digest !== `sha256:${want.sha256}` || a.size !== want.bytes) {
+    throw new Error(`${tag}/${want.name} is ${a.state}, ${a.size} bytes, ${a.digest}, on record as ${want.bytes} bytes, sha256:${want.sha256}`);
+  }
+}
+
+/**
+ * Where each of `candidates` is copied (`<Release>/<archive>`), from the manifests `index` names, the newest first over
+ * VERSIONS_LOOKBACK_DAYS, until every one is found. A manifest of a Release that is not published is passed over, and a
+ * row whose blob was missing from the store is no copy. Throws when a published Release does not hold a manifest as the
+ * index names it, or an archive as the manifest does: then no copy is taken for granted.
+ */
+export async function findCopies(archive: GcArchive, index: Readonly<Record<string, IndexEntry>>, candidates: Iterable<string>, today: string): Promise<Map<string, string>> {
+  const copies = new Map<string, string>();
+  const left = new Set(candidates);
+  const releases = new Map<string, ReleaseAsset[] | null>();
+  const manifestsOf = indexedManifests(archive, index);
+  for (const key of recentKeys(index, today)) {
+    if (!left.size) break;
+    const e = index[key]!;
+    if (!releases.has(e.tag)) releases.set(e.tag, await archive.publishedAssets(e.tag));
+    const assets = releases.get(e.tag);
+    if (!assets) continue;
+    checkAsset(e.tag, assets, e);
+    const { manifest } = manifestsOf(key)[0]!;
+    for (const p of manifest.parts) checkAsset(e.tag, assets, p);
+    for (const r of manifest.blobs) if (!r.missing && left.delete(r.blob)) copies.set(r.blob, `${e.tag}/${manifest.parts[r.part! - 1]!.name}`);
+  }
+  return copies;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The run
+
 export interface GcResult {
+  /** Nothing may be deleted: asked for, or held before the deleting pass began. */
   dryRun: boolean;
+  /** Why nothing (or, past GC_LIST_TO_DELETE_MAX_MS, nothing more) may be deleted this run, or null. */
+  hold: string | null;
   /** Why no call was made (gcSkipReason), or null. */
   skipped: string | null;
-  pages: number;
-  listed: number;
-  /** Deleted (0 in a dry run). */
-  deleted: number;
-  bytesDeleted: number;
-  /** Selected by the rules: deleted, or in a dry run what would have been. */
-  wouldDelete: number;
-  bytesWouldDelete: number;
-  /** In the keep set. */
-  kept: number;
-  /** Not kept but younger than GC_MIN_AGE_DAYS. */
-  young: number;
-  /** Deletable but over GC_MAX_DELETES on their page (the next run takes them). */
-  capped: number;
-  /** Keys outside the CAS layout (never deleted). */
-  foreign: number;
+  /** The listing at GC_LIST_AGE_DAYS, and the pass at GC_MIN_AGE_DAYS (null: held, or no candidate verified). */
+  listing: GcPass | null;
+  deleting: GcPass | null;
+  /** What the listing selected. */
+  candidates: number;
+  /** Candidates with a copy and without; null when the copies were not looked up to the end. */
+  verified: number | null;
+  unverified: number | null;
+  /** The newest day copied, as the state-versions marker says. */
+  versionsThrough: string | null;
+  /** Every candidate the store named, in order, with its copy's place: null when it has none, absent when not known. */
+  named: { blob: string; copy?: string | null }[];
 }
 
 /** Why `plan` cannot go to the store at all (module comment), or null. */
@@ -162,156 +272,97 @@ export function gcSkipReason(plan: Pick<KeepPlan, 'keep' | 'current'>): string |
   return null;
 }
 
-/** One line of counts (a page's or a run's). */
-export function gcCounts(r: Omit<GcPage, 'cursor' | 'shas'>): string {
-  const mb = (b: number): string => (b / 1e6).toFixed(1);
-  const action = r.dryRun ? `would delete ${r.wouldDelete} (${mb(r.bytesWouldDelete)} MB)` : `deleted ${r.deleted} (${mb(r.bytesDeleted)} MB)`;
-  return `listed ${r.listed}, ${action}, kept ${r.kept} (in keep), ${r.young} young, ${r.capped} capped, ${r.foreign} foreign`;
-}
-
-/**
- * Page through the bucket. The Worker checks at most BATCH_MAX `current` blobs a call, so the current generation goes
- * out in chunks: every chunk but the last in a dry-run call (it lists a page and deletes nothing), the last with the
- * first real page; later pages send none (cursor set).
- */
-export async function collect(backend: StateBackend, plan: KeepPlan, opts: { dryRun: boolean; log?: (l: string) => void }): Promise<GcResult> {
+/** List, look up, delete (module comment). */
+export async function runGc(
+  backend: StateBackend,
+  plan: Pick<KeepPlan, 'keep' | 'current' | 'holdReason'>,
+  archive: GcArchive,
+  opts: { dryRun: boolean; now?: () => number; log?: (l: string) => void; /** A higher age than GC_MIN_AGE_DAYS (the rehearsal). */ minAgeDays?: number },
+): Promise<GcResult> {
   const log = opts.log ?? (() => {});
-  const out: GcResult = { dryRun: opts.dryRun, skipped: gcSkipReason(plan), pages: 0, listed: 0, deleted: 0, bytesDeleted: 0, wouldDelete: 0, bytesWouldDelete: 0, kept: 0, young: 0, capped: 0, foreign: 0 };
+  const now = opts.now ?? Date.now;
+  const minAgeDays = Math.max(GC_MIN_AGE_DAYS, opts.minAgeDays ?? 0);
+  const out: GcResult = { dryRun: opts.dryRun || plan.holdReason != null, hold: plan.holdReason, skipped: gcSkipReason(plan), listing: null, deleting: null, candidates: 0, verified: null, unverified: null, versionsThrough: null, named: [] };
+  const hold = (why: string): GcResult => {
+    out.hold ??= why;
+    out.dryRun = true;
+    return out;
+  };
   if (out.skipped) {
     log(`state GC skipped: ${out.skipped}`);
-    return out;
+    return hold(`${out.skipped}: GC is skipped`);
   }
-  const chunks: string[][] = [];
-  for (let i = 0; i < plan.current.length; i += BATCH_MAX) chunks.push(plan.current.slice(i, i + BATCH_MAX));
-  const base = { keep: plan.keep, minAgeDays: GC_MIN_AGE_DAYS, maxDeletes: GC_MAX_DELETES };
-  for (const chunk of chunks.slice(0, -1)) await backend.gc({ ...base, current: chunk, cursor: null, dryRun: true });
-  let cursor: string | null = null;
-  do {
-    if (out.pages >= GC_MAX_PAGES) throw new Error(`state GC: more than ${GC_MAX_PAGES} listing pages: stopping (is the bucket growing unbounded?)`);
-    const page: GcPage = await backend.gc({ ...base, current: out.pages === 0 ? (chunks.at(-1) ?? []) : [], cursor, dryRun: opts.dryRun });
-    out.pages++;
-    for (const k of ['listed', 'deleted', 'bytesDeleted', 'wouldDelete', 'bytesWouldDelete', 'kept', 'young', 'capped', 'foreign'] as const) out[k] += page[k];
-    log(`state GC page ${out.pages}: ${gcCounts(page)}`);
-    cursor = page.cursor;
-  } while (cursor);
+
+  const listedAt = now();
+  const names = new Set<string>();
+  let unnamed = 0;
+  const { counts: listing } = await pass(backend, plan, { dryRun: true, minAgeDays: GC_LIST_AGE_DAYS, maxDeletes: GC_LIST_MAX }, {
+    log,
+    onPage: (p) => {
+      if (p.shas) for (const s of p.shas) names.add(s);
+      else unnamed += p.wouldDelete;
+    },
+  });
+  out.listing = listing;
+  out.candidates = listing.wouldDelete;
+  out.named = [...names].sort().map((blob) => ({ blob }));
+  if (unnamed) return hold(`the store does not name what it would delete (${unnamed} blob(s); a state Worker from before the \`list\` option): nothing is deleted until the Worker is deployed`);
+  if (listing.capped) return hold(`the listing left out ${listing.capped} blob(s) over its cap: nothing is deleted without all of them named`);
+
+  const marker = await archive.versionsMarker();
+  if (marker.status === 'none') return hold('there is no state-versions marker: nothing is deleted until the versions are copied to Releases');
+  if (marker.status === 'unreadable') return hold(`the state-versions marker could not be read (${marker.message}): nothing is deleted until it is known what is copied`);
+  out.versionsThrough = marker.marker.through;
+  const check = marker.marker.restore_check;
+  if (check && !check.ok) return hold(`the state of ${check.day} could not be put together from the copies (${check.error ?? 'no reason given'}): nothing is deleted until the restore check passes`);
+  let copies: Map<string, string>;
+  try {
+    copies = await findCopies(archive, marker.marker.index, names, dayKey(listedAt));
+  } catch (e) {
+    return hold(`the copies of the versions could not be verified: ${errMsg(e)}: nothing is deleted`);
+  }
+  out.named = out.named.map(({ blob }) => ({ blob, copy: copies.get(blob) ?? null }));
+  out.verified = copies.size;
+  out.unverified = names.size - copies.size;
+  const keep = [...new Set([...plan.keep, ...[...names].filter((s) => !copies.has(s))])].sort();
+  if (keep.length > GC_MAX_KEEP) return hold(`${out.unverified} blob(s) without a verified copy and the keep set's ${plan.keep.length} are over the store's ${GC_MAX_KEEP} a call: nothing is deleted`);
+  if (out.hold || !copies.size) return out;
+
+  const { counts, stopped } = await pass(backend, { keep, current: plan.current }, { dryRun: opts.dryRun, minAgeDays, maxDeletes: GC_MAX_DELETES }, {
+    log,
+    stop: () => (now() - listedAt > GC_LIST_TO_DELETE_MAX_MS ? `more than ${GC_LIST_TO_DELETE_MAX_MS / 3_600_000} h since the listing: nothing more is deleted this run` : null),
+    onPage: (p) => {
+      if (!p.shas && p.wouldDelete) throw new Error(`state GC: the store no longer names what it ${p.dryRun ? 'selects' : 'deleted'} (${p.wouldDelete} blob(s) on this page)`);
+      const outside = (p.shas ?? []).filter((s) => !copies.has(s));
+      if (outside.length) throw new Error(`state GC: the store ${p.dryRun ? 'selected' : 'DELETED'} ${outside.length} blob(s) without a verified copy: ${outside.slice(0, 20).join(', ')}${outside.length > 20 ? ', …' : ''}`);
+    },
+  });
+  out.deleting = counts;
+  out.hold = stopped;
   return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // GitHub
 
-type FetchImpl = typeof globalThis.fetch;
-
-/** GET from GitHub's API with GH_TOKEN (3 attempts on 5xx, 429 and network errors); null on a 404. */
-async function ghGet(path: string, token: string, accept: string, fetchImpl: FetchImpl): Promise<Response | null> {
-  let last = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    if (attempt > 1) await new Promise((r) => setTimeout(r, attempt * 2_000));
-    try {
-      const res = await fetchImpl(`https://api.github.com${path}`, {
-        headers: { authorization: `Bearer ${token}`, accept, 'x-github-api-version': '2022-11-28', 'user-agent': 'earthquakes-feed-state-gc' },
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (res.status === 404) return null;
-      if (res.ok) return res;
-      last = `HTTP ${res.status}`;
-      if (res.status < 500 && res.status !== 429) break;
-    } catch (e) {
-      last = (e as Error).message;
-    }
-  }
-  throw new Error(`GitHub ${path}: ${last}`);
-}
-
-/** state-backup.yml: the artifact its marker is, and the days GitHub keeps it. */
-export const BACKUP_MARKER_ARTIFACT = 'state-backup';
-export const BACKUP_MARKER_RETENTION_DAYS = 90;
-
-/** A marker a workflow leaves for later runs: its artifact, the JSON file in it, who may have written it. */
-export interface MarkerSpec {
-  artifact: string;
-  file: string;
-  /** Only an artifact of a scheduled or dispatched run of these workflow files on main counts. */
-  workflows: readonly string[];
-  /** The days GitHub keeps the artifact: how far back the search looks. */
-  retentionDays: number;
-}
-
-export interface MarkerGh {
-  /** GitHub's parsed JSON for an API path; throws when it cannot be read. */
-  json(path: string): Promise<unknown>;
-  /** The marker file of the run's artifact. */
-  download(runId: number): string;
-}
-
-const ghMarker = (repo: string, spec: MarkerSpec): MarkerGh => ({
-  json: ghApiJson,
-  download: (runId) => {
-    const dir = mkdtempSync(join(tmpdir(), `${spec.artifact}-marker-`));
-    try {
-      ghRetryNet(['run', 'download', String(runId), '-R', repo, '-n', spec.artifact, '-D', dir]);
-      return readFileSync(join(dir, spec.file), 'utf8');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  },
-});
-
-/** What a look for a marker came to (as BackupMarkerRead), with the run that wrote it. */
-export type MarkerRead<T> = { status: 'found'; marker: T; runId: number } | { status: 'none' } | { status: 'unreadable'; message: string };
-
-/** The newest marker of a trusted run (scripts/lib/trusted-runs.mjs), as `parse` reads it (it throws on a document that
- *  is none). Never throws: whatever stops the read, a search its bounds cut short included, is `unreadable`, and `none`
- *  is only a search that settled it. */
-export async function readMarkerWithGh<T>(spec: MarkerSpec, parse: (m: object) => T, repo: string = REPO, io: MarkerGh = ghMarker(repo, spec), nowMs: number = Date.now()): Promise<MarkerRead<T>> {
-  const search = await findTrustedArtifacts({
-    get: (path) => io.json(path),
-    repo,
-    name: spec.artifact,
-    workflows: spec.workflows,
-    sinceMs: nowMs - spec.retentionDays * DAY_MS,
-  });
-  const [newest] = search.artifacts;
-  if (!newest) return search.complete ? { status: 'none' } : { status: 'unreadable', message: search.message };
-  try {
-    const m = JSON.parse(io.download(newest.runId)) as unknown;
-    if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new Error('it is not a JSON object');
-    return { status: 'found', marker: parse(m), runId: newest.runId };
-  } catch (e) {
-    return { status: 'unreadable', message: `the marker of run ${newest.runId}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` };
-  }
-}
-
-/** A day of the marker, or null where it names none. A value that is no day makes the marker unreadable. */
-function markerDay(marker: object, key: keyof BackupMarker): string | null {
-  const v = (marker as Partial<Record<keyof BackupMarker, unknown>>)[key] ?? null;
-  if (v !== null && (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v)))) throw new Error(`its ${key} is not a day`);
-  return v;
-}
-
-const BACKUP_MARKER: MarkerSpec = { artifact: BACKUP_MARKER_ARTIFACT, file: 'state-backup.json', workflows: ['state-backup.yml'], retentionDays: BACKUP_MARKER_RETENTION_DAYS };
-
-/** The newest state-backup marker (readMarkerWithGh). */
-export async function readBackupMarkerWithGh(repo: string = REPO, io: MarkerGh = ghMarker(repo, BACKUP_MARKER), nowMs: number = Date.now()): Promise<BackupMarkerRead> {
-  const read = await readMarkerWithGh(BACKUP_MARKER, (m) => ({ newest: markerDay(m, 'newest'), first_missing: markerDay(m, 'first_missing') }), repo, io, nowMs);
-  return read.status === 'found' ? { status: 'found', marker: read.marker } : read;
-}
-
-export function githubSources(token: string, repo: string = REPO, fetchImpl: FetchImpl = globalThis.fetch): GcSources {
+/** GcArchive over GitHub with a token that may only read: GitHub shows it no draft. */
+export function githubGcArchive(token: string, repo: string = REPO, fetchImpl: FetchImpl = globalThis.fetch): GcArchive {
+  const get = async (path: string): Promise<unknown> => (await ghGet(path, token, 'application/vnd.github+json', fetchImpl))?.json() ?? null;
+  const io = githubVersionsIo(token, repo, fetchImpl);
   return {
-    async commitBefore(iso) {
-      const until = new Date(Date.parse(iso) - 1000).toISOString().replace(/\.000Z$/, 'Z');
-      const res = await ghGet(`/repos/${repo}/commits?sha=data&until=${encodeURIComponent(until)}&per_page=1`, token, 'application/vnd.github+json', fetchImpl);
-      const list = res ? ((await res.json()) as { sha?: string }[]) : [];
-      return list[0]?.sha ?? null;
+    versionsMarker: () => readMarkerWithGh(VERSIONS_MARKER, parseVersionsMarker, repo),
+    async publishedAssets(tag) {
+      const r = (await get(`/repos/${repo}/releases/tags/${tag}`)) as { id?: unknown; draft?: unknown } | null;
+      if (!r || r.draft !== false) return null;
+      const out: ReleaseAsset[] = [];
+      for (let page = 1; ; page++) {
+        const list = (await get(`/repos/${repo}/releases/${Number(r.id)}/assets?per_page=100&page=${page}`)) as Partial<ReleaseAsset>[] | null;
+        if (!Array.isArray(list)) throw new Error(`the assets of ${tag} could not be listed`);
+        for (const a of list) out.push({ name: String(a.name), size: Number(a.size), state: String(a.state), digest: typeof a.digest === 'string' ? a.digest : null });
+        if (list.length < 100) return out;
+      }
     },
-    async generationAt(ref) {
-      const res = await ghGet(`/repos/${repo}/contents/${GENERATION_PATH}?ref=${encodeURIComponent(ref)}`, token, 'application/vnd.github.raw+json', fetchImpl);
-      return res ? await res.text() : null;
-    },
-    async backupMarker() {
-      return readBackupMarkerWithGh(repo);
-    },
+    download: (tag, name) => io.download(tag, name),
   };
 }
 
@@ -325,45 +376,76 @@ export function dryRunOf(raw: string | undefined): boolean {
   return v !== '' && v !== '0' && v !== 'false';
 }
 
-export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+/** The marker `state-gc.json`: what health (feed:state-gc) and the copies' next run (straysOfGcMarker) read. */
+export function gcMarker(r: GcResult, plan: KeepPlan, at: { nowMs: number; runId: string | undefined }): Record<string, unknown> {
+  return {
+    ok: true,
+    at: new Date(at.nowMs).toISOString(),
+    run_id: at.runId,
+    dry_run: r.dryRun,
+    hold: r.hold,
+    skipped: r.skipped,
+    window_from: plan.windowFrom,
+    keep: plan.keep.length,
+    candidates: r.candidates,
+    verified: r.verified,
+    unverified: r.unverified,
+    unverified_shas: r.named.filter((x) => x.copy === null).slice(0, GC_MARKER_MAX_UNVERIFIED).map((x) => x.blob),
+    versions_through: r.versionsThrough,
+    deleted: r.deleting?.deleted ?? 0,
+    listing: r.listing,
+    deleting: r.deleting,
+  };
+}
+
+/** Every candidate of a run: its blob, the verdict (`unknown`: the run was held before the copies were looked up), and
+ *  the archive that holds it. */
+export function candidatesTsv(named: GcResult['named']): string {
+  return ['blob\tverdict\tasset', ...named.map(({ blob, copy }) => `${blob}\t${copy ? 'verified' : copy === null ? 'unverified' : 'unknown'}\t${copy ?? ''}`)].join('\n') + '\n';
+}
+
+/** `deps`: GitHub's side (the tests pass their own). */
+export async function main(env: NodeJS.ProcessEnv = process.env, deps: { sources?: GcSources; archive?: GcArchive } = {}): Promise<number> {
   const token = env.GH_TOKEN;
   if (!token) {
     console.error(annotate('error', 'state GC: GH_TOKEN is not set'));
     return 3;
   }
+  const out = env.STATE_GC_MARKER_DIR;
+  const write = (name: string, text: string): void => {
+    if (!out) return;
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, name), text);
+  };
   const backend = backendFromEnv(env);
   const nowMs = Date.now();
   if (!backend) {
     // The store is off (FEED_STATE_BACKEND off or unset): a completed run that did nothing.
     const summary = 'the state store is off (FEED_STATE_BACKEND off): nothing collected';
     console.log(`state GC: ${summary}`);
-    if (env.STATE_GC_MARKER_DIR) {
-      mkdirSync(env.STATE_GC_MARKER_DIR, { recursive: true });
-      writeFileSync(join(env.STATE_GC_MARKER_DIR, 'state-gc.json'), `${JSON.stringify({ ok: true, off: true, at: new Date(nowMs).toISOString(), run_id: env.GITHUB_RUN_ID, skipped: summary }, null, 2)}\n`);
-    }
+    write('state-gc.json', `${JSON.stringify({ ok: true, off: true, at: new Date(nowMs).toISOString(), run_id: env.GITHUB_RUN_ID, skipped: summary }, null, 2)}\n`);
     return 0;
   }
-  const plan = await planKeep(githubSources(token), nowMs);
-  const dryRun = dryRunOf(env.STATE_GC_DRY_RUN) || plan.holdReason != null;
-  if (plan.holdReason) console.log(annotate('warning', plan.holdReason, 'State GC'));
+  const plan = await planKeep(deps.sources ?? githubSources(token), nowMs);
+  const dryRun = dryRunOf(env.STATE_GC_DRY_RUN);
   const withGen = plan.boundaries.filter((b) => b.blobs > 0);
   console.log(
     `state GC: keep ${plan.keep.length} blob(s): the current generation (${plan.current.length}) and the generations at ${withGen.length} of ${plan.boundaries.length} UTC midnight(s) from ${plan.windowFrom}; ` +
-      `min age ${GC_MIN_AGE_DAYS} days, at most ${GC_MAX_DELETES} deletions a page${dryRun ? ', DRY RUN' : ''} (${backend.label})`,
+      `candidates from ${GC_LIST_AGE_DAYS} days, deleted from ${GC_MIN_AGE_DAYS} days with a verified copy, at most ${GC_MAX_DELETES} a page${dryRun ? ', DRY RUN' : ''} (${backend.label})`,
   );
-  const r = await collect(backend, plan, { dryRun, log: logLine });
-  const summary = r.skipped ? `skipped: ${r.skipped}` : `${r.pages} page(s): ${gcCounts(r)}`;
-  if (r.skipped && !plan.holdReason?.startsWith(r.skipped)) console.log(annotate('warning', r.skipped, 'State GC'));
+  const r = await runGc(backend, plan, deps.archive ?? githubGcArchive(token), { dryRun, log: logLine });
+  if (r.hold) console.log(annotate('warning', r.hold, 'State GC'));
+  const found = r.verified == null ? 'their copies not looked up' : `${r.verified} with a verified copy, ${r.unverified} without (kept${r.unverified ? ', named in the marker' : ''})`;
+  const summary =
+    `${r.candidates} candidate(s) older than ${GC_LIST_AGE_DAYS} days outside the keep set, ${found}; versions copied through ${r.versionsThrough ?? 'unknown'}; ` +
+    (r.deleting ? `${r.deleting.pages} page(s) at ${GC_MIN_AGE_DAYS} days: ${gcCounts(r.deleting)}` : 'nothing deleted') +
+    (r.hold ? `; HELD: ${r.hold}` : '');
   console.log(`state GC: ${summary}`);
-  const out = env.STATE_GC_MARKER_DIR;
-  if (out) {
-    mkdirSync(out, { recursive: true });
-    const marker = { ok: true, at: new Date(nowMs).toISOString(), run_id: env.GITHUB_RUN_ID, dry_run: r.dryRun, hold: plan.holdReason, window_from: plan.windowFrom, keep: plan.keep.length, ...r };
-    writeFileSync(join(out, 'state-gc.json'), `${JSON.stringify(marker, null, 2)}\n`);
-  }
+  write('state-gc.json', `${JSON.stringify(gcMarker(r, plan, { nowMs, runId: env.GITHUB_RUN_ID }), null, 2)}\n`);
+  write('state-gc-candidates.tsv', candidatesTsv(r.named));
   if (env.GITHUB_STEP_SUMMARY) {
     try {
-      writeFileSync(env.GITHUB_STEP_SUMMARY, `### State GC${r.dryRun ? ' (dry run)' : ''}\n\n${summary}; window from ${plan.windowFrom}${plan.holdReason ? `; ${plan.holdReason}` : ''}\n`, { flag: 'a' });
+      writeFileSync(env.GITHUB_STEP_SUMMARY, `### State GC${r.dryRun ? ' (dry run)' : ''}\n\n${summary}; window from ${plan.windowFrom}\n`, { flag: 'a' });
     } catch {
       /* the summary is a convenience */
     }

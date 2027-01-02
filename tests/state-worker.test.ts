@@ -28,6 +28,9 @@ import {
 import { KEEP_DAYS, charge, gcBegin, gcEnd, migrate, refundStored, reserve, snapshot, type Sql } from '../state/src/budget.js';
 import { BLOB_METADATA, blobKey, shaOfKey } from '../state/src/cas.js';
 import { byteStream, createHandler, type Env } from '../state/src/worker.js';
+import { GC_MAX_DELETES, runGc } from '../src/state-gc.js';
+import { parseGcPage, type StateBackend } from '../src/state-store.js';
+import { GcArchiveFixture } from './fixtures/gc-archive.js';
 
 // The feed's state Worker (state/): GitHub OIDC verification and the per-route workflow policy, the CAS PUT, the
 // batchGet frames, the GC pages, the budget ledger's ceilings and the protocol gate — offline, against an in-memory R2
@@ -1246,6 +1249,93 @@ test('gc list: a page names the blobs it selects; list must be a boolean', async
   assert.deepEqual([real.deleted, real.capped, real.shas.length], [2, 1, 2]);
   assert.deepEqual(old.filter((s) => !h.r2.objects.has(blobKey(s))).sort(), real.shas.toSorted());
   assert.deepEqual((await gc({ list: true, minAgeDays: 900 })).json.shas, []);
+});
+
+/** The client's GC against the Worker of `h`; `onCall` sees the number of each call before it goes out. */
+function gcClient(h: ReturnType<typeof harness>, onCall: (n: number) => void = () => {}): StateBackend {
+  let n = 0;
+  const unused = async (): Promise<never> => assert.fail('GC only');
+  return {
+    label: 'worker',
+    put: unused,
+    batchGet: unused,
+    budget: unused,
+    gc: async (req) => {
+      onCall(++n);
+      const res = await h.call('POST', '/v1/gc', { auth: gcAuth(), body: req });
+      const text = await res.text();
+      if (res.status !== 200) throw new Error(`HTTP ${res.status} ${text}`);
+      return parseGcPage(JSON.parse(text), req.dryRun);
+    },
+  };
+}
+const gcRun = (h: ReturnType<typeof harness>, plan: { keep: string[]; current: string[] }, archive: GcArchiveFixture, dryRun = false, onCall?: (n: number) => void) =>
+  runGc(gcClient(h, onCall), { ...plan, holdReason: null }, archive, { dryRun, now: () => T0 });
+const DATE = new Date(T0).toISOString().slice(0, 10);
+
+test('state GC: the first deleting runs over 25 pages stay far inside the ceilings, take at most 600 blobs a page, and the next run takes the rest', async () => {
+  // A store at its storage ceiling: every PUT is refused, GC is not.
+  const h = harness({ env: { STORED_BYTES_MAX: '300000' } });
+  const current = Array.from({ length: 46 }, (_, i) => h.r2.seed(gz(`current ${i}`), T0 - 90 * DAY)).sort();
+  const midnights = Array.from({ length: 303 }, (_, i) => h.r2.seed(gz(`midnight ${i}`), T0 - 90 * DAY));
+  const old = Array.from({ length: 17_000 }, (_, i) => h.r2.seed(gz(`old ${i}`), T0 - 31 * DAY));
+  const strays = Array.from({ length: 30 }, (_, i) => h.r2.seed(gz(`stray ${i}`), T0 - 31 * DAY));
+  const young = 7_000;
+  for (let i = 0; i < young; i++) h.r2.seed(gz(`young ${i}`), T0 - 13 * DAY);
+  const all = h.r2.objects.size;
+  const pages = Math.ceil(all / 1000);
+  const plan = { keep: [...current, ...midnights].sort(), current };
+  const archive = new GcArchiveFixture();
+  archive.copy(DATE, old);
+  const used = async () => (await (await h.call('GET', '/v1/budget')).json()) as { used: { class_a: number; class_b: number; bytes_written: number; refused: number }; stored_bytes: number };
+  const put = async (s: string): Promise<number> => (await h.call('PUT', `/v1/cas/sha256/${sha256(gz(s))}`, { body: gz(s) })).status;
+
+  const dry = await gcRun(h, plan, archive, true);
+  assert.deepEqual([dry.listing!.pages, dry.listing!.listed, dry.listing!.capped, dry.candidates, dry.verified, dry.unverified, dry.deleting!.deleted], [pages, all, 0, 17_030, 17_000, 30, 0]);
+  assert.equal(h.r2.objects.size, all);
+  assert.equal(await put('refused'), 429, 'the store is over its storage ceiling');
+
+  const before = await used();
+  const ops = { ...h.r2.ops };
+  const first = await gcRun(h, plan, archive);
+  assert.deepEqual([first.deleting!.pages, first.deleting!.deleted, first.deleting!.capped], [pages, dry.deleting!.wouldDelete, dry.deleting!.capped], 'what the dry run said');
+  assert.ok(first.deleting!.capped > 0 && first.deleting!.deleted <= pages * GC_MAX_DELETES);
+  const after = await used();
+  // Two passes: one listing a page and one for the first 40 current blobs each; one HEAD a current blob each.
+  assert.deepEqual([after.used.class_a - before.used.class_a, after.used.class_b - before.used.class_b, after.used.bytes_written, after.used.refused - before.used.refused], [2 * (pages + 1), 2 * 46, 0, 0]);
+  assert.deepEqual([h.r2.ops.list - ops.list, h.r2.ops.head - ops.head, h.r2.ops.delete - ops.delete], [2 * (pages + 1), 2 * 46, pages]);
+  const size = [...h.r2.objects.values()].reduce((n, o) => n + o.bytes.byteLength, 0);
+  assert.equal(after.stored_bytes, size, 'the stored estimate is the listing\'s');
+
+  const second = await gcRun(h, plan, archive);
+  assert.deepEqual([second.deleting!.deleted, second.deleting!.capped], [first.deleting!.capped, 0]);
+  const third = await gcRun(h, plan, archive);
+  assert.deepEqual([third.candidates, third.verified, third.unverified, third.deleting], [30, 0, 30, null]);
+  for (const s of [...plan.keep, ...strays]) assert.ok(h.r2.objects.has(blobKey(s)), s);
+  assert.equal(h.r2.objects.size, 349 + 30 + young);
+});
+
+test('state GC: a run that stops between pages leaves the rest, the next one starts again; a missing current blob stops a run before any delete', async () => {
+  const h = harness();
+  const current = Array.from({ length: 46 }, (_, i) => h.r2.seed(gz(`current ${i}`), T0 - 90 * DAY)).sort();
+  const old = Array.from({ length: 2_000 }, (_, i) => h.r2.seed(gz(`old ${i}`), T0 - 31 * DAY));
+  const plan = { keep: current, current };
+  const archive = new GcArchiveFixture();
+  archive.copy(DATE, old);
+  const lost = h.r2.objects.get(blobKey(current[0]!))!;
+  h.r2.objects.delete(blobKey(current[0]!));
+  await assert.rejects(gcRun(h, plan, archive), /HTTP 409 .*is missing from the store/);
+  assert.equal(h.r2.ops.delete, 0);
+  h.r2.objects.set(blobKey(current[0]!), lost);
+  // Calls 1 to 4 are the listing (a check, 3 pages), 5 the second check, 6 the first page that deletes.
+  await assert.rejects(gcRun(h, plan, archive, false, (n) => {
+    if (n === 7) throw new Error('cancelled');
+  }), /cancelled/);
+  const left = h.r2.objects.size - 46;
+  assert.equal(left, 2_000 - GC_MAX_DELETES);
+  let deleted = 0;
+  for (let i = 0; i < 2; i++) deleted += (await gcRun(h, plan, archive)).deleting!.deleted;
+  assert.deepEqual([deleted, h.r2.objects.size], [left, 46]);
 });
 
 // --- Budget --------------------------------------------------------------------------------------------------------

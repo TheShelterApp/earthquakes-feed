@@ -9,7 +9,7 @@ import { REPO } from './config.js';
 import { gzipDay, parseGeneration, type Generation } from './event-map-store.js';
 import { ghApiJson, ghRetry } from './gh.js';
 import { BACKUP_COMPANIONS, backupMembers, completeAsset, dayAssets, decompressBackup, githubBackupIo, readTar, releaseTag, writeTar, type BackupIo, type ReleaseAsset } from './state-backup.js';
-import { GENERATION_PATH, readMarkerWithGh, type MarkerRead, type MarkerSpec } from './state-gc.js';
+import { GENERATION_PATH, readMarkerWithGh, type MarkerRead, type MarkerSpec } from './state-sources.js';
 import { BATCH_CONCURRENCY, StateStoreError, backendFromEnv, casKey, getBlobs, isSha256Hex, planBatches, sha256Hex, type StateBackend, type StateBudget } from './state-store.js';
 
 /**
@@ -555,8 +555,16 @@ export interface FoundManifest {
 /** The manifests of a day, the one to prefer first. */
 export type ManifestsOf = (day: string) => FoundManifest[];
 
+/** The keys of the index (days and strays) of the last VERSIONS_LOOKBACK_DAYS, the newest first. */
+export function recentKeys(index: Readonly<Record<string, IndexEntry>>, today: string): string[] {
+  const from = addDays(today, -VERSIONS_LOOKBACK_DAYS);
+  return Object.keys(index)
+    .filter((k) => k.slice(-10) >= from)
+    .sort((a, b) => (a.slice(-10) < b.slice(-10) ? 1 : -1));
+}
+
 /** The manifests the index names, each checked against it. */
-export function indexedManifests(src: ArchiveSource, index: Readonly<Record<string, IndexEntry>>): (key: string) => FoundManifest[] {
+export function indexedManifests(src: Pick<ArchiveSource, 'download'>, index: Readonly<Record<string, IndexEntry>>): (key: string) => FoundManifest[] {
   const held = new Map<string, FoundManifest[]>();
   return (key) => {
     const e = index[key];
@@ -989,11 +997,7 @@ export async function runVersions(io: VersionsIo, backend: StateBackend, opts: R
     const key = `strays-${today}`;
     if (gc.status === 'none' || !gc.marker.length || m.index[key]) return;
     const left = new Set(gc.marker);
-    const from = addDays(today, -VERSIONS_LOOKBACK_DAYS);
-    const keys = Object.keys(m.index)
-      .filter((k) => k.slice(-10) >= from)
-      .sort((a, b) => (a.slice(-10) < b.slice(-10) ? 1 : -1));
-    for (const k of keys) {
+    for (const k of recentKeys(m.index, today)) {
       if (!left.size) break;
       for (const r of manifestOf(k)[0]!.manifest.blobs) if (!r.missing) left.delete(r.blob);
     }

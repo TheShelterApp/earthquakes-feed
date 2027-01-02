@@ -708,12 +708,32 @@ export function evaluateStateShadow(read, nowMs) {
   };
 }
 
-/** feed:state-gc (P2): no state-gc artifact (a run that completed) younger than maxAgeMs, or none at all. */
+/** feed:state-gc (P2): no state-gc marker (of a run that completed) younger than maxAgeMs, or none at all; or the newest
+ *  one was held (its `hold`: it deleted nothing), or counts over maxUnverified old blobs without a verified copy. */
 export function evaluateStateGc(read, nowMs) {
-  const { maxAgeMs } = RULES['feed:state-gc'].limits;
+  const { maxAgeMs, maxUnverified } = RULES['feed:state-gc'].limits;
   if (!read || !read.ok) return { findings: [], unjudged: ['feed:state-gc'], notes: [`state GC: marker unreadable (${oneLine(read ? read.message : 'not read', 200)})`] };
-  const a = read.artifact;
-  if (a && nowMs - a.createdAtMs <= maxAgeMs) return { findings: [], unjudged: [], notes: [`state GC: last completed ${ageText(nowMs - a.createdAtMs)} ago (run ${a.runId ?? '?'})`] };
+  const a = read.marker;
+  if (a && nowMs - a.createdAtMs <= maxAgeMs) {
+    const notes = [`state GC: last completed ${ageText(nowMs - a.createdAtMs)} ago (run ${a.runId ?? '?'})`];
+    const j = isObject(a.json) ? a.json : {};
+    const members = [];
+    const parts = [];
+    if (typeof j.hold === 'string') {
+      members.push('hold');
+      parts.push(`the newest state GC run (${a.runId ?? '?'}) was held: ${oneLine(j.hold, 300)}`);
+    }
+    if (isNum(j.unverified) && j.unverified > maxUnverified) {
+      members.push('unverified');
+      parts.push(`${j.unverified} old blob(s) of the state store have no verified copy in a published Release and are kept (line ${maxUnverified}; the run's artifact state-gc-candidates names them)`);
+    }
+    if (!parts.length) return { findings: [], unjudged: [], notes };
+    return {
+      findings: [makeFinding('feed:state-gc', { sinceMs: a.createdAtMs, members, text: `${parts.join('; ')}: the state bucket grows about 0.1 GB a day while nothing is deleted (APIs.md Repository size, "Reading a GC run")` })],
+      unjudged: [],
+      notes,
+    };
+  }
   return {
     findings: [makeFinding('feed:state-gc', {
       sinceMs: a ? a.createdAtMs + maxAgeMs : null,
@@ -834,16 +854,18 @@ export function budgetShares(json) {
 }
 
 /** feed:state-budget: any ceiling over `share` (0.6, the background lane's line) or this Worker's requests over
- *  requestsPerDay: P2; any refusal on the critical lane today, or any reflog collision (a ref swapped onto a reflog
- *  slot already taken: the client failed that run, kind integrity): P1. Unreadable: unjudged. */
+ *  requestsPerDay: P2; the stored bytes over storedP1Share (they do not start again at 00:00 UTC), any refusal on the
+ *  critical lane today, or any reflog collision (a ref swapped onto a reflog slot already taken: the client failed that
+ *  run, kind integrity): P1. Unreadable: unjudged. */
 export function evaluateStateBudget(read) {
-  const { share, requestsPerDay } = RULES['feed:state-budget'].limits;
+  const { share, storedP1Share, requestsPerDay } = RULES['feed:state-budget'].limits;
   if (!read || !read.ok) return { findings: [], unjudged: ['feed:state-budget'], notes: [`state budget: ${read ? oneLine(read.message, 200) : 'not read'}`] };
   const shares = budgetShares(read.json);
   if (!shares) return { findings: [], unjudged: ['feed:state-budget'], notes: ['state budget: the answer has no used counters and ceilings'] };
   const fmt = (x) => `${x.key} ${Math.round(x.share * 100)} % (${x.used} of ${x.cap})`;
   const notes = [`state budget${isObject(read.json) && typeof read.json.day === 'string' ? ` ${read.json.day}` : ''}: ${shares.map(fmt).join(', ')}`];
   const over = shares.filter((x) => x.share > share);
+  const full = shares.some((x) => x.key === 'stored_bytes' && x.share > storedP1Share);
   const used = read.json.used;
   const requests = isNum(used.requests) ? used.requests : 0;
   const critical = isNum(used.refused_critical) ? used.refused_critical : 0;
@@ -852,13 +874,14 @@ export function evaluateStateBudget(read) {
   if (!over.length && !busy && critical === 0 && collisions === 0) return { findings: [], unjudged: [], notes };
   const parts = [];
   if (over.length) parts.push(`the state store is at ${over.map(fmt).join(', ')} of its daily free-tier ceilings (line ${Math.round(share * 100)} %, where background jobs are refused)`);
+  if (full) parts.push(`the stored bytes are over ${Math.round(storedP1Share * 100)} % and only GC lowers them (feed:state-gc): at 95 % the feed's own uploads are refused and the feed stops`);
   if (busy) parts.push(`the state Worker served ${requests} requests today (line ${requestsPerDay}; the account's 100,000 Workers requests a day are shared with the platform)`);
   if (critical > 0) parts.push(`${critical} request(s) of the feed itself (aggregate, derive, restore: the critical lane, refused only above 95 %) were refused today`);
   if (collisions > 0) parts.push(`${collisions} ref swap(s) today found their seq's reflog slot already taken (an integrity alarm: a non-atomic compare-and-swap or an entry left by a lost ref; the Worker log names the lane and seq)`);
   const spend = over.length || busy || critical > 0;
   return {
     findings: [makeFinding('feed:state-budget', {
-      severity: critical > 0 || collisions > 0 ? 'P1' : 'P2',
+      severity: critical > 0 || collisions > 0 || full ? 'P1' : 'P2',
       members: [...over.map((x) => x.key), ...(busy ? ['requests'] : []), ...(critical > 0 ? ['critical'] : []), ...(collisions > 0 ? ['reflog'] : [])],
       text: `${parts.join('; ')}${spend ? ': at a ceiling the store refuses until 00:00 UTC; see what spends them' : ''} (state/README.md)`,
     })],
@@ -1353,8 +1376,6 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
       return { ok: true, markers };
     })(),
   );
-  const gc = RULES['feed:state-gc'].limits;
-  const stateGc = !stateOn ? off : settle(trusted(gc, { sinceMs: now() - gc.retentionMs }).then((a) => ({ ok: true, artifact: a[0] ?? null })));
   /** The newest marker of a rule, the JSON of its artifact's `<artifact>.json`. */
   const marker = (limits) => (!stateOn ? off : settle(
     (async () => {
@@ -1364,6 +1385,7 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
       return { ok: true, marker: { createdAtMs: a.createdAtMs, runId: a.runId, json: files[limits.artifact] ?? null } };
     })(),
   ));
+  const stateGc = marker(RULES['feed:state-gc'].limits);
   const stateBackup = marker(RULES['feed:state-backup'].limits);
   const stateVersions = marker(RULES['feed:state-versions'].limits);
   // About one health run in a hundred uploads the samples, so only the listing is searched for them.

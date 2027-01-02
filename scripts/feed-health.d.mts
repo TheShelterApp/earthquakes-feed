@@ -107,7 +107,7 @@ export interface FeedInputs {
   stats?: StatsInputs;
   /** The state store's markers and budget (storage phase 3); absent or null: not judged. */
   stateShadow?: StateShadowRead | null;
-  stateGc?: { ok: true; artifact: { id: number; createdAtMs: number; runId: number | null } | null } | { ok: false; message: string } | null;
+  stateGc?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateBackup?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateVersions?: { ok: true; marker: { createdAtMs: number; runId: number | null; json: unknown } | null } | { ok: false; message: string } | null;
   stateBudget?: StateBudgetRead | null;
@@ -135,7 +135,7 @@ export function stateSteps(steps: unknown): Array<[string, Record<string, unknow
 /** feed:state-shadow (P2): a state step not ok in the newest markers younger than 2 h; none that young: unjudged.
  *  `newestFailed`: the newest marker has a step not ok (feed:freshness then names the store). */
 export function evaluateStateShadow(read: StateShadowRead | undefined, nowMs: number): Judged & { newestFailed?: boolean };
-/** feed:state-gc (P2): no completed state GC run in 3 days, or none on record. */
+/** feed:state-gc (P2): no completed state GC run in 3 days, or none on record; the newest one held; over 500 old blobs without a verified copy. */
 /** The Pages token's expiry marker as read. */
 export type CfTokenRead = { ok: true; marker: { createdAtMs: number; runId: number | null; token: TokenState | null } | null } | { ok: false; message: string };
 /** platform:cf-token-expiry:api; no marker younger than 24 h: unjudged and watcher:cf-token-marker. */

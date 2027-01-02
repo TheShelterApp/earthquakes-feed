@@ -127,6 +127,18 @@ test('the same row still represents the event inside its agency’s own region',
   assert.deepEqual([idsOf(feed.event), feed.event.chosenProvider, feed.event.mag], ['ga:g1 usgs:us1', 'ga', 4]);
 });
 
+test('the magnitude of a row read over plain http rules out no https source’s', () => {
+  // NOA stands for a source whose stored row was read over plain http; GA's reviewed solution leads IGN's.
+  const feed = new Feed();
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic' }), obs('noa', 'a1', { mag: 2.9 }), obs('ga', 'g1', { mag: 4, status: 'reviewed' })]);
+  assert.equal(idsOf(feed.event), 'ga:g1 ign:n1 noa:a1');
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic', depth: 11 })]);
+  assert.notEqual(feed.event.chosenProvider, 'ga', 'over https it does: more than one unit apart');
+  rowOf(feed.event, 'noa').cleartext = true;
+  feed.run([obs('ign', 'n1', { mag: 3.5, status: 'automatic', depth: 12 })]);
+  assert.deepEqual([feed.event.chosenProvider, feed.event.mag], ['ga', 4]);
+});
+
 test('a stored event gets the representative the rule gives it without a new report', () => {
   const feed = new Feed({ rules: { ...LIVE_RESOLVER_OPTIONS.rules, sourceTrust: false } });
   feed.run([obs('usgs', 'us1', { status: 'automatic' }), obs('ga', 'g1', { status: 'reviewed' })]);

@@ -1788,6 +1788,35 @@ test('feed:state-budget: a ceiling over 60 % (the background lane\'s line) is P2
   assert.deepEqual(evaluateStateBudget({ ok: true, json: { a: 1 } }).unjudged, ['feed:state-budget']);
 });
 
+test('feed:state-budget: a newest aggregate run that waited for the write pace is P2 under 192 MiB; a run that ingested clears it', () => {
+  const MiB = 1024 * 1024;
+  const snap = (written: number) => ({ day: '2027-01-05', used: { class_a: 1, class_b: 1, bytes_written: written, requests: 1, refused: 0 }, stored_bytes: 1, ceilings: { class_a: 20_000, class_b: 200_000, bytes_written: 2 ** 30, stored_bytes: 6 * 2 ** 30 } });
+  const budget = { ok: true as const, json: snap(100 * MiB) };
+  const waited = { step: 'hydrate', ok: true, summary: 's', pace: { hold: true, written: 100 * MiB, line: 99 * MiB, since: '2027-01-05T09:35:12.000Z' } };
+  const ingested = { step: 'hydrate', ok: true, summary: 's', pace: { hold: false } };
+  // derive.yml's hydrate, and one from before the field: no `pace`.
+  const silent = { step: 'hydrate', ok: true, summary: 's' };
+  const at = (age: number, hydrate: object, runId = 9) => ({ createdAtMs: NOW - age, runId, steps: { hydrate, persist: { ok: true } } });
+  const judge = (...markers: ReturnType<typeof at>[]) => evaluateStateBudget(budget, { ok: true, markers }, NOW);
+
+  const held = judge(at(6 * MIN, ingested), at(MIN, waited, 12));
+  assert.deepEqual(held.findings.map((f) => [f.key, f.severity, f.members]), [['feed:state-budget', 'P2', ['pace']]]);
+  assert.match(held.findings[0]!.text, /^the newest aggregate run \(run 12, [^)]+\) waited for the state store's write pace: 100 MiB written, line 99 MiB: it ingested nothing, and no run has ingested since 2027-01-05T09:35:12\.000Z \(state\/README\.md\)$/);
+  // Over 192 MiB as well: one member.
+  assert.deepEqual(evaluateStateBudget({ ok: true, json: snap(200 * MiB) }, { ok: true, markers: [at(MIN, waited)] }, NOW).findings[0]!.members, ['pace']);
+  assert.deepEqual(judge(at(6 * MIN, waited), at(MIN, ingested)).findings, [], 'a run that ingested');
+  assert.equal(judge(at(6 * MIN, waited), at(MIN, silent)).findings.length, 1, 'a marker that says nothing of the pace clears nothing');
+  assert.deepEqual(judge(at(MIN, silent)).findings, [], 'an older marker');
+  assert.deepEqual(judge(at(3 * HOUR, waited)).findings, [], 'too old to say');
+  // Markers that could not be read resolve nothing; what the budget itself shows is still reported.
+  const unread = { ok: false as const, message: 'HTTP 500' };
+  assert.deepEqual([evaluateStateBudget(budget, unread, NOW).findings, evaluateStateBudget(budget, unread, NOW).unjudged], [[], ['feed:state-budget']]);
+  assert.deepEqual(evaluateStateBudget({ ok: true, json: snap(200 * MiB) }, unread, NOW).findings.map((f) => f.members), [['pace']]);
+
+  const feed = evaluateFeed(healthyInputs({ stateBudget: budget, stateShadow: { ok: true, markers: [at(MIN, waited)] } }));
+  assert.deepEqual(feed.findings.filter((f) => f.key === 'feed:state-budget').map((f) => f.members), [['pace']]);
+});
+
 test('feed:state-budget: a refusal on the critical lane is P1; this Worker over 10,000 requests a day is a member', () => {
   const snap = (used: Record<string, number>) => ({
     day: '2026-11-16',

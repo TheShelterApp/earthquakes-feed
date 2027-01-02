@@ -105,7 +105,8 @@ jobs:
       - name: State hydrate
         # `--pace` (src/state-pace.ts): after the hydrate, one read of the store's ledger. A run that starts at or above
         # the day's write line writes `hold=true` to this step's output, and the Aggregate step below ingests nothing.
-        # A ledger that cannot be read holds no run.
+        # A ledger that cannot be read holds no run, nor does one that counts another UTC day than the runner's. The
+        # step's marker says whether the run waits (`pace`, feed:state-budget).
         id: state-hydrate
         # Storage phase 3b (APIs.md "Repository size", src/event-map-store.ts hydrate): the state store holds the only
         # copy of the event map; git tracks only the two sentinels under knowledge/index/event_map/ and the generation
@@ -128,6 +129,8 @@ jobs:
           FEED_STATE_URL: https://feed-state.theshelter.app
           FEED_STATE_AUDIENCE: earthquakes-feed-state
           FEED_STATE_MARKER_DIR: ${{ runner.temp }}/state-shadow
+          # As the Aggregate step reads it: a dispatched recovery is not held, and its marker must not say it waits.
+          FEED_RECOVER: ${{ inputs.recover }}
         run: npx --no-install tsx src/event-map-store.ts hydrate --pace
       - name: Snapshot the silent-change baseline
         # After the hydrate (it reads the hydrated event map: from phase 3b a checkout holds no event-map day before it)

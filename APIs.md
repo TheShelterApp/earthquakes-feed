@@ -2228,7 +2228,7 @@ re-track (`--retrack`) (below, *Rehearsed*).
   |---|---|
   | no state-backup marker, one that cannot be read or names no day, or a backup over 120 days behind | `feed:state-backup` |
   | a UTC midnight of the window without a `generation.json` (a fresh or reset data branch, or GitHub did not show it) | the next run; on a fresh branch, until the window is full |
-  | no state-versions marker, one that cannot be read, or its restore check failed | `feed:state-versions` |
+  | no state-versions marker, one that cannot be read, or a day whose restore check has not passed | `feed:state-versions` |
   | a manifest or an archive in a published Release is missing, unfinished, or not the one on record, or could not be read | the text names the asset. When GitHub did not answer, the next run; otherwise find out who changed the Release before anything else |
   | the store does not name what it would delete | deploy the state Worker (`bash state/deploy.sh`, state/README.md) |
   | the listing left blobs out, or the kept blobs are over the store's 10,000 a call | copies that fall behind (`feed:state-versions`), or a period's Release that is not published |
@@ -2239,8 +2239,10 @@ re-track (`--retrack`) (below, *Rehearsed*).
   version has its published copy before it is 14 days old; a stray's comes up to 11 days after it is archived.
 
   *Reading a GC run*: the log's first line names the keep set (`the generations at N of N UTC midnight(s)`: both numbers
-  equal) and ends in `DRY RUN` when nothing may go. Then come one line a page of each pass and the summary: candidates,
-  how many have a copy, what was deleted. `capped` blobs wait for the next run. The marker (artifact `state-gc`) has the
+  equal) and ends in `DRY RUN` when a dry run was asked for. That is the requested mode only: a run that is held deletes
+  nothing whatever the first line says, and shows `HELD:` and the reason at the end of its summary. Between them come one
+  line a page of each pass, and the summary has the candidates, how many have a copy and what was deleted. `capped` blobs
+  wait for the next run. The marker (artifact `state-gc`) has the
   same counts, and the artifact `state-gc-candidates` every candidate with its verdict and its archive; both are kept 7
   days. `npx tsx scripts/state-restore.ts --blob <sha256>` reads one back from its Release.
 
@@ -2293,7 +2295,11 @@ re-track (`--retrack`) (below, *Rehearsed*).
     day it was at. A blob the store no longer has is recorded in the manifest and the day is copied; any other failure
     stops at that day and the next run begins with it.
   - *The check*: a run that copied a day then puts the state of one of its minutes together from the Releases alone, and
-    verifies every blob.
+    verifies every blob. A day whose check fails stays in the marker (`restore_failed`) until its check passes, and each
+    run checks one of those days again beside the newest it copied, so a newer day that passes clears nothing.
+    `restore_check` shows a failed day for as long as there is one: `feed:state-versions` stays P1 and GC is held. The
+    restore, the check's and `state-restore.ts --at`'s alike, reads the day's daily backup first, then the versions from
+    the day after it (a commit pushed late) back 60 days; a backup that cannot be read is passed over for the versions.
   - *The marker* counts only from a scheduled or dispatched run on `main`, like the backup's. One that cannot be read
     stops the step before it copies anything (the daily backup is not affected). If GitHub could not be read, the next
     run goes on; if the newest marker itself is damaged, delete that artifact (`gh api -X DELETE
@@ -2322,7 +2328,7 @@ give it back.
 - Operations: about 1,200 Class B a day in phase 3a (4 sampled blob reads a run), about 14,400 in phase 3b (46 a run;
   batching does not change it, a blob is one GET), and 400 Class A.
 - The copies between the midnights read each version once: about 550 Class B and 45–60 Worker requests a day. Working
-  through the backlog (24,000 versions, 4.3 GB, on 2027-01-01) takes 4 to 6 runs of at most about 6,200 Class B and
+  through the backlog (24,000 versions, 4.3 GB, on 2027-01-01) takes 4 to 6 runs of at most about 7,700 Class B and
   450–600 requests. The Releases are free, as is the runner: the repository is public.
 - GitHub's API: every workflow's token draws on the same 1,000 REST requests an hour of the repository, and on 1,000
   GraphQL points an hour. A day copied between the midnights is 11 REST requests (1 for its last commit; for the archive
@@ -2330,13 +2336,15 @@ give it back.
   about 8 GraphQL points (6 pages of history, 1 an upload). The list of all Releases, where a draft is found, is 5 more
   (424 Releases, about 20 s, in January 2027): a run reads it once, and twice more for each Release it creates. With the
   markers, the restore check and the publishing, the step's ordinary run is about 40 REST requests and 12 points, and
-  one of 12 days of the backlog about 180 and 110. The daily backup before it is about 25 REST requests. So two backlog
+  one of 12 days of the backlog about 180 and 110. While an earlier day's restore check has not passed, a run makes
+  that check's downloads as well. The daily backup before it is about 25 REST requests. So two backlog
   runs in one hour (the 00:31 dispatch and the 00:41 cron) take about 400 of the 1,000 and leave the rest to health and
   the writers' gates, which fail closed without an answer.
 - GC: a pass is one Class A a listing page and one more for the first 40 current blobs, one Class B a current blob; the
   deletes are free. Two passes over the 24,165 blobs of 2027-01-01 are about 60 Class A and 100 Class B, whether they
   delete or not. At GitHub a run reads about 70 documents for the keep set, one asset list a Release and one manifest a
-  day copied, at most 120. GC stores nothing, so a store at its storage ceiling, which refuses PUTs, still admits it.
+  day copied, at most 120; that number does not count the manifests of the stray archives that an unverified candidate
+  may need. GC stores nothing, so a store at its storage ceiling, which refuses PUTs, still admits it.
 - Storage: about 0.1 GB written a day, against the account's 10 GB, which the platform shares (about 0.4 GB). The store
   held 4.36 GB on 2027-01-01, 68 % of its 6 GiB ceiling; after the first deletions about 1.5 GB is expected. The lines:
   3.87 GB (60 %: the PUTs of background work are refused, `feed:state-budget` P2), 5.15 GB (80 %: P1; without deletions about
@@ -2344,8 +2352,8 @@ give it back.
   to 23).
 - **Write pace** (state/README.md): a scheduled aggregate run that starts when the day's bytes written are at or above a
   line rising from 64 MiB at 00:00 UTC to 256 MiB at 24:00 ingests nothing and leaves the state as it was; the next one
-  compares again. A run dispatched to recover is not held, and a ledger that cannot be read holds none.
-  `feed:state-budget` is P2 over 192 MiB.
+  compares again. A run dispatched to recover is not held, and neither is one when the ledger cannot be read or counts
+  another UTC day than the runner's. `feed:state-budget` is P2 over 192 MiB, and while the newest aggregate run waits.
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
   6 GiB stored. Since phase 4.0 the ceilings have priority lanes: background work (GC, backup, history,
   first-solutions, stats, health) is refused above 60 % of any of them, the feed (aggregate, derive, the restore)

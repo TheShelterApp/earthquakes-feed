@@ -149,8 +149,11 @@ export function evaluateStateBackup(read: FeedInputs['stateBackup'], nowMs: numb
 export function evaluateStateVersions(read: FeedInputs['stateVersions'], nowMs: number): Judged;
 /** Each ceiling's used share from GET /v1/budget ({used, stored_bytes, ceilings}, snake_case), the highest first. */
 export function budgetShares(json: unknown): Array<{ key: string; used: number; cap: number; share: number }> | null;
-/** feed:state-budget (P2): a ceiling over 60 % used, or today's bytes written over the write pace's line. */
-export function evaluateStateBudget(read: StateBudgetRead | undefined): Judged;
+/** The wait for the write pace the newest aggregate run's hydrate marker reports, or null. */
+export function paceWait(read: StateShadowRead | null | undefined, nowMs: number): { createdAtMs: number; runId: number | null; written?: number; line?: number; since?: string } | null;
+/** feed:state-budget (P2): a ceiling over 60 % used, today's bytes written over the write pace's line, or the newest
+ *  aggregate run waiting for the pace (`shadow`). */
+export function evaluateStateBudget(read: StateBudgetRead | undefined, shadow?: StateShadowRead | null, nowMs?: number): Judged;
 export function quotaOf(read: StateBudgetRead | null | undefined): '1027' | '429' | null;
 export function evaluateStateQuota(inputs: { stateBudget: StateBudgetRead | null; stateShadow: StateShadowRead | null }, nowMs: number): Judged;
 export function evaluateStateEdgeBlock(inputs: { stateBudget: StateBudgetRead | null; stateShadow: StateShadowRead | null }, nowMs: number): Judged;

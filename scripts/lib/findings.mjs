@@ -551,7 +551,9 @@ export const RULES = Object.freeze({
     // integrity alarm the Worker's log alone would not raise): member `reflog`, P1, until 4.3 gives the refs their own rows.
     board: 'feed', class: 'capacity', severity: 'P2', key: 'feed:state-budget', check: 'gh-capacity',
     // Also P2, member `pace`: over writtenBytes written today, three quarters of the feed's write pace for a day
-    // (dayBytes; src/config.ts STATE_WRITE_DAY_BYTES), where its runs start to wait or soon will.
+    // (dayBytes; src/config.ts STATE_WRITE_DAY_BYTES), where its runs start to wait or soon will; and, at any count,
+    // when the newest aggregate run waited (its hydrate marker's `pace`, the artifact state-shadow). The next run that
+    // ingests clears that.
     limits: { url: 'https://feed-state.theshelter.app/v1/budget', audience: 'earthquakes-feed-state', share: 0.6, storedP1Share: 0.8, requestsPerDay: 10_000, writtenBytes: 192 * 1024 * 1024, dayBytes: 256 * 1024 * 1024 },
   }),
   'feed:state-quota': rule('feed:state-quota', {

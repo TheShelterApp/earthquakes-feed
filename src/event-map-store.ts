@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { LOG_LINE_CHARS, annotate, logSafe } from './actions-log.js';
 import { DATA_DIR, EVENT_MAP_HORIZON_DAYS, dataPaths } from './config.js';
-import { checkPace } from './state-pace.js';
+import { checkPace, type PaceRecord } from './state-pace.js';
 import { StateStoreError, backendFromEnv, getBlobs, isSha256Hex, sha256Hex, type GetBlobsStats, type RetryPolicy, type StateBackend } from './state-store.js';
 
 /**
@@ -885,6 +885,8 @@ export interface StateMarker {
   mismatches?: string[];
   error?: string;
   error_kind?: string;
+  /** aggregate.yml's first hydrate (`--pace`) only: whether the run waits for the store's write pace. */
+  pace?: PaceRecord;
 }
 
 /**
@@ -1025,9 +1027,9 @@ export async function main(argv: string[] = process.argv.slice(2), env: NodeJS.P
               `${r.days} generation day(s), ${r.mismatches.length ? `${r.mismatches.length} differing from the checkout (persist uploads them; a day the checkout lacks stops persist)` : 'every one identical to the checkout'} (generation at seq ${r.headSeq})`
             : `${r.written.length} day(s) written, ${r.fetched.length} fetched (${mb}) from ${backend.label} (the rest already identical on disk) in ${ms} ms (${r.localMs} ms of it local; generation at seq ${r.headSeq})`;
       // `--pace` (aggregate.yml's first hydrate only): does this run ingest, or wait for the store's write pace?
-      const pace = argv.includes('--pace') ? `; ${await checkPace(env)}` : '';
+      const paced = argv.includes('--pace') ? await checkPace(root, env) : null;
       // The transition run's differences are git's truth moving ahead of a lagging generation, not a store fault: ok.
-      report({ step: 'hydrate', ok: r.tracked > 0 || r.mismatches.length === 0, mode, ...common, summary: `${summary}${pace}`, mismatches: r.mismatches }, env);
+      report({ step: 'hydrate', ok: r.tracked > 0 || r.mismatches.length === 0, mode, ...common, summary: `${summary}${paced ? `; ${paced.words}` : ''}`, mismatches: r.mismatches, ...(paced ? { pace: paced.pace } : {}) }, env);
       return 0;
     } catch (e) {
       report({ step: 'hydrate', ok: false, mode, ...common, summary: `failed: ${errText(e)}`, error: errText(e), error_kind: e instanceof StateStoreError ? e.kind : 'error' }, env);

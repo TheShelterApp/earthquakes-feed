@@ -7,6 +7,10 @@ name: state-backup
 # GitHub's sha256 digest. It catches up every day of the last 25 without an asset (GC keeps their blobs: it keeps every
 # day this backup has not copied). GitHub does not count Release assets in the repository's size.
 #
+# A second step copies every version of the state between the midnights (src/state-versions.ts): the blobs the commits
+# of each UTC day that is over newly name, packed with a manifest into the Releases state-versions-YYYY-MM-a|b|c, at most
+# 12 days a run. It has its own marker, and neither step's failure costs the other its copy.
+#
 # Not a writer of `data`: it reads past commits through the API and writes Releases only, so it needs no writer lock.
 # After 00:00 UTC, so the day's state exists; any later run of the day finds it done. The heartbeat Worker dispatches
 # it twice a day, at 00:31 and 06:31 UTC (heartbeat/src/worker.js): feed:state-backup goes P2 at 36 h (12:00 UTC of the
@@ -28,14 +32,16 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-24.04
-    # A day is about 12 MB of blobs; a catch-up of 25 days about 5 minutes, one after a longer stall (at most 120 days) more.
-    timeout-minutes: 30
+    # A day is about 12 MB of blobs; a catch-up of 25 days about 5 minutes, one after a longer stall (at most 120 days)
+    # more. The versions step has its own limit (45 minutes; it starts no new day after 30).
+    timeout-minutes: 75
     permissions:
       # Draft Releases: GitHub lists drafts only to writers, and the job creates, uploads to and publishes them.
       contents: write
-      # The previous state-backup marker (its artifact and the run that made it): how far back the catch-up reaches.
+      # The previous state-backup marker (its artifact and the run that made it): how far back the catch-up reaches; the
+      # previous state-versions marker (what is copied) and the newest state-gc marker (the blobs in no manifest).
       actions: read
-      # An OIDC token for the state Worker's POST /v1/cas:batchGet (it admits this workflow as a reader).
+      # An OIDC token for the state Worker's POST /v1/cas:batchGet and GET /v1/budget (it admits this workflow to both).
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,4 +69,25 @@ jobs:
           name: state-backup
           path: state-backup-out/state-backup.json
           if-no-files-found: error
+          retention-days: 90
+      # Also after a failed backup: the two copies do not need each other.
+      - name: Copy the versions between the midnights
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEED_STATE_BACKEND: worker
+          FEED_STATE_URL: https://feed-state.theshelter.app
+          FEED_STATE_AUDIENCE: earthquakes-feed-state
+          STATE_VERSIONS_MARKER_DIR: state-versions-out
+        run: npx --no-install tsx src/state-versions.ts
+      # After a failed or cut-short run too: the marker is rewritten after every sealed day, and its index is the only
+      # record of which manifests count (the next run goes on from it; health files feed:state-versions). No file: the
+      # step stopped before it knew the previous one, which then stays the newest.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: state-versions
+          path: state-versions-out/state-versions.json
+          if-no-files-found: ignore
           retention-days: 90

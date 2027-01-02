@@ -227,25 +227,60 @@ async function ghGet(path: string, token: string, accept: string, fetchImpl: Fet
 export const BACKUP_MARKER_ARTIFACT = 'state-backup';
 export const BACKUP_MARKER_RETENTION_DAYS = 90;
 
+/** A marker a workflow leaves for later runs: its artifact, the JSON file in it, who may have written it. */
+export interface MarkerSpec {
+  artifact: string;
+  file: string;
+  /** Only an artifact of a scheduled or dispatched run of these workflow files on main counts. */
+  workflows: readonly string[];
+  /** The days GitHub keeps the artifact: how far back the search looks. */
+  retentionDays: number;
+}
+
 export interface MarkerGh {
   /** GitHub's parsed JSON for an API path; throws when it cannot be read. */
   json(path: string): Promise<unknown>;
-  /** The marker file of the run's state-backup artifact. */
+  /** The marker file of the run's artifact. */
   download(runId: number): string;
 }
 
-const ghMarker = (repo: string): MarkerGh => ({
+const ghMarker = (repo: string, spec: MarkerSpec): MarkerGh => ({
   json: ghApiJson,
   download: (runId) => {
-    const dir = mkdtempSync(join(tmpdir(), 'state-backup-marker-'));
+    const dir = mkdtempSync(join(tmpdir(), `${spec.artifact}-marker-`));
     try {
-      ghRetryNet(['run', 'download', String(runId), '-R', repo, '-n', BACKUP_MARKER_ARTIFACT, '-D', dir]);
-      return readFileSync(join(dir, 'state-backup.json'), 'utf8');
+      ghRetryNet(['run', 'download', String(runId), '-R', repo, '-n', spec.artifact, '-D', dir]);
+      return readFileSync(join(dir, spec.file), 'utf8');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   },
 });
+
+/** What a look for a marker came to (as BackupMarkerRead), with the run that wrote it. */
+export type MarkerRead<T> = { status: 'found'; marker: T; runId: number } | { status: 'none' } | { status: 'unreadable'; message: string };
+
+/** The newest marker of a trusted run (scripts/lib/trusted-runs.mjs), as `parse` reads it (it throws on a document that
+ *  is none). Never throws: whatever stops the read, a search its bounds cut short included, is `unreadable`, and `none`
+ *  is only a search that settled it. */
+export async function readMarkerWithGh<T>(spec: MarkerSpec, parse: (m: object) => T, repo: string = REPO, io: MarkerGh = ghMarker(repo, spec), nowMs: number = Date.now()): Promise<MarkerRead<T>> {
+  const search = await findTrustedArtifacts({
+    get: (path) => io.json(path),
+    repo,
+    name: spec.artifact,
+    workflows: spec.workflows,
+    sinceMs: nowMs - spec.retentionDays * DAY_MS,
+  });
+  const [newest] = search.artifacts;
+  if (!newest) return search.complete ? { status: 'none' } : { status: 'unreadable', message: search.message };
+  try {
+    const m = JSON.parse(io.download(newest.runId)) as unknown;
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new Error('it is not a JSON object');
+    return { status: 'found', marker: parse(m), runId: newest.runId };
+  } catch (e) {
+    return { status: 'unreadable', message: `the marker of run ${newest.runId}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` };
+  }
+}
 
 /** A day of the marker, or null where it names none. A value that is no day makes the marker unreadable. */
 function markerDay(marker: object, key: keyof BackupMarker): string | null {
@@ -254,25 +289,12 @@ function markerDay(marker: object, key: keyof BackupMarker): string | null {
   return v;
 }
 
-/** The newest state-backup marker of a trusted run (scripts/lib/trusted-runs.mjs). Never throws: whatever stops the
- *  read, a search its bounds cut short included, is `unreadable`, and `none` is only a search that settled it. */
-export async function readBackupMarkerWithGh(repo: string = REPO, io: MarkerGh = ghMarker(repo), nowMs: number = Date.now()): Promise<BackupMarkerRead> {
-  const search = await findTrustedArtifacts({
-    get: (path) => io.json(path),
-    repo,
-    name: BACKUP_MARKER_ARTIFACT,
-    workflows: ['state-backup.yml'],
-    sinceMs: nowMs - BACKUP_MARKER_RETENTION_DAYS * DAY_MS,
-  });
-  const [newest] = search.artifacts;
-  if (!newest) return search.complete ? { status: 'none' } : { status: 'unreadable', message: search.message };
-  try {
-    const m = JSON.parse(io.download(newest.runId)) as unknown;
-    if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new Error('it is not a JSON object');
-    return { status: 'found', marker: { newest: markerDay(m, 'newest'), first_missing: markerDay(m, 'first_missing') } };
-  } catch (e) {
-    return { status: 'unreadable', message: `the marker of run ${newest.runId}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` };
-  }
+const BACKUP_MARKER: MarkerSpec = { artifact: BACKUP_MARKER_ARTIFACT, file: 'state-backup.json', workflows: ['state-backup.yml'], retentionDays: BACKUP_MARKER_RETENTION_DAYS };
+
+/** The newest state-backup marker (readMarkerWithGh). */
+export async function readBackupMarkerWithGh(repo: string = REPO, io: MarkerGh = ghMarker(repo, BACKUP_MARKER), nowMs: number = Date.now()): Promise<BackupMarkerRead> {
+  const read = await readMarkerWithGh(BACKUP_MARKER, (m) => ({ newest: markerDay(m, 'newest'), first_missing: markerDay(m, 'first_missing') }), repo, io, nowMs);
+  return read.status === 'found' ? { status: 'found', marker: read.marker } : read;
 }
 
 export function githubSources(token: string, repo: string = REPO, fetchImpl: FetchImpl = globalThis.fetch): GcSources {

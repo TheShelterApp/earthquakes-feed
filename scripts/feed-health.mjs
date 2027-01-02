@@ -31,7 +31,7 @@
 //     of the repository and the jobs of each writer run): feed:writer-queue (SHLTR-149). A read that fails, or one that
 //     its limits cut short and that shows no problem, leaves it unjudged and is a member of watcher:feed-github;
 //   - with GH_TOKEN, the state store's markers (storage phase 3): the newest state-shadow artifacts of the aggregate
-//     runs (feed:state-shadow), the newest state-gc and state-backup artifacts (feed:state-gc, feed:state-backup) and the
+//     runs (feed:state-shadow), the newest state-gc, state-backup and state-versions artifacts (a rule each) and the
 //     newest repo-size-samples artifact this job keeps (feed:repo-growth; `--samples` writes the next one). Only
 //     artifacts of scheduled or dispatched runs of the expected workflow on main count, and a search that cannot settle
 //     which is the newest is a failed read: its key is unjudged, and no new sample series is written;
@@ -657,8 +657,8 @@ export function readZipEntries(bytes) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// The state store (storage phase 3): feed:state-shadow, feed:state-gc, feed:state-backup, feed:state-budget,
-// feed:repo-growth
+// The state store (storage phase 3): feed:state-shadow, feed:state-gc, feed:state-backup, feed:state-versions,
+// feed:state-budget, feed:repo-growth
 
 /** The state-step files of one marker artifact: `hydrate`, `persist`, and any other file whose JSON names one of those
  *  steps (derive-publish's re-hydrate writes `hydrate-publish`, src/event-map-store.ts markerFile), by file name. */
@@ -759,6 +759,61 @@ export function evaluateStateBackup(read, nowMs) {
       severity: age > p1AfterMs ? 'P1' : 'P2',
       sinceMs: stateMs + p2AfterMs,
       text: `the newest daily state in a Release is ${newest}, ${ageText(age)} old (lines ${ageText(p2AfterMs)} / ${ageText(p1AfterMs)}): state-backup.yml is not copying; it catches up to the first day it has not copied (at most 120 days), GC keeps every day it has not copied`,
+    })],
+    unjudged: [],
+    notes,
+  };
+}
+
+/**
+ * feed:state-versions: every version of the state between the midnights is in a Release (src/state-versions.ts). The
+ * end of the marker's `through` day over 36 h old: P2, over 7 days: P1 (a marker without one is judged from its
+ * first_day), but not while a marker younger than catchUpMs sealed days in its run. A failed restore check: P1;
+ * versions recorded as missing from the store: P2; no marker, or one that is not readable as one: P2.
+ */
+export function evaluateStateVersions(read, nowMs) {
+  const { p2AfterMs, p1AfterMs, catchUpMs } = RULES['feed:state-versions'].limits;
+  if (!read || !read.ok) return { findings: [], unjudged: ['feed:state-versions'], notes: [`state versions: marker unreadable (${oneLine(read ? read.message : 'not read', 200)})`] };
+  if (!read.marker) {
+    return { findings: [makeFinding('feed:state-versions', { text: 'no versions of the state on record in Releases: only one state a day has a copy off Cloudflare (state-backup.yml; dispatch it)' })], unjudged: [], notes: [] };
+  }
+  const { json: j, createdAtMs } = read.marker;
+  const day = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? Date.parse(`${v}T00:00:00Z`) : NaN);
+  const endMs = isObject(j) ? (j.through === null ? day(j.first_day) : day(j.through) + DAY) : NaN;
+  if (!Number.isFinite(endMs)) {
+    return { findings: [makeFinding('feed:state-versions', { text: `the newest state-versions marker (${utcText(createdAtMs)}, run ${read.marker.runId ?? '?'}) names no day: state-backup.yml's second step cannot go on from it` })], unjudged: [], notes: [] };
+  }
+  const through = j.through ?? 'no day yet';
+  const age = nowMs - endMs;
+  const sealed = Array.isArray(j.sealed) ? j.sealed.length : 0;
+  const catchingUp = sealed > 0 && nowMs - createdAtMs < catchUpMs;
+  const pending = isNum(j.pending_days) ? j.pending_days : 0;
+  const notes = [`state versions: copied through ${through}, ${pending} day(s) pending${catchingUp && age > p2AfterMs ? `, catching up (${sealed} day(s) in the newest run)` : ''}, marker of ${utcText(createdAtMs)}`];
+  const parts = [];
+  const members = [];
+  let severity = 'P2';
+  if (age > p2AfterMs && !catchingUp) {
+    if (age > p1AfterMs) severity = 'P1';
+    members.push('behind');
+    parts.push(`the versions of the state are copied through ${through}, whose end was ${ageText(age)} ago (lines ${ageText(p2AfterMs)} / ${ageText(p1AfterMs)})${typeof j.failed === 'string' ? `; the newest run failed: ${oneLine(j.failed, 160)}` : ''}`);
+  }
+  const check = j.restore_check;
+  if (isObject(check) && check.ok !== true) {
+    severity = 'P1';
+    members.push('restore-check');
+    parts.push(`the state of ${oneLine(String(check.day), 20)} could not be put together from the Releases: ${oneLine(typeof check.error === 'string' ? check.error : 'no reason given', 200)}`);
+  }
+  if (isNum(j.missing_blobs) && j.missing_blobs > 0) {
+    members.push('missing');
+    parts.push(`${j.missing_blobs} version(s) of the last days were no longer in the store when their day was copied (the manifests name them)`);
+  }
+  if (!parts.length) return { findings: [], unjudged: [], notes };
+  return {
+    findings: [makeFinding('feed:state-versions', {
+      severity,
+      sinceMs: members[0] === 'behind' ? endMs + p2AfterMs : createdAtMs,
+      members,
+      text: `${parts.join('; ')} (state-backup.yml, the step "Copy the versions between the midnights"; APIs.md Repository size)`,
     })],
     unjudged: [],
     notes,
@@ -1074,7 +1129,7 @@ export function evaluateFeed(inputs) {
 
   // The state store (storage phase 3); an input that is absent is not judged (as the statistics). The store off
   // (FEED_STATE_BACKEND unset or off: a local run; health.yml always sets `worker` since phase 3b): nothing read, no finding.
-  if (inputs.stateOff) notes.push('state store off (FEED_STATE_BACKEND off): feed:state-shadow, feed:state-gc, feed:state-backup and feed:state-budget not judged');
+  if (inputs.stateOff) notes.push('state store off (FEED_STATE_BACKEND off): feed:state-shadow, feed:state-gc, feed:state-backup, feed:state-versions and feed:state-budget not judged');
   if (inputs.stateShadow) {
     const shadow = evaluateStateShadow(inputs.stateShadow, nowMs);
     add(shadow);
@@ -1090,6 +1145,7 @@ export function evaluateFeed(inputs) {
   }
   if (inputs.stateGc) add(evaluateStateGc(inputs.stateGc, nowMs));
   if (inputs.stateBackup) add(evaluateStateBackup(inputs.stateBackup, nowMs));
+  if (inputs.stateVersions) add(evaluateStateVersions(inputs.stateVersions, nowMs));
   // A failed or unsettled read of the samples never starts a new series: the next run reads the old one again.
   const samplesRead = !!(inputs.repoSamples && inputs.repoSamples.ok);
   const samples = samplesRead ? nextSamples(inputs.repoSamples.json, nowMs, repo && repo.ok ? repo.kb : null) : { samples: [], changed: false };
@@ -1125,10 +1181,10 @@ export function evaluateFeed(inputs) {
     for (const r of inputs.walks ?? []) if (!r.ok) failed.push([`walks:${r.workflow}`, `the ${r.workflow} walk's marker`, r.message]);
     if (!wq || !wq.ok) failed.push(['writer-queue', 'the writer queue', wq ? wq.message : 'not read']);
     else if (unjudged.includes('feed:writer-queue')) failed.push(['writer-queue', 'the writer queue', 'more open runs than were read']);
-    for (const [member, what, r] of [['state-shadow', 'the state-shadow markers', inputs.stateShadow], ['state-gc', 'the state-gc marker', inputs.stateGc], ['state-backup', 'the state-backup marker', inputs.stateBackup], ['repo-size-samples', 'the repository-size samples', inputs.repoSamples], [MARKER_NAME, "the Pages token's expiry marker", inputs.cfToken]]) {
+    for (const [member, what, r] of [['state-shadow', 'the state-shadow markers', inputs.stateShadow], ['state-gc', 'the state-gc marker', inputs.stateGc], ['state-backup', 'the state-backup marker', inputs.stateBackup], ['state-versions', 'the state-versions marker', inputs.stateVersions], ['repo-size-samples', 'the repository-size samples', inputs.repoSamples], [MARKER_NAME, "the Pages token's expiry marker", inputs.cfToken]]) {
       if (r && !r.ok) failed.push([member, what, r.message]);
     }
-    const ghKeys = new Set(['feed:repo-size', 'feed:size', 'feed:writer-queue', 'feed:state-gc', 'feed:state-backup', 'feed:repo-growth', tokenKey('api')]);
+    const ghKeys = new Set(['feed:repo-size', 'feed:size', 'feed:writer-queue', 'feed:state-gc', 'feed:state-backup', 'feed:state-versions', 'feed:repo-growth', tokenKey('api')]);
     const frozen = [...new Set(unjudged)].filter((k) => ghKeys.has(k) || k.startsWith('walks:') || (k === 'feed:state-shadow' && inputs.stateShadow && !inputs.stateShadow.ok));
     if (failed.length > 0) findings.push(githubWatcher(failed, frozen));
   }
@@ -1238,6 +1294,7 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
       stateShadow: Promise.resolve({ ok: false, message }),
       stateGc: Promise.resolve({ ok: false, message }),
       stateBackup: Promise.resolve({ ok: false, message }),
+      stateVersions: Promise.resolve({ ok: false, message }),
       repoSamples: Promise.resolve({ ok: false, message }),
       cfToken: Promise.resolve({ ok: false, message }),
       notes: [`GitHub parts not judged: ${message}`],
@@ -1302,15 +1359,17 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
   );
   const gc = RULES['feed:state-gc'].limits;
   const stateGc = !stateOn ? off : settle(trusted(gc, { sinceMs: now() - gc.retentionMs }).then((a) => ({ ok: true, artifact: a[0] ?? null })));
-  const backup = RULES['feed:state-backup'].limits;
-  const stateBackup = !stateOn ? off : settle(
+  /** The newest marker of a rule, the JSON of its artifact's `<artifact>.json`. */
+  const marker = (limits) => (!stateOn ? off : settle(
     (async () => {
-      const [a] = await trusted(backup, { sinceMs: now() - backup.retentionMs });
+      const [a] = await trusted(limits, { sinceMs: now() - limits.retentionMs });
       if (!a) return { ok: true, marker: null };
       const files = await jsonFiles(a);
-      return { ok: true, marker: { createdAtMs: a.createdAtMs, runId: a.runId, json: files['state-backup'] ?? null } };
+      return { ok: true, marker: { createdAtMs: a.createdAtMs, runId: a.runId, json: files[limits.artifact] ?? null } };
     })(),
-  );
+  ));
+  const stateBackup = marker(RULES['feed:state-backup'].limits);
+  const stateVersions = marker(RULES['feed:state-versions'].limits);
   // About one health run in a hundred uploads the samples, so only the listing is searched for them.
   const repoSamples = settle(
     (async () => {
@@ -1336,7 +1395,7 @@ function collectGitHub({ env, fetchImpl, sleep, now }) {
     (q) => ({ ok: true, ...q }),
     (e) => ({ ok: false, message: errMsg(e) }),
   );
-  return { queue, repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, cfToken, notes, skipped: null };
+  return { queue, repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, stateVersions, repoSamples, cfToken, notes, skipped: null };
 }
 
 /**
@@ -1439,7 +1498,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
   }
   const stats = { config: statsConfig, pointer, index: statsIndex };
 
-  const [repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, repoSamples, cfToken, stateBudget] = await Promise.all([
+  const [repoSize, tree, walks, writerQueue, stateShadow, stateGc, stateBackup, stateVersions, repoSamples, cfToken, stateBudget] = await Promise.all([
     gh.repoSize,
     gh.tree,
     gh.walks,
@@ -1447,6 +1506,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
     gh.stateShadow,
     gh.stateGc,
     gh.stateBackup,
+    gh.stateVersions,
     gh.repoSamples,
     gh.cfToken,
     stateOff ? null : readStateBudget({ env, fetchImpl, sleep }),
@@ -1468,6 +1528,7 @@ export async function collect({ env = process.env, fetchImpl = globalThis.fetch,
     stateShadow: stateOff ? null : stateShadow,
     stateGc: stateOff ? null : stateGc,
     stateBackup: stateOff ? null : stateBackup,
+    stateVersions: stateOff ? null : stateVersions,
     repoSamples,
     cfToken,
     stateBudget,

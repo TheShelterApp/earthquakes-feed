@@ -30,6 +30,7 @@ import {
   type StateBackend,
   type StateRef,
 } from './state-store.js';
+import { blobOfMember, packPart, readVersions, verifyPart, versionsOf } from './state-versions.js';
 import type { EventNode } from './types.js';
 
 /**
@@ -39,8 +40,8 @@ import type { EventNode } from './types.js';
  * reads production's state. A temporary data root with a synthetic event map of REHEARSAL_DAYS days (feed ids unique
  * to the run, so every blob is new) is persisted, shadow-hydrated (no mismatch), changed and persisted again (one
  * upload), hydrated authoritatively into a second root (the same bytes), restored from a backup archive of its
- * generation (scripts/state-restore.ts's path), then GC runs as a dry run with the current generation as its keep set,
- * and the budget is read. Any failure exits 1.
+ * generation (scripts/state-restore.ts's path) and from an archive of its versions (src/state-versions.ts), then GC
+ * runs as a dry run with the current generation as its keep set, and the budget is read. Any failure exits 1.
  *
  * Then protocol 2 (storage phase 4.0, rehearseRefs): the lane refs on fresh `rehearsal-<run>-*` lanes, each property
  * the design's 4.0 gate names, observed and written to the job summary as a table (check, expected, observed,
@@ -144,6 +145,16 @@ export async function rehearse(backend: StateBackend, opts: { nowMs?: number; lo
     const restored = verifyBackup(archive);
     for (const e of Object.values(restored.generation.days)) await backend.put(e.blob, archive.get(casKey(e.blob))!);
     step(`restore: a backup archive of the generation verified and its ${Object.keys(restored.generation.days).length} blob(s) PUT again`);
+    // The versions between the midnights (src/state-versions.ts) on the same state: every blob the generation names, read
+    // from the store, packed, checked from the compressed bytes, and PUT again from its member.
+    const { rows } = versionsOf([{ oid: '0'.repeat(40), at: new Date(nowMs).toISOString(), text: genText }], null);
+    const read = await readVersions(backend, new Map(rows.map((r) => [r.blob, r.blob_bytes])));
+    if (read.missing.size) throw new Error(`versions: ${read.missing.size} blob(s) missing from the store`);
+    const pack = packPart(1, rows, (r) => rows.indexOf(r), read.blobs);
+    verifyPart(pack, rows);
+    const packed = readTar(decompressBackup(pack));
+    for (const r of rows) await backend.put(r.blob, blobOfMember(r, packed.get(r.member!)!, process.version));
+    step(`versions: ${rows.length} version(s) packed from the store, verified, and PUT again under their own addresses`);
     const current = Object.values(readGeneration(a)!.generation.days).map((e) => e.blob).sort();
     const gc = await collect(backend, { keep: current, current, windowFrom: '', boundaries: [], holdReason: null }, { dryRun: true });
     if (gc.skipped || gc.deleted !== 0) throw new Error(`GC dry run: ${gc.skipped ?? `deleted ${gc.deleted}`}`);

@@ -1556,6 +1556,9 @@ request like any other error; the other sources go on.
 | Any request that starts over plain http (`mexico`, `koeri`) | 1 MiB |
 | CWA's zip bundles | 4 MiB as downloaded; 64 entries, 1 MiB each, 8 MiB unpacked and 2 MiB packed in all |
 
+- **Zip headers.** A bundle in which any entry's compressed bytes do not lie inside the archive, or a deflated entry
+  declares more than 1032 times its compressed size, fails as `zip: invalid zip data`. ZIP64 sizes are read. A deflated
+  entry that holds more than it declares is cut at the declared size; a stored one counts at the larger of its two sizes.
 - **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
   history (its largest page is 20,000). A text row is read up to 64 columns.
 - **RSS feeds and HTML pages** ([`src/custom.ts`](src/custom.ts)) are read with scans that only go forward

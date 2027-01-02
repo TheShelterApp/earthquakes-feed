@@ -868,6 +868,10 @@ export const EMSC_PROVIDER = 'emsc';
  *  foreshock's own event did not exist yet at the revision, so EMSC's row took the event with it and GFZ's row of the
  *  mainshock is the one left behind. */
 export const EMSC_STRANDED_MIN_DT_MS = 10_000;
+/** `sourceTrust`: how far in time a marked row may lie from another agency's row that stands beside it and still show that
+ *  its event and the one it lies in are one quake (Resolver.strayLink): the distance from which an EMSC row counts as
+ *  pointed at another quake (EMSC_STRANDED_MIN_DT_MS). */
+export const STRAY_FOLD_DT_MS = EMSC_STRANDED_MIN_DT_MS;
 export const EMSC_AUTHORED_COPIES: ReadonlyMap<string, string> = new Map([
   ['AFAD', 'afad'],
   ['CENC', 'cenc'],

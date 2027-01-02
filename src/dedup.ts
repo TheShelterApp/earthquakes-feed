@@ -52,6 +52,7 @@ import {
   REGION_RULES,
   SOURCE_NETWORK_COPIES,
   STATS_GLOBAL_PROVIDERS,
+  STRAY_FOLD_DT_MS,
   STRAY_MAX_KM,
   type IdentityRules,
   type RegionalLargeKm,
@@ -246,6 +247,16 @@ export interface FoldResult {
 export interface MergeRecord {
   survivor: EventNode;
   loser: EventNode;
+  reason: string;
+}
+
+/** Two events that are one quake by a marked row of `node` (Resolver.strayLink), a lower `score` the better match; `key`
+ *  decides a tie. */
+interface StrayLink {
+  node: EventNode;
+  other: EventNode;
+  key: string;
+  score: number;
   reason: string;
 }
 
@@ -1513,9 +1524,9 @@ export class Resolver {
    *  none was joined by a wider window or an id, and may move within STRAY_MAX_KM of those that stand. A source whose row
    *  has no such row beside it moves the event freely: a row another source took away holds nobody back. ComCat's
    *  revisions always apply. applyIngest keeps the stored row of a plain http source and marks another source's new row
-   *  (ProvenanceRow `stray`): it does not represent the event (outranked) nor link it to another (linkingRows), until a
-   *  revision of either side makes the rows match (settleStrays) or another agency reports the quake where the row now
-   *  lies (findNearStray). */
+   *  (ProvenanceRow `stray`): it does not represent the event (outranked) nor link it to another (linkingRows; the heal's
+   *  foldStrayTwins aside), until a revision of either side makes the rows match (settleStrays) or another agency reports
+   *  the quake where the row now lies (findNearStray). */
   private strays(raw: RawObs, stored: ProvenanceRow, node: EventNode): boolean {
     if (!this.rules.sourceTrust || raw.provider === COMCAT_PROVIDER) return false;
     const others = this.witnesses(raw, node);
@@ -2935,9 +2946,10 @@ export class Resolver {
    *  every run as the regular heal, with `maxFolds` (config HEAL_MAX_FOLDS_PER_RUN): once that many folds are made
    *  no further node is visited (a chain already started may add up to MERGE_MAX_ROUNDS − 1 more) and `capped` is
    *  set; the next run goes on from what is left. With `limit` it also stops before the first event past its time limit
-   *  (`capped`, and `stoppedAt` for the next run's `limit.after`). */
+   *  (`capped`, and `stoppedAt` for the next run's `limit.after`). A pass that came to its end is followed by the folds
+   *  through marked rows (foldStrayTwins). */
   heal(ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
-    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds, limit);
+    return this.foldPasses(() => [...this.eventMap.values()].filter((n) => n.state === 'live' && n.eventTimeMs >= this.hotFloor && !this.ctx(n)), ingestTime, maxFolds, limit, true);
   }
 
   /** The heal's pass over the live events behind `feedIds` only (each id followed to its live survivor): the
@@ -2970,8 +2982,9 @@ export class Resolver {
 
   /** mergeAround over the nodes `pick` returns, in event-time order (then feed id), in passes until one folds
    *  nothing: a node visited before its mutual partner formed (that partner was still paired with a better match)
-   *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. */
-  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null): FoldResult {
+   *  gets another look. Bounded. With `limit.after`, each pass starts after that position and wraps around. `strays`:
+   *  foldStrayTwins comes last, unless a limit stopped the passes. */
+  private foldPasses(pick: () => EventNode[], ingestTime: string, maxFolds = Infinity, limit: HealLimit | null = null, strays = false): FoldResult {
     const merges = new Folds();
     if (!this.mergePass) return { merges: merges.list, survivors: [], capped: false, stoppedAt: null };
     const deadline = limit ? limit.now() + limit.ms : Infinity;
@@ -3005,8 +3018,78 @@ export class Resolver {
       }
       if (merges.list.length === before) break;
     }
+    if (strays && !capped) capped = this.foldStrayTwins(ingestTime, merges, maxFolds);
     const survivors = [...new Set(merges.list.map((m) => m.survivor))].filter((n) => n.state === 'live').sort(byTimeThenId);
     return { merges: merges.list, survivors, capped, stoppedAt };
+  }
+
+  /** `sourceTrust`, the heal's last step: two events that are one quake by a row marked as a stray (strayLink) fold. Such
+   *  a pair is what is left when a source moves its solution from one agency's to another's: the mark keeps the row from
+   *  taking its event along, and the other agency's event stands beside it. Each event folds with its best partner only,
+   *  when it is that partner's best too, and the pairs are all found before the first fold, so an event folds once a run
+   *  this way and never into a third one. True when `maxFolds` left a pair for the next run. */
+  private foldStrayTwins(ingestTime: string, merges: Folds, maxFolds: number): boolean {
+    if (!this.rules.sourceTrust) return false;
+    const best = new Map<EventNode, StrayLink>();
+    const better = (n: EventNode, l: StrayLink): void => {
+      const o = best.get(n);
+      if (!o || l.score < o.score || (l.score === o.score && l.key < o.key)) best.set(n, l);
+    };
+    for (const fid of this.strayEvents()) {
+      const node = this.eventMap.get(fid);
+      if (!node || node.state !== 'live' || node.eventTimeMs < this.hotFloor || this.ctx(node)) continue;
+      for (const row of node.provenance) {
+        if (!row.stray) continue;
+        for (const id of this.geo.near(gatherCellKeys(row.lat, row.lon, LARGE_EVENT_MAX_KM, GRID_CELL_DEG), around(row.eventTimeMs, TEMPORAL_MS))) {
+          const other = this.eventMap.get(id);
+          const link = other && other !== node && other.state === 'live' && !this.ctx(other) ? this.strayLink(node, row, other) : null;
+          if (!link) continue;
+          better(node, link);
+          better(link.other, link);
+        }
+      }
+    }
+    const pairs = [...new Set(best.values())].filter((l) => best.get(l.node) === l && best.get(l.other) === l);
+    pairs.sort((a, b) => a.node.eventTimeMs - b.node.eventTimeMs || (a.key < b.key ? -1 : 1));
+    for (const { node, other, reason } of pairs) {
+      if (merges.list.length >= maxFolds) return true;
+      this.mergeNodes(node, other, reason, ingestTime, merges);
+    }
+    return false;
+  }
+
+  /** Whether `row`, a stray of `node`, makes `other` the same quake, or null. The row is evidence of identity only: its
+   *  source gave both solutions for one quake.
+   *  - The row is one quake with the solution that represents `other`, another https source's, by the windows that put a
+   *    report in an event (sameQuakeRow, matches), and no cell is dense.
+   *  - The row did not go far in time: another agency's row that stands beside it is within STRAY_FOLD_DT_MS. A source
+   *    points its id at another quake now and then.
+   *  - The rows that stand do not contradict each other: all within STRAY_MAX_KM and TEMPORAL_MS, the two
+   *    representatives within LARGE_EVENT_MAX_DELTA and the reviewed-solution guard, and neither of them from outside its
+   *    source's region (REGION_RULES have their own window).
+   *  - The limits of every fold: the AEC location join, two ids of one source, the row and day limits (nodesDistinct). */
+  private strayLink(node: EventNode, row: ProvenanceRow, other: EventNode): StrayLink | null {
+    const chosen = [node, other].map((n) => n.provenance.find((r) => r.chosen));
+    const rep = chosen[1];
+    if (!rep || this.addsOnly(rep) || catalogueOf(rep.provider) === catalogueOf(row.provider)) return null;
+    if (!Resolver.matches(row, rep) || !this.sameQuakeRow(rowAsReport(row), rep)) return null;
+    if ([node, other, row].some((s) => this.isDense(s.lat, s.lon))) return null;
+    if (!this.witnesses(row, node).some((o) => !o.stray && Math.abs(o.eventTimeMs - row.eventTimeMs) <= STRAY_FOLD_DT_MS)) return null;
+    const standing = linkingRows(other.provenance);
+    if (!linkingRows(node.provenance).every((a) => standing.every((b) => isNear(a, b, STRAY_MAX_KM)))) return null;
+    if (node.mag != null && other.mag != null && magsApart(node.mag, other.mag, LARGE_EVENT_MAX_DELTA)) return null;
+    if (this.magGuardBlocks(node, other) || chosen.some((r) => r && Resolver.outsideRegion(r))) return null;
+    if (Resolver.lifecycleLocationBlocks(node.provenance, node, other.provenance, other) || this.nodesDistinct(node, other)) return null;
+    const km = haversineKm(row.lat, row.lon, rep.lat, rep.lon);
+    const ms = Math.abs(row.eventTimeMs - rep.eventTimeMs);
+    const apart = `${haversineKm(node.lat, node.lon, other.lat, other.lon).toFixed(1)} km and ${(Math.abs(node.eventTimeMs - other.eventTimeMs) / 1000).toFixed(1)} s`;
+    return {
+      node,
+      other,
+      key: `${node.feedId} ${rowKey(row)} ${other.feedId}`,
+      score: km / LARGE_EVENT_MAX_KM + ms / TEMPORAL_MS,
+      reason: `marked row: ${row.provider} ${row.nativeId} of ${node.feedId} d=${km.toFixed(1)} km dt=${(ms / 1000).toFixed(1)} s from ${rep.provider} ${rep.nativeId} (events ${apart} apart)`,
+    };
   }
 
   /** Survivor = most providers → higher status → richer chosen solution → lower priority

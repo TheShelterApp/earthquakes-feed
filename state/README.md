@@ -104,7 +104,8 @@ counted once: `listed` = `kept` + `young` + `capped` + `foreign` + `wouldDelete`
 `cursor` is not null. GC runs inside the writer group (`state-gc.yml`, `earthquakes-feed-writer`), so no aggregate PUT
 can refresh a blob between a page's listing and its delete.
 
-**`GET /v1/budget`** (budget) answers 200 with today's counters and the ceilings, for `feed:state-budget`:
+**`GET /v1/budget`** (budget) answers 200 with today's counters and the ceilings, for `feed:state-budget` and aggregate's
+*Write pace*:
 
 ```
 {"day": "YYYY-MM-DD",
@@ -411,6 +412,35 @@ stops until the cap resets (APIs.md "Repository size", outage budget). The clien
 page is never retried; a platform 429 that outlives the retries is `quota` too), and health raises `feed:state-quota`
 (P1) when its own budget read or a job's state-shadow step met it. The zone rules in front of
 this Worker are under "Edge rules" below.
+
+## Write pace
+
+A scheduled aggregate run waits when the store has been written too much for the time of day. The line rises through
+the UTC day from 64 MiB at 00:00 to 256 MiB at 24:00 (`src/config.ts` `STATE_WRITE_BURST_BYTES`,
+`STATE_WRITE_DAY_BYTES`), and it is compared with the ledger's `bytes_written` of the day, so the uploads of failed runs
+count too. The client applies it (`src/state-pace.ts`) with one more budget read a run (about 290 Worker requests a
+day); the Worker and its ceilings are unchanged. From 2026-12-02 to
+12-31 a day's uploads were 101 MB on average and 191 MB at most, under the line in every run. `feed:state-budget` is P2,
+member `pace`, over 192 MiB written in a day.
+
+**A waiting run.** The `State hydrate` step succeeds with a warning "State write pace", its summary ending `written
+today X MB, line Y MB: the run waits`. The Aggregate step says it is waiting and loads, fetches and writes nothing:
+every cursor and watermark stays, persist uploads nothing and the aggregate commit step reports `no changes`. Derive
+still publishes the data as it stands, so the manifest's `generated` stays current and `feed:freshness` does not see the
+wait; `/v1/status.json` keeps the `generated` and `head_seq` of the last run that ingested. The next run compares again,
+so the feed goes on at a lower rate. A run dispatched with a `recover` input is not held. A source that lists only its
+newest items (SSN: about half a day) can lose items over a long wait, and `recover` reads back TMD's events only.
+
+A budget that cannot be read holds no run (a notice "State write pace: not applied"): the Worker's ceilings remain.
+
+**Finding the cause.** Each run's `State persist` summary (also the `persist.json` marker in its `state-shadow`
+artifact) names the days it uploaded and their bytes; the observation log on `data`
+(`knowledge/observations/ingest=YYYY/MM/DD/HH.ndjson`) names the source of every change to those days (`provider`).
+
+- To stop one source, set its `active` to `false` in `providers/registry.json` (a commit on `main`).
+- To lift the pace, raise `STATE_WRITE_DAY_BYTES` by a commit, with `dayBytes` and `writtenBytes` (three quarters of
+  it) of `feed:state-budget` in `scripts/lib/findings.mjs`. `tests/state-pace.test.ts` keeps the allowance plus one run
+  under the Worker's background line.
 
 ## Edge rules
 

@@ -3,7 +3,7 @@ import { advanceWatermark } from './watermark.js';
 import { admissionTotals } from './admit.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LATE_WITHHELD_MAX, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
+import { CLEARTEXT_PROVIDERS, CORRECTION_EPOCH, DATA_DIR, EVENT_MAP_HORIZON_DAYS, HEAL_EPOCH, HOT_WINDOW_DAYS, LATE_WITHHELD_MAX, LIVE_INDEX_DAYS, LIVE_RESOLVER_OPTIONS, PARSE_WARN_MS, SWEEP_EPOCH, dataPaths } from './config.js';
 import { HISTORY_FILE_WARN_BYTES, appendObservations, eventDayKey, loadState, saveEventMap, saveMeta } from './bitemporal.js';
 import { liveFloor } from './event-map-store.js';
 import { onboardStep } from './onboard.js';
@@ -21,7 +21,7 @@ import { frozenProviders, loadActivity, saveActivity, silentProviders, soonestLe
 import { isPinnedCertError, pinnedLeaf } from './custom.js';
 import { fetchRunInputs, keepCursor, loadSweepCursors, nextCursors, saveSweepCursors, sweepOriginFloorMs, sweepSpecs } from './sweep-cursor.js';
 import { recoverReports, recoverStatus, recoverSummary, recoveredReason } from './recover.js';
-import { capRows } from './row-cap.js';
+import { capRows, oneRowPerId, placedRowsFirst, type DedupedRows } from './row-cap.js';
 import { loadLateWithheld, retryLateWithheld, saveLateWithheld } from './late-withheld.js';
 import { joinCleartextRows, splitCleartext } from './cleartext.js';
 import { DayBudget, LogLimit, loadLogCounts, saveLogCounts } from './budget.js';
@@ -71,6 +71,12 @@ function sumCounts(a: Readonly<Record<string, number>>, b: Readonly<Record<strin
 }
 
 async function main(): Promise<void> {
+  // The state store's write pace (src/state-pace.ts): a held run loads, fetches and writes nothing, so every cursor and
+  // watermark stays and persist has nothing to upload. A dispatched recovery is not held.
+  if (process.env.FEED_STATE_HOLD === 'true' && !process.env.FEED_RECOVER?.trim()) {
+    logLine("aggregate: waiting for the state store's write pace: nothing fetched or written this run");
+    return;
+  }
   const nowMs = Date.now();
   const ingestTime = process.env.RUN_INGEST_TIME ?? isoFromMs(nowMs);
   const all = loadRegistry();
@@ -152,16 +158,25 @@ async function main(): Promise<void> {
   const recovered = new Set<RawObs>(recovery?.rows ?? []);
   const futureCeil = nowMs + FUTURE_LEEWAY_MS;
   const hot = (r: RawObs): boolean => r.eventTimeMs >= hotFloor && r.eventTimeMs <= futureCeil;
-  const answered = outcomes.flatMap((o) => o.obs);
-  const fetchedRows = answered.length + recovered.size;
+  const fetchedRows = outcomes.reduce((n, o) => n + o.obs.length, 0) + recovered.size;
+  // One row per id in one answer (src/row-cap.ts oneRowPerId), over the rows of the hot window: status `duplicate_ids`.
+  // A plain http source's rows are chosen later, among those an https source's event takes (joinCleartextRows). The
+  // sweeps' answers already hold one row per id (sweep-cursor.ts).
+  const duplicates = { total: 0, byProvider: {} as Record<string, number>, ids: [] as string[] };
+  const count = (d: DedupedRows): RawObs[] => {
+    duplicates.total += d.total;
+    duplicates.byProvider = sumCounts(duplicates.byProvider, d.byProvider);
+    duplicates.ids.push(...d.repeated);
+    return d.rows;
+  };
+  const answeredHot = outcomes.flatMap((o) => count((CLEARTEXT_PROVIDERS.has(o.provider) ? placedRowsFirst : oneRowPerId)(o.obs.filter(hot))));
+  const recoveredHot = count(oneRowPerId([...recovered].filter(hot)));
   // At most the newest FETCH_LIMIT rows (or the registry's `maxRows`) of one source's answer (src/row-cap.ts): status
   // `row_cap`. Recovered rows come from a hand-dispatched run's own short list of ids and do not count.
-  const answeredHot = answered.filter(hot);
   const capped = capRows(answeredHot, configMap(all));
   if (capped.total) console.warn(annotate('warning', `aggregate: left out the oldest ${capped.total} rows of answers over their source's row cap: ${JSON.stringify(capped.byProvider)}`, 'Row cap'));
-  const recoveredHot = [...recovered].filter(hot);
   const inWindow = [...capped.rows, ...recoveredHot];
-  const staleDropped = fetchedRows - answeredHot.length - recoveredHot.length;
+  const staleDropped = fetchedRows - duplicates.total - answeredHot.length - recoveredHot.length;
   // Coordinate backstop across all three ingest paths — never silent: a nonzero
   // bad_coords_dropped in status names the scale so a provider regression is visible.
   // Coordinate-less reports (quality.ts isCoordinateless: 0,0 with M0 or none) never enter as
@@ -309,6 +324,11 @@ async function main(): Promise<void> {
     },
     limit: logLimit,
   });
+  count(joins.once);
+  if (duplicates.total) {
+    const ids = duplicates.ids.slice(0, 10).join(', ') + (duplicates.ids.length > 10 ? ', …' : '');
+    console.warn(annotate('warning', `aggregate: left out ${duplicates.total} rows of ids listed more than once in one answer: ${JSON.stringify(duplicates.byProvider)} (${ids})`, 'Repeated ids'));
+  }
   if (joins.heldTotal) logLine(`aggregate: held ${joins.heldTotal} reports of plain http sources, no https source reports their event: ${JSON.stringify(joins.held)}`);
   const budgetDropped = [sweepInBudget.droppedBy, joined.droppedBy, budget.refused, logLimit.heldNew].reduce(sumCounts, inBudget.droppedBy);
   const budgetDroppedTotal = Object.values(budgetDropped).reduce((n, d) => n + d, 0);
@@ -381,6 +401,7 @@ async function main(): Promise<void> {
     const open = breakers.index[o.provider] ? breakerStatus(breakers.index[o.provider]!) : undefined;
     if (open && !o.status.breaker) providers[o.provider] = { ...providers[o.provider]!, breaker: open };
     if (capped.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, row_cap: capped.byProvider[o.provider] };
+    if (duplicates.byProvider[o.provider]) providers[o.provider] = { ...providers[o.provider]!, duplicate_ids: duplicates.byProvider[o.provider] };
     const left = budgetDropped[o.provider] ?? 0;
     const held = logLimit.held[o.provider] ?? 0;
     if (joins.held[o.provider]) providers[o.provider] = { ...providers[o.provider]!, cleartext_held: joins.held[o.provider] };
@@ -464,6 +485,7 @@ async function main(): Promise<void> {
     rows_rejected: rejected.total,
     fields_dropped: dropped.total,
     row_cap: capped.total,
+    duplicate_ids: duplicates.total,
     rows_held: rowsHeld,
     budget_dropped: budgetDroppedTotal,
     budget_trimmed: budgetTrimmed,
@@ -548,6 +570,7 @@ async function main(): Promise<void> {
       (rejected.total ? ` rows_rejected=${rejected.total}` : '') +
       (dropped.total ? ` fields_dropped=${dropped.total}` : '') +
       (capped.total ? ` row_cap=${capped.total}` : '') +
+      (duplicates.total ? ` duplicate_ids=${duplicates.total}` : '') +
       (rowsHeld ? ` rows_held=${rowsHeld}` : '') +
       (budgetDroppedTotal ? ` budget_dropped=${budgetDroppedTotal}` : '') +
       (budgetTrimmed ? ` budget_trimmed=${budgetTrimmed}` : '') +

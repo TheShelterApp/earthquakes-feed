@@ -645,7 +645,8 @@ source's fallback host, see *Greece (NOA)*). Counts include `merged`
 see *Row admission* and *Timestamps*, or for being over a size limit, see *What a source may answer*),
 `fields_dropped` (members removed from rows' `fields` for being over a limit, see *Row admission*; both also on a
 source's `providers.<id>` entry or sweep outcome when they are not zero), `row_cap` (rows of live answers left out over
-their source's row cap; also on the source's `providers.<id>` entry when it is not zero) and `rows_held` (rows not stored
+their source's row cap; also on the source's `providers.<id>` entry when it is not zero), `duplicate_ids` (rows of live
+answers left out because the answer lists their id more than once, the same way, 0 on a usual day) and `rows_held` (rows not stored
 because their event holds the most rows of one source), both 0 on a usual day (see *What a source may answer*), a custom
 source's `providers.<id>.parse_ms`
 (the time its adapter spent reading the answers, its requests not counted; a run names each source over 500 ms in a
@@ -1555,6 +1556,9 @@ request like any other error; the other sources go on.
 | Any request that starts over plain http (`mexico`, `koeri`) | 1 MiB |
 | CWA's zip bundles | 4 MiB as downloaded; 64 entries, 1 MiB each, 8 MiB unpacked and 2 MiB packed in all |
 
+- **Zip headers.** A bundle in which any entry's compressed bytes do not lie inside the archive, or a deflated entry
+  declares more than 1032 times its compressed size, fails as `zip: invalid zip data`. ZIP64 sizes are read. A deflated
+  entry that holds more than it declares is cut at the declared size; a stored one counts at the larger of its two sizes.
 - **Records.** One FDSN answer holds at most 20,000 records in the live path, sweeps and backfill, 50,000 in deep
   history (its largest page is 20,000). A text row is read up to 64 columns.
 - **RSS feeds and HTML pages** ([`src/custom.ts`](src/custom.ts)) are read with scans that only go forward
@@ -1567,6 +1571,15 @@ request like any other error; the other sources go on.
   without one fails the source (it is not an empty list), a line over 512 characters is left out, and more than 1,000
   data rows fail the request. What their rows may do in the feed is narrower too: *Sources asked over plain http*.
 - A row left out for its size counts in `rows_rejected`; more items or rows than the limit fail the request.
+- **One row per id** ([`src/row-cap.ts`](src/row-cap.ts)): when one answer lists an id more than once inside the hot
+  window, one of those rows is ingested: a row with a place before one without, then the one with the newest update
+  stamp, or, with equal stamps or none, the last in ingest order (origin time, then the answer's order). The others
+  count in `duplicate_ids` and a warning names the source and ids. A sweep's answer holds one row per id already, over
+  all its pages. A plain http source's row is chosen among those that an event of an https source takes (*Sources asked
+  over plain http*): a row of the id that no such event takes counts in `cleartext_held`; of the others, the first one
+  in the order above is applied, and when its event holds it (the revision would leave the https rows behind) the next
+  one is tried. A row held this way counts in `cleartext_held` too, and a row not tried because another of its id came
+  first counts in `duplicate_ids`.
 - **Rows a run ingests** ([`src/row-cap.ts`](src/row-cap.ts)): of one source's live answer, the newest 5,000 by origin
   time inside the hot window, or the source's `maxRows` in [`providers/registry.json`](providers/registry.json) when it
   has one (30 for SSN, whose RSS lists its last 15 items). The rest count in `row_cap`: they withdraw nothing and do not
@@ -2280,6 +2293,10 @@ give it back.
   the writers' gates, which fail closed without an answer.
 - Storage: about 0.1 GB written a day, about 3.3 GB held at GC's 30-day age, against the account's 10 GB, which the
   platform shares (about 0.4 GB).
+- **Write pace** (state/README.md): a scheduled aggregate run that starts when the day's bytes written are at or above a
+  line rising from 64 MiB at 00:00 UTC to 256 MiB at 24:00 ingests nothing and leaves the state as it was; the next one
+  compares again. A run dispatched to recover is not held, and a ledger that cannot be read holds none.
+  `feed:state-budget` is P2 over 192 MiB.
 - The Worker refuses (429 budget) above its ceilings: 20,000 Class A and 200,000 Class B a day, 1 GiB written a day,
   6 GiB stored. Since phase 4.0 the ceilings have priority lanes: background work (GC, backup, history,
   first-solutions, stats, health) is refused above 60 % of any of them, the feed (aggregate, derive, the restore)

@@ -547,7 +547,9 @@ export const RULES = Object.freeze({
     // The same snapshot carries used.reflog_collisions (protocol 2: a ref swapped onto a taken reflog slot, an
     // integrity alarm the Worker's log alone would not raise): member `reflog`, P1, until 4.3 gives the refs their own rows.
     board: 'feed', class: 'capacity', severity: 'P2', key: 'feed:state-budget', check: 'gh-capacity',
-    limits: { url: 'https://feed-state.theshelter.app/v1/budget', audience: 'earthquakes-feed-state', share: 0.6, requestsPerDay: 10_000 },
+    // Also P2, member `pace`: over writtenBytes written today, three quarters of the feed's write pace for a day
+    // (dayBytes; src/config.ts STATE_WRITE_DAY_BYTES), where its runs start to wait or soon will.
+    limits: { url: 'https://feed-state.theshelter.app/v1/budget', audience: 'earthquakes-feed-state', share: 0.6, requestsPerDay: 10_000, writtenBytes: 192 * 1024 * 1024, dayBytes: 256 * 1024 * 1024 },
   }),
   'feed:state-quota': rule('feed:state-quota', {
     title: 'state store refused by the Cloudflare platform',

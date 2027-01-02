@@ -997,6 +997,18 @@ export const SOURCE_LOG_BYTES_PER_DAY = 20 * 1024 * 1024;
 /** Revisions of known reports wait from this share of SOURCE_LOG_BYTES_PER_DAY on: the rest is for new reports. */
 export const REVISION_LOG_SHARE = 0.75;
 
+// --- the state store's write pace (src/state-pace.ts) ---
+/** The bytes the state store may have been written today before a scheduled aggregate run waits: a line that rises
+ *  through the UTC day from STATE_WRITE_BURST_BYTES at 00:00 to STATE_WRITE_DAY_BYTES at 24:00. A run that starts at or
+ *  above it ingests nothing, so the feed slows down in proportion to the excess and continues, far below the Worker's
+ *  own ceiling (state/wrangler.toml BYTES_WRITTEN_PER_DAY, refused until 00:00 UTC). From 2026-12-02 to 12-31 a day's
+ *  uploads were 101 MB on average and 191 MB at most, and no run would have waited
+ *  (tests/fixtures/state-writes-2026-12.json). The day's total stays within STATE_WRITE_DAY_BYTES plus one run, which
+ *  leaves the Worker's background lane (60 % of its ceiling: GC, backup) open. It also bounds what the GC's minimum age
+ *  (src/state-gc.ts GC_MIN_AGE_DAYS) keeps: (age + 1) days of writes have to fit under STORED_BYTES_MAX. */
+export const STATE_WRITE_DAY_BYTES = 256 * 1024 * 1024;
+export const STATE_WRITE_BURST_BYTES = 64 * 1024 * 1024;
+
 // --- sweeps (src/sweep-cursor.ts, PF-5c) ---
 /** Sources whose `updatedafter` revision sweep runs every aggregate: the two FDSN nodes whose rows
  *  carry an update stamp (ComCat `updated`, EMSC `lastupdate`). */

@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 import { CUSTOM_ADAPTERS, GET_DEADLINE_MS } from '../src/custom.js';
-import { BODY_CAPS, ZIP_LIMITS } from '../src/fetch-body.js';
+import { BODY_CAPS, ZIP_LIMITS, unzipBounded } from '../src/fetch-body.js';
 import { fetchProvider, loadRegistry } from '../src/providers.js';
 import type { ProviderConfig } from '../src/types.js';
 
@@ -129,10 +129,43 @@ test('ign: a file without a readable dias30 is an error, not an empty list', asy
 
 const MiB = 1024 * 1024;
 
+/** Where `zip`'s first central directory entry starts. */
+const directory = (zip: Buffer): number => zip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+
 /** `zip` with the declared unpacked size of its first central directory entry rewritten. */
 function declaring(zip: Uint8Array, size: number): Uint8Array {
   const out = Buffer.from(zip);
-  out.writeUInt32LE(size, out.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 24);
+  out.writeUInt32LE(size, directory(out) + 24);
+  return out;
+}
+
+/** The one-entry `zip` with its directory entry in ZIP64 form: both size fields hold the marker 0xffffffff and an extra
+ *  field holds the sizes, `size` the unpacked one. With `extra` false the markers stand without that field. */
+function zip64(zip: Uint8Array, size: number, extra = true): Uint8Array {
+  const src = Buffer.from(zip);
+  const at = directory(src);
+  const end = src.length - 22;
+  const field = Buffer.alloc(extra ? 20 : 0);
+  if (extra) {
+    field.writeUInt16LE(1, 0);
+    field.writeUInt16LE(16, 2);
+    field.writeBigUInt64LE(BigInt(size), 4);
+    field.writeBigUInt64LE(BigInt(src.readUInt32LE(at + 20)), 12);
+  }
+  const head = Buffer.from(src.subarray(at, end));
+  head.writeUInt32LE(0xffffffff, 20);
+  head.writeUInt32LE(0xffffffff, 24);
+  head.writeUInt16LE(field.length, 30);
+  const named = 46 + head.readUInt16LE(28);
+  const tail = Buffer.from(src.subarray(end));
+  tail.writeUInt32LE(head.length + field.length, 12);
+  return Buffer.concat([src.subarray(0, at), head.subarray(0, named), field, head.subarray(named), tail]);
+}
+
+/** `zip` with the compression method of its first central directory entry rewritten. */
+function compressedAs(zip: Uint8Array, method: number): Uint8Array {
+  const out = Buffer.from(zip);
+  out.writeUInt16LE(method, directory(out) + 10);
   return out;
 }
 
@@ -162,11 +195,20 @@ const REFUSED: [string, () => Uint8Array, RegExp][] = [
   ['65 entries', () => zipSync(files(65, () => strToU8(cwaXml))), /zip: over 64 entries/],
   ['65 entries, none of them XML', () => zipSync(files(65, () => strToU8('x'), 'txt')), /zip: over 64 entries/],
   ['a 2 MiB entry', () => zipSync({ 'a.xml': new Uint8Array(2 * MiB) }), /zip: an entry over 1048576 bytes/],
-  ['an entry declaring 4 GB', () => declaring(zipSync({ 'a.xml': strToU8(cwaXml) }), 0xfffffff0), /zip: an entry over/],
+  ['a deflated entry declaring 4 GB, more than its bytes can expand to', () => declaring(zipSync({ 'a.xml': strToU8(cwaXml) }), 0xfffffff0), /zip: invalid zip data/],
+  ['a stored entry declaring 4 GB', () => declaring(zipSync({ 'a.xml': strToU8(cwaXml) }, { level: 0 }), 0xfffffff0), /zip: an entry over 1048576 bytes/],
+  ['a deflated entry declaring 2 MiB that its bytes could expand to', () => declaring(zipSync({ 'a.xml': noise(4096) }), 2 * MiB), /zip: an entry over 1048576 bytes/],
+  ['a ZIP64 entry stating 2 MiB', () => zip64(zipSync({ 'a.xml': noise(4096) }), 2 * MiB), /zip: an entry over 1048576 bytes/],
+  ['a ZIP64 stored entry stating over 4 GiB', () => zip64(zipSync({ 'a.xml': strToU8(cwaXml) }, { level: 0 }), 2 ** 32 + 5), /zip: an entry over 1048576 bytes/],
+  ['a ZIP64 deflated entry stating over 4 GiB', () => zip64(zipSync({ 'a.xml': strToU8(cwaXml) }), 2 ** 32 + 5), /zip: invalid zip data/],
+  ['ZIP64 markers without the ZIP64 field', () => zip64(zipSync({ 'a.xml': strToU8(cwaXml) }), 0, false), /zip: invalid zip data/],
+  ['an entry the filter would not take, declaring 4 GB', () => declaring(zipSync({ 'b.txt': strToU8('x'), 'a.xml': strToU8(cwaXml) }), 0xfffffff0), /zip: invalid zip data/],
+  ['an unknown compression method', () => compressedAs(zipSync({ 'a.xml': strToU8(cwaXml) }), 99), /zip: unknown compression type 99/],
   ['a stored entry over 1 MiB that declares 10 bytes', () => declaring(zipSync({ 'a.xml': new Uint8Array(1.5 * MiB) }, { level: 0 }), 10), /zip: an entry over/],
   ['9 MiB in all', () => zipSync(files(9, () => new Uint8Array(MiB))), /zip: over 8388608 bytes unpacked/],
   ['2.4 MiB packed', () => zipSync(files(3, () => noise(0.8 * MiB)), { level: 0 }), /zip: over 2097152 bytes packed/],
-  ['a zip64 record claiming millions of entries', () => claiming(zipSync({ 'a.xml': strToU8(cwaXml) }), 5_000_000), /zip: over 64 entries/],
+  ['a zip64 record claiming millions of entries', () => claiming(zipSync(files(65, () => strToU8(cwaXml))), 5_000_000), /zip: over 64 entries/],
+  ['a zip64 record claiming entries the directory lacks', () => claiming(zipSync({ 'a.xml': strToU8(cwaXml) }), 5_000_000), /zip: invalid zip data/],
   ['a bundle over its download cap', () => new Uint8Array(BODY_CAPS.zip + 1), /body over \d+ bytes/],
 ];
 
@@ -201,11 +243,42 @@ test('cwa: the limits hold for the bundles as the https bucket serves them', asy
   }
 });
 
+/** The name and unpacked length of each entry `unzipBounded` returns for the XML ones. */
+const unpacked = (zip: Uint8Array): [string, number][] =>
+  Object.entries(unzipBounded(zip, (name) => name.endsWith('.xml'))).map(([name, bytes]) => [name, bytes.length]);
+
 test('cwa: an entry longer than it declares is cut at the declared size', async () => {
   const short = declaring(zipSync({ 'a.xml': strToU8(cwaXml + ' '.repeat(512 * 1024)) }), 10);
   await serve({ '/E-A0015-001.zip': short, '/E-A0016-001.zip': zipSync({ 'a.xml': strToU8(cwaXml) }) }, async (base) => {
     assert.equal((await CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW)).length, 1);
   });
+  assert.deepEqual(unpacked(short), [['a.xml', 10]]);
+  // Bytes that do not compress travel in DEFLATE's stored blocks, which are cut the same way.
+  assert.deepEqual(unpacked(declaring(zipSync({ 'a.xml': noise(100_000) }), 10)), [['a.xml', 10]]);
+  assert.deepEqual(unpacked(zip64(zipSync({ 'a.xml': noise(100_000) }), 10)), [['a.xml', 10]]);
+});
+
+test('cwa: an entry declaring more than it holds is returned at its own length', () => {
+  const xml = strToU8(cwaXml);
+  assert.deepEqual(unpacked(declaring(zipSync({ 'a.xml': xml }), xml.length + 500)), [['a.xml', xml.length]]);
+});
+
+test('cwa: a ZIP64 entry within the limits is read at the sizes its ZIP64 field states', async () => {
+  const xml = strToU8(cwaXml);
+  const alone = zip64(zipSync({ 'a.xml': xml }), xml.length);
+  const withRecord = claiming(alone, 1);
+  for (const zip of [alone, withRecord]) {
+    assert.deepEqual(unpacked(zip), [['a.xml', xml.length]]);
+    await serve({ '/E-A0016-001.zip': zip }, async (base) => {
+      assert.deepEqual((await CUSTOM_ADAPTERS.cwa!(cfgOf('cwa', base), NOW)).map((o) => o.providerEventId), ['1150000000000001']);
+    });
+  }
+});
+
+test('cwa: an entry the filter does not take is not unpacked and its size does not count', () => {
+  const xml = strToU8(cwaXml);
+  assert.deepEqual(unpacked(zipSync({ 'big.bin': new Uint8Array(2 * MiB), 'a.xml': xml })), [['a.xml', xml.length]]);
+  assert.deepEqual(unpacked(compressedAs(zipSync({ 'b.txt': xml, 'a.xml': xml }), 99)), [['a.xml', xml.length]]);
 });
 
 test('cwa: one bundle\'s attempts share one deadline', async (t) => {

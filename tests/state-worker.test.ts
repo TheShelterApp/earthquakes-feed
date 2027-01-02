@@ -1222,6 +1222,32 @@ test('state GC: pages by cursor; a later page must continue the open pass with t
   assert.equal((await h.call('POST', '/v1/gc', { auth: gcAuth(), body: { ...base, cursor: first.cursor } })).status, 409);
 });
 
+test('gc list: a page names the blobs it selects; list must be a boolean', async () => {
+  const h = harness();
+  const live = h.r2.seed(gz('live'), T0 - 90 * DAY);
+  h.r2.seed(gz('young'), T0 - 13 * DAY);
+  const old = [h.r2.seed(gz('old 1'), T0 - 15 * DAY), h.r2.seed(gz('old 2'), T0 - 40 * DAY), h.r2.seed(gz('old 3'), T0 - 50 * DAY)];
+  h.r2.objects.set('cas/notes.txt', { bytes: new Uint8Array([1]), uploaded: new Date(T0 - 900 * DAY) });
+  const body = { keep: [live], current: [live], cursor: null, minAgeDays: 14, maxDeletes: 1000, dryRun: true };
+  const gc = async (over: Record<string, unknown>) => {
+    const res = await h.call('POST', '/v1/gc', { auth: gcAuth(), body: { ...body, ...over } });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  };
+  const plain = await gc({});
+  assert.ok(!('shas' in plain.json), 'not asked: the answer as it was');
+  assert.deepEqual((await gc({ list: false })).json, plain.json);
+  const { shas, ...rest } = (await gc({ list: true })).json;
+  assert.deepEqual(rest, plain.json);
+  assert.deepEqual((shas as string[]).toSorted(), old.toSorted());
+  for (const list of ['true', 1, null, []]) assert.equal((await gc({ list })).status, 400, JSON.stringify(list));
+  assert.equal(h.r2.ops.delete, 0);
+  // A page that deletes names what it deleted; what is over the cap is not named. Nothing selected: an empty list.
+  const real = (await gc({ list: true, dryRun: false, maxDeletes: 2 })).json as { shas: string[]; deleted: number; capped: number };
+  assert.deepEqual([real.deleted, real.capped, real.shas.length], [2, 1, 2]);
+  assert.deepEqual(old.filter((s) => !h.r2.objects.has(blobKey(s))).sort(), real.shas.toSorted());
+  assert.deepEqual((await gc({ list: true, minAgeDays: 900 })).json.shas, []);
+});
+
 // --- Budget --------------------------------------------------------------------------------------------------------
 
 test('state budget: each ceiling refuses with 429 {"error":"budget"} before the bucket is touched', async () => {

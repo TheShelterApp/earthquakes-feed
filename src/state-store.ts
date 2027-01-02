@@ -36,10 +36,11 @@ import { logLine } from './actions-log.js';
  *                                   it delivered whole and verified and asks again for the rest (getBlobs below: at
  *                                   most BATCH_MAX_BYTES a request, BATCH_CONCURRENCY in flight).
  *   POST /v1/gc                     body {keep (1–10,000), current (1–40 on the first page, none later), cursor,
- *                                   minAgeDays ≥ 14, maxDeletes ≤ 1,000, dryRun}: one listing page; 200 {listed,
+ *                                   minAgeDays ≥ 14, maxDeletes ≤ 1,000, dryRun, list?}: one listing page; 200 {listed,
  *                                   deleted, bytesDeleted, wouldDelete, bytesWouldDelete, kept, young, capped,
  *                                   foreign, cursor|null, dryRun} (deleted/bytesDeleted: removed by this call, 0 in a
- *                                   dry run; wouldDelete/bytesWouldDelete: what the rules select); 409 when `current`
+ *                                   dry run; wouldDelete/bytesWouldDelete: what the rules select; with `list` also
+ *                                   shas: its blobs by name); 409 when `current`
  *                                   is not in `keep` or a `current` blob is missing.
  *   GET  /v1/budget                 200 {day, used: {class_a, class_b, bytes_written, requests, refused},
  *                                   stored_bytes, stored_seeded_at, gc_pass_open, ceilings: {class_a, class_b,
@@ -169,6 +170,8 @@ export interface GcRequest {
   minAgeDays: number;
   maxDeletes: number;
   dryRun: boolean;
+  /** Name the blobs the page selects (`shas`). A Worker from before this option ignores it. */
+  list?: boolean;
 }
 
 export interface GcPage {
@@ -187,6 +190,8 @@ export interface GcPage {
   capped: number;
   /** Not a CAS blob key (never deleted). */
   foreign: number;
+  /** The `wouldDelete` blobs by name (`list`), or null when the answer does not name them. */
+  shas: string[] | null;
   cursor: string | null;
   dryRun: boolean;
 }
@@ -431,7 +436,8 @@ export async function getBlobs(
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 /** A GC page as the Worker answers it, checked: every count present, `listed` the sum of the five classes, a dry run
- *  deleting nothing, a real run deleting what it selected, and the mode the request asked for. Throws kind integrity. */
+ *  deleting nothing, a real run deleting what it selected, `shas` (when there) as many different blobs as it selected,
+ *  and the mode the request asked for. Throws kind integrity. */
 export function parseGcPage(j: unknown, dryRun: boolean): GcPage {
   const bad = (why: string): never => {
     throw new StateStoreError(`gc: ${why}: ${JSON.stringify(j).slice(0, 300)}`, 'integrity');
@@ -445,7 +451,9 @@ export function parseGcPage(j: unknown, dryRun: boolean): GcPage {
   const p = Object.fromEntries(keys.map((k) => [k, o[k] as number])) as Record<(typeof keys)[number], number>;
   if (p.listed !== p.kept + p.young + p.capped + p.foreign + p.wouldDelete) bad('listed is not kept + young + capped + foreign + wouldDelete');
   if (dryRun ? p.deleted !== 0 || p.bytesDeleted !== 0 : p.deleted !== p.wouldDelete || p.bytesDeleted !== p.bytesWouldDelete) bad(dryRun ? 'a dry run deleted' : 'deleted is not what it selected');
-  return { ...p, cursor: o.cursor as string | null, dryRun };
+  const shas = o.shas ?? null;
+  if (shas !== null && (!Array.isArray(shas) || !shas.every(isSha256Hex) || new Set(shas).size !== shas.length || shas.length !== p.wouldDelete)) bad('shas are not the blobs it selected, each once');
+  return { ...p, shas: shas as string[] | null, cursor: o.cursor as string | null, dryRun };
 }
 
 /** GET /v1/budget's answer, checked (kind integrity when it is not the Worker's snapshot). */
@@ -506,6 +514,7 @@ function checkGcRequest(req: GcRequest): void {
   if (!Number.isInteger(req.minAgeDays) || req.minAgeDays < GC_MIN_AGE_DAYS_FLOOR || req.minAgeDays > 36_500) bad(`minAgeDays must be an integer ≥ ${GC_MIN_AGE_DAYS_FLOOR}`);
   if (!Number.isInteger(req.maxDeletes) || req.maxDeletes < 0 || req.maxDeletes > GC_MAX_DELETES_CAP) bad(`maxDeletes must be an integer 0..${GC_MAX_DELETES_CAP}`);
   if (typeof req.dryRun !== 'boolean') bad('dryRun must be true or false');
+  if (req.list !== undefined && typeof req.list !== 'boolean') bad('list must be true or false');
 }
 
 /**
@@ -1486,6 +1495,7 @@ export class FsBackend implements StateBackend, StateRefs {
       young,
       capped,
       foreign,
+      shas: req.list ? doomed.map((k) => k.slice(-64)) : null,
       cursor: more ? page.at(-1)! : null,
       dryRun: req.dryRun,
     };

@@ -163,7 +163,7 @@ export function gcSkipReason(plan: Pick<KeepPlan, 'keep' | 'current'>): string |
 }
 
 /** One line of counts (a page's or a run's). */
-export function gcCounts(r: Omit<GcPage, 'cursor'>): string {
+export function gcCounts(r: Omit<GcPage, 'cursor' | 'shas'>): string {
   const mb = (b: number): string => (b / 1e6).toFixed(1);
   const action = r.dryRun ? `would delete ${r.wouldDelete} (${mb(r.bytesWouldDelete)} MB)` : `deleted ${r.deleted} (${mb(r.bytesDeleted)} MB)`;
   return `listed ${r.listed}, ${action}, kept ${r.kept} (in keep), ${r.young} young, ${r.capped} capped, ${r.foreign} foreign`;
